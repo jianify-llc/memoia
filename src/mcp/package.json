@@ -11,7 +11,7 @@
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
-    "@jianify/memoia": "file:../../sdks/typescript",
+    "@jianify/memoia": "link:../../sdks/typescript",
     "@modelcontextprotocol/sdk": "1.32.2",
     "zod": "4.6.7"
   },
