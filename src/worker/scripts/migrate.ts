@@ -235,11 +235,18 @@ async function main() {
       column === "revision" && (table === "user_profiles" || table === "user_events")
         ? "version"
         : column;
+    const copyPlans: {
+      table: string;
+      columns: { source: string; target: string; jsonb: boolean }[];
+    }[] = [];
     for (const table of tables) {
       const columnsSql = `SELECT a.attname AS column_name, format_type(a.atttypid,a.atttypmod) AS type
         FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname=$1 AND c.relname=$2 AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum`;
-      const sourceCols = await source.query(columnsSql, [sourceSchema, table]);
+      const sourceCols = await source.query<{ column_name: string; type: string }>(
+        columnsSql,
+        [sourceSchema, table],
+      );
       const targetCols = await target.query(columnsSql, ["memoia", table]);
       const normal = (type: string) =>
         type.replace(
@@ -274,21 +281,26 @@ async function main() {
       );
       if (existing.rowCount)
         throw new Error(`Target table is not empty: ${table}`);
+      copyPlans.push({
+        table,
+        columns: sourceCols.rows.map(({ column_name, type }) => ({
+          source: identifier(column_name),
+          target: identifier(targetColumn(table, column_name)),
+          jsonb: type === "jsonb",
+        })),
+      });
     }
-    for (const table of tables) {
-      const cols = await source.query<{ column_name: string }>(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position",
-        [sourceSchema, table],
-      );
-      const names = cols.rows.map(({ column_name }) => identifier(targetColumn(table, column_name))).join(",");
-      const sourceNames = cols.rows.map(({ column_name }) => {
-        const alias = targetColumn(table, column_name);
-        return alias === column_name
-          ? identifier(column_name)
-          : `${identifier(column_name)} AS ${identifier(alias)}`;
-      }).join(",");
+    for (const { table, columns } of copyPlans) {
+      const names = columns.map(({ target }) => target).join(",");
+      const values = columns
+        .map(({ target, jsonb }) => jsonb ? `(${target} #>> '{}')::jsonb` : target)
+        .join(",");
+      // Wrap JSONB values as text so the row JSON distinguishes JSONB null from SQL NULL.
+      const projection = (side: "source" | "target") => columns
+        .map((column) => `${column[side]}${column.jsonb ? "::text" : ""} AS ${column.target}`)
+        .join(",");
       await source.query(
-        `DECLARE transfer_cursor NO SCROLL CURSOR FOR SELECT data FROM (SELECT row_to_json(t)::text AS data FROM (SELECT ${sourceNames} FROM ${qualified(sourceSchema, table)}) t) rows ORDER BY data COLLATE "C"`,
+        `DECLARE transfer_cursor NO SCROLL CURSOR FOR SELECT data FROM (SELECT row_to_json(t)::text AS data FROM (SELECT ${projection("source")} FROM ${qualified(sourceSchema, table)}) t) rows ORDER BY data COLLATE "C"`,
       );
       let count = 0;
       const sourceHash = createHash("sha256");
@@ -300,7 +312,7 @@ async function main() {
         for (const row of batch.rows) {
           sourceHash.update(`${Buffer.byteLength(row.data)}:`).update(row.data);
           await target.query(
-            `INSERT INTO ${qualified("memoia", table)} (${names}) SELECT ${names} FROM jsonb_populate_record(NULL::${qualified("memoia", table)}, $1::jsonb)`,
+            `INSERT INTO ${qualified("memoia", table)} (${names}) SELECT ${values} FROM jsonb_populate_record(NULL::${qualified("memoia", table)}, $1::jsonb)`,
             [row.data],
           );
           count++;
@@ -313,7 +325,7 @@ async function main() {
       if (BigInt(copied.rows[0].count) !== BigInt(count))
         throw new Error(`Copy count mismatch: ${table}`);
       await target.query(
-        `DECLARE verify_cursor NO SCROLL CURSOR FOR SELECT data FROM (SELECT row_to_json(t)::text AS data FROM (SELECT ${names} FROM ${qualified("memoia", table)}) t) rows ORDER BY data COLLATE "C"`,
+        `DECLARE verify_cursor NO SCROLL CURSOR FOR SELECT data FROM (SELECT row_to_json(t)::text AS data FROM (SELECT ${projection("target")} FROM ${qualified("memoia", table)}) t) rows ORDER BY data COLLATE "C"`,
       );
       const targetHash = createHash("sha256");
       for (;;) {
@@ -346,8 +358,8 @@ async function main() {
         jsonb_build_array(jsonb_build_object('resultCode','TASK_FAILURE_BUDGET_BASELINE','failureCount',o.attempts::integer))
       FROM memoia.memory_operations o WHERE o.kind='flush'`);
     await target.query("SET CONSTRAINTS ALL IMMEDIATE");
-    await target.query("COMMIT");
     await source.query("COMMIT");
+    await target.query("COMMIT");
   } catch (error) {
     if (targetConnected) await target.query("ROLLBACK").catch(() => {});
     if (sourceConnected) await source.query("ROLLBACK").catch(() => {});

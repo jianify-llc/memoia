@@ -59,6 +59,7 @@ test(
     const suffix = randomBytes(6).toString("hex");
     const sourceName = `memoia_source_${suffix}`,
       targetName = `memoia_target_${suffix}`;
+    const readerRole = `memoia_reader_${suffix}`;
     const source = new URL(adminUrl!),
       target = new URL(adminUrl!);
     source.pathname = `/${sourceName}`;
@@ -287,6 +288,11 @@ test(
       } finally {
         await verify.end();
       }
+      const sourceData = { fixture: "preserved" };
+      const jsonNullUser = randomUUID();
+      const sqlNullUser = randomUUID();
+      const largeNumber = "9007199254740993";
+      await admin.query(`CREATE ROLE "${readerRole}" LOGIN PASSWORD 'fixture-reader'`);
       const sourceWithOwner = new pg.Client({
         connectionString: source.toString(),
       });
@@ -301,9 +307,33 @@ test(
           "UPDATE memoia.memory_operations SET lease_owner=NULL,lease_until=NULL WHERE id=$1",
           [flushOperation],
         );
+        await sourceWithOwner.query(
+          `UPDATE memoia.users SET additional_fields = $1::jsonb ||
+           jsonb_build_object('nested', NULL::text, 'large', $3::bigint) WHERE id=$2`,
+          [sourceData, oldUser, largeNumber],
+        );
+        await sourceWithOwner.query(
+          `INSERT INTO memoia.users (id, project_id, additional_fields)
+           VALUES ($1, $3, 'null'::jsonb), ($2, $3, NULL)`,
+          [jsonNullUser, sqlNullUser, project],
+        );
+        await sourceWithOwner.query(`
+          GRANT USAGE ON SCHEMA memoia TO "${readerRole}";
+          GRANT SELECT ON ALL TABLES IN SCHEMA memoia TO "${readerRole}";
+          REVOKE SELECT ON memoia.users FROM "${readerRole}";
+          GRANT SELECT (project_id, id, created_at, updated_at) ON memoia.users TO "${readerRole}";
+        `);
       } finally {
         await sourceWithOwner.end();
       }
+      const limitedSource = new URL(source);
+      limitedSource.username = readerRole;
+      limitedSource.password = "fixture-reader";
+      await expectFailure(
+        ["copy", "--source", limitedSource.toString(), ...copy.slice(3)],
+        /permission denied for table users/,
+      );
+      assert.deepEqual(await active(), []);
       const copied = await command(...copy);
       assert.match(copied.stdout, /memory_facts: 1 verified/);
       assert.deepEqual(await active(), []);
@@ -311,6 +341,29 @@ test(
       const worker = new Database(target.toString());
       const newUser = randomUUID();
       try {
+        const savedData = await worker.query(
+          `SELECT additional_fields->>'fixture' AS fixture,
+                  jsonb_typeof(additional_fields->'nested') AS nested,
+                  additional_fields->>'large' AS large
+           FROM memoia.users WHERE id=$1`,
+          [oldUser],
+        );
+        assert.deepEqual(savedData.rows[0], { ...sourceData, nested: "null", large: largeNumber });
+        const nullValues = await worker.query(
+          `SELECT id, additional_fields IS NULL AS sql_null, jsonb_typeof(additional_fields) AS json_type
+           FROM memoia.users WHERE id=ANY($1::uuid[])`,
+          [[jsonNullUser, sqlNullUser]],
+        );
+        assert.deepEqual(nullValues.rows.find((row) => row.id === jsonNullUser), {
+          id: jsonNullUser,
+          sql_null: false,
+          json_type: "null",
+        });
+        assert.deepEqual(nullValues.rows.find((row) => row.id === sqlNullUser), {
+          id: sqlNullUser,
+          sql_null: true,
+          json_type: null,
+        });
         await createUser(worker, project, {
           id: newUser,
           data: { origin: "typescript" },
@@ -410,6 +463,7 @@ test(
     } finally {
       await admin.query(`DROP DATABASE IF EXISTS "${sourceName}" WITH (FORCE)`);
       await admin.query(`DROP DATABASE IF EXISTS "${targetName}" WITH (FORCE)`);
+      await admin.query(`DROP ROLE IF EXISTS "${readerRole}"`);
       await admin.end();
     }
   },
