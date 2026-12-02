@@ -1,8 +1,8 @@
 # Memoia MCP adapter
 
-Optional TypeScript adapter for `save_memory`, `get_import_result`, `get_user_profiles` and `search_memories`, using the public Memoia SDK. It is a local integration client, separate from the Cloudflare Worker.
+Optional TypeScript adapter for `save_memory`, `resume_save_memory`, `get_import_result`, `get_user_profiles` and `search_memories`, using the public Memoia SDK. It is a local integration client, separate from the Cloudflare Worker.
 
-Install the TypeScript SDK dependencies and build it first, then run `pnpm install --frozen-lockfile` here. Supply `MEMOIA_API_URL`, `MEMOIA_PROJECT_TOKEN` and the UUID `MEMOIA_USER_ID` explicitly; no environment file is loaded automatically. Run `pnpm start` for localhost-only SSE (`/sse`, `/messages`), or `TRANSPORT=stdio pnpm start` for stdio. Stdout is reserved for the MCP protocol.
+Install dependencies for both packages with `pnpm install --frozen-lockfile`. The adapter links to the SDK in this checkout. Build the SDK with `pnpm build` in `sdks/typescript` before starting the adapter. Supply `MEMOIA_API_URL`, `MEMOIA_PROJECT_TOKEN` and the UUID `MEMOIA_USER_ID` explicitly; no environment file is loaded automatically. Run `pnpm start` for localhost-only SSE (`/sse`, `/messages`), or `TRANSPORT=stdio pnpm start` for stdio. Stdout is reserved for the MCP protocol.
 
 The operator owns the fixed user and project credential. Tools cannot select another user. `save_memory` stages the input and submits a flush for that append using `mcp-flush:${idempotency_key}`. Keep the original key, text, source and timestamp. An unknown append response can be resolved with `get_import_result` by the exact original key or by replaying `save_memory` with the identical input; a receipt found by key does not prove a different input matches it.
 

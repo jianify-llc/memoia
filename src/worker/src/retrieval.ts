@@ -359,7 +359,7 @@ function factEntry(row: any, proof: any, score: number) {
     id: row.id,
     content: row.content,
     source_id: row.source_id,
-    blob_id: row.external_id ?? row.blob_id,
+    blob_id: proof.blob_id,
     score,
     occurred_at: row.occurred_at,
     created_at: row.created_at,
@@ -378,7 +378,7 @@ async function selectedRows(
   const b = pool(kind, scope, input);
   return (
     await tx.query(
-      `SELECT ${b.alias}.*${kind === "facts" ? ",b.source_id" : ""} FROM ${b.from} WHERE ${b.where} AND ${b.alias}.id=ANY($${b.v.length + 1}::uuid[])`,
+      `SELECT ${b.alias}.*${kind === "facts" ? ",b.source_id,b.external_id" : ""} FROM ${b.from} WHERE ${b.where} AND ${b.alias}.id=ANY($${b.v.length + 1}::uuid[])`,
       [...b.v, ids],
     )
   ).rows;
@@ -933,7 +933,7 @@ function contextEntry(row: any, proof: any) {
     fact_time: row.fact_time ?? null,
     source_messages: proof.source_messages,
     source_id: row.source_id,
-    blob_id: row.blob_id,
+    blob_id: proof.blob_id,
     fact_id: row.id,
     created_at:
       row.created_at instanceof Date

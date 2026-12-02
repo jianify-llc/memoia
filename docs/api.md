@@ -31,7 +31,7 @@ Source 的自然键为 (project_id, user_id, source_id)，Message 再加 message
 ## 写入、回执与原文生命周期
 
 1. 追加消息返回 `202 staged`。每个 Session 对应一个 Blob，公开 `blob_id` 等于 `source_id`。追加 Operation 的幂等键固定本次消息输入；Source、Blob 和消息记录只保存身份、成员关系与元数据。文字和调用方提供的图片描述仅暂存于 Operation。
-2. 调用方用 `POST /api/users/{user_id}/blobs/{blob_id}/flush` 提交追加 Operation ID 清单，固定本次范围并创建 Fact Task。封批后收到的消息留给下一次。调用方通过原 Operation 查询或恢复任务。
+2. 调用方用 `POST /api/users/{user_id}/blobs/flush?blob_id=…` 提交追加 Operation ID 清单，固定本次范围并创建 Fact Task。封批后收到的消息留给下一次。调用方通过原 Operation 查询或恢复任务。
 3. Fact Task 逐段处理仍有效、未处理的消息。Fact Agent 校验陈述、证据和时间；先保存临时候选，再生成向量。分片续跑复用仍有效的候选和向量。删除使受影响范围的候选失效。在模型和向量等待期间不持有数据库事务。
 4. 同事务保存 Fact、向量、消息处理标记、Blob 变更和完成回执，并清除临时原文、图片描述及候选。只在提交后发出 Profile/Event 唤醒。Cloudflare 可把通知交给 `waitUntil`；通知未送达时由 Cron 从 PostgreSQL 补投。Docker 通过轮询发现原任务和待封批数据。
 
@@ -133,7 +133,7 @@ Luvel 默认分别调用既有 `queryProfiles`，读取 `user_profile`、`intere
 
 ## 删除与派生中间状态
 
-DELETE sources/{source_id}/messages 接收用户定位、message_ids 与稳定幂等键，不需要正文、event_id 或 blob_id。同步处理相关支持组、Fact、索引、消息行及完成回执，并登记本次删除 Blob。只有 Fact 或其证据实际变化时才通知后台维护。同键重试返回原回执；来源中的已删除消息 ID 从撤回回执读取。调用方负责避免用新键重新上传已撤回内容。
+DELETE users/{uid}/sources/messages/by-id?source_id=… 接收用户定位、message_ids 与稳定幂等键，不需要正文、event_id 或 blob_id。同步处理相关支持组、Fact、索引、消息行及完成回执，并登记本次删除 Blob。只有 Fact 或其证据实际变化时才通知后台维护。同键重试返回原回执；来源中的已删除消息 ID 从撤回回执读取。调用方负责避免用新键重新上传已撤回内容。
 
 **旧 Profile/Event 文本可暂时读取，直到统一 Loop 成功。** 接口/Inspector 显示待更新或失败；失效关联不得作为有效 Fact 证据返回。公开读取按尚未完成的 Blob/flush 变更排除被修改、删除或证据变化的 Fact 关联，不能用修正后的 Fact 为旧正文作证；无关的有效支撑保留。原数据库关联仍供 Loop 定位待修条目，当前 Fact 也仍可独立读取，不新建证据快照。删除后的旧文本可能暂时进入聊天上下文，维护失败不保证固定时间内消失。历史读取过滤失效证据，不提供恢复已撤回内容的接口。
 
@@ -153,12 +153,12 @@ Fact 人工编辑、删除或时间证据变化时同步清理相关历史画像
 
 主要接口（均在 /api 下）：
 - POST users/{uid}/blobs：source_id、idempotency_key、带 message_id/role/content/occurred_at 的文字消息并返回 staged。
-- POST users/{uid}/blobs/{blob_id}/flush：以同一 Session Blob ID 提交 1–32 个已暂存的追加 Operation，固定本次 Fact 范围。处理中新增消息属于后续范围。提交前已有段过期时返回 409 expired_append_inputs 和 append_operation_ids，整份请求未受理，有效段可使用原追加回执另行封批。
-- GET users/{uid}/blobs/{blob_id}、sources/{source_id}：有界来源/批次及当前证据。
+- POST users/{uid}/blobs/flush?blob_id=…：以同一 Session Blob ID 提交 1–32 个已暂存的追加 Operation，固定本次 Fact 范围。处理中新增消息属于后续范围。提交前已有段过期时返回 409 expired_append_inputs 和 append_operation_ids，整份请求未受理，有效段可使用原追加回执另行封批。
+- GET users/{uid}/blobs/detail/by-id?blob_id=…、sources/detail/by-id?source_id=…：有界来源/批次及当前证据。Blob 查询优先匹配会话公开 ID，无精确匹配时可用回执中的 `blob_id`（UUID）查询没有公开 ID 的批次。
 - POST users/{uid}/flush：稳定 idempotency_key，返回固定集合及 kind=flush 的 Operation。
-- GET users/{uid}/operations/by-key/{key}、operations/{id}：查询原回执。POST operations/{id}/retry 仅恢复 Fact flush 和维护 flush。Fact flush 复用原范围及仍有效的检查点；输入过期后，原回执持续返回 input_required。
+- GET users/{uid}/operations/by-key?idempotency_key=…、operations/{id}：查询原回执。Source、Blob 标识与幂等键按原值放入查询参数，`.` 和 `..` 均为有效值。POST operations/{id}/retry 仅恢复 Fact flush 和维护 flush。Fact flush 复用原范围及仍有效的检查点；输入过期后，原回执持续返回 input_required。
 - GET users/{uid}/maintenance：未封闭 Blob 数量及最近 flush 状态、错误、尝试次数和固定 Blob ID。
-- DELETE sources/{source_id}/messages：删除消息贡献；DELETE events/{id} 与 DELETE users/{uid} 独立。
+- DELETE users/{uid}/sources/messages/by-id?source_id=…：删除消息贡献；DELETE events/{id} 与 DELETE users/{uid} 独立。
 - POST users/{uid}/events 用 `EventInput` 新建独立 Event，正文必填，返回 201 和 ID。PATCH users/{uid}/events/{event_id} 用 `EventPatch` 提交至少一项改动，返回 204。省略字段保留当前值，可选字段传 `null` 清除，提交正文时必须为非空文本。两者都需要 write scope。新建 Event 可独立查询，未关联 Fact 时不会被 Fact-first 检索召回。编辑保留原 Fact 支撑和影响范围，支撑变化仍由统一维护处理。索引根据合并后的正文计算，提交检查 Event 版本，遇到 `write_conflict` 先读当前记录。人工写入无需生成 Blob 或排队。
 - GET users/{uid}/events/{event_id} 和 GET users/{uid}/profiles/{profile_id} 按 ID 返回一条完整记录，使用 read scope。条目不存在或不属于当前项目和用户时返回 404。单条读取沿用列表的返回结构与证据过滤。
 - PUT users/{uid}/facts/{fact_id}、DELETE users/{uid}/facts/{fact_id}：write scope；稳定 idempotency_key、expected_revision 和人工 reason，成功后返回 kind=correct 的完成 Operation。编辑提交完整 content/subject/reporter/certainty/support_groups/fact_time，证据遵循上文的原 Blob 支持组约束；原文已清除，身份和结构校验不能证明编辑内容语义为真。版本冲突先读当前 Fact，再确认修改。

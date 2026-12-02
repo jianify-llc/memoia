@@ -173,25 +173,31 @@ export class MemoiaClient {
   }
 
   flushBlob(userId: string, blobId: string, input: components["schemas"]["FactFlushInput"], options?: RequestOptions): Promise<Operation> {
-    if (!validators.validateFactFlushInput(input)) throw new MemoiaError("INVALID_INPUT", null, false);
-    return this.request("POST", `${this.userPath(userId)}/blobs/${segment(blobId)}/flush`,
+    const query = { blob_id: blobId };
+    if (!validators.validateFactFlushInput(input) || !validators.validateFactFlushQuery(query))
+      throw new MemoiaError("INVALID_INPUT", null, false);
+    return this.request("POST", `${this.userPath(userId)}/blobs/flush?${new URLSearchParams(query)}`,
       (value) => operationValidator(value) && (value as Operation).kind === "fact_flush" &&
         (value as Operation).blob_id === blobId, options, input);
   }
 
   getOperation(userId: string, operationId: string, options?: RequestOptions): Promise<Operation> {
-    return this.request("GET", `${this.userPath(userId)}/operations/${segment(operationId)}`,
-      (value) => operationValidator(value) && (value as Operation).operation_id === operationId, options);
+    const id = operationId.toLowerCase();
+    return this.request("GET", `${this.userPath(userId)}/operations/${segment(id)}`,
+      (value) => operationValidator(value) && (value as Operation).operation_id === id, options);
   }
 
   getOperationByKey(userId: string, key: string, options?: RequestOptions): Promise<Operation> {
-    return this.request("GET", `${this.userPath(userId)}/operations/by-key/${segment(key)}`, operationValidator, options);
+    const query = { idempotency_key: key };
+    if (!validators.validateOperationKeyQuery(query)) throw new MemoiaError("INVALID_INPUT", null, false);
+    return this.request("GET", `${this.userPath(userId)}/operations/by-key?${new URLSearchParams(query)}`, operationValidator, options);
   }
 
   /** Resume only the server's durable accepted request, never reconstruct it. */
   retryOperation(userId: string, operationId: string, options?: RequestOptions): Promise<Operation> {
-    return this.request("POST", `${this.userPath(userId)}/operations/${segment(operationId)}/retry`,
-      (value) => operationValidator(value) && (value as Operation).operation_id === operationId, options);
+    const id = operationId.toLowerCase();
+    return this.request("POST", `${this.userPath(userId)}/operations/${segment(id)}/retry`,
+      (value) => operationValidator(value) && (value as Operation).operation_id === id, options);
   }
 
   getMaintenance(userId: string, options?: RequestOptions): Promise<Maintenance> {
@@ -215,21 +221,25 @@ export class MemoiaClient {
 
   getSource(userId: string, sourceId: string, options?: RequestOptions, page?: SourceQuery): Promise<Source> {
     if (!validators.validateSourceQuery(page ?? {})) throw new MemoiaError("INVALID_INPUT", null, false);
+    segment(sourceId);
     const query = new URLSearchParams(Object.entries(page ?? {}).filter(([, value]) => value !== undefined)
       .map(([key, value]) => [key, String(value)]));
-    const path = `${this.userPath(userId)}/sources/${segment(sourceId)}`;
-    return this.request("GET", query.size ? `${path}?${query}` : path,
+    query.set("source_id", sourceId);
+    const path = `${this.userPath(userId)}/sources/detail/by-id`;
+    return this.request("GET", `${path}?${query}`,
       (value) => validators.validateSource(value) && (value as Source).source_id === sourceId, options);
   }
 
   getBlob(userId: string, blobId: string, options?: RequestOptions): Promise<Blob> {
-    return this.request("GET", `${this.userPath(userId)}/blobs/${segment(blobId)}`,
+    segment(blobId);
+    return this.request("GET", `${this.userPath(userId)}/blobs/detail/by-id?${new URLSearchParams({ blob_id: blobId })}`,
       (value) => validators.validateBlob(value) && (value as Blob).blob_id.toLowerCase() === blobId.toLowerCase(), options);
   }
 
   deleteMessages(userId: string, sourceId: string, input: MessageDeletion, options?: RequestOptions): Promise<Operation> {
     if (!validators.validateMessageDeletion(input)) throw new MemoiaError("INVALID_INPUT", null, false);
-    return this.request("DELETE", `${this.userPath(userId)}/sources/${segment(sourceId)}/messages`,
+    segment(sourceId);
+    return this.request("DELETE", `${this.userPath(userId)}/sources/messages/by-id?${new URLSearchParams({ source_id: sourceId })}`,
       (value) => operationValidator(value) && (value as Operation).source_id === sourceId, options, input);
   }
 

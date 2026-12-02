@@ -62,8 +62,47 @@ describe("staging and Fact flush", () => {
     assert.deepEqual(await api.flushBlob(user, sourceId, batch), flush);
     assert.deepEqual(requests, [
       { url: `https://memoia.example/api/users/${user}/blobs`, body: input },
-      { url: `https://memoia.example/api/users/${user}/blobs/${sourceId}/flush`, body: batch },
+      { url: `https://memoia.example/api/users/${user}/blobs/flush?blob_id=${sourceId}`, body: batch },
     ]);
+  });
+  it("preserves dot segments in exact operation and Blob identifiers", async () => {
+    for (const identifier of [".", ".."]) {
+      const appendReceipt = { ...staged, source_id: identifier, blob_id: identifier };
+      const flushReceipt = { ...flush, source_id: identifier, blob_id: identifier };
+      const api = client(async (url, init) => {
+        const request = new Request(url, init);
+        const target = new URL(request.url);
+        if (request.method === "GET") {
+          assert.equal(target.pathname, `/api/users/${user}/operations/by-key`);
+          assert.equal(target.searchParams.get("idempotency_key"), identifier);
+          return json(appendReceipt);
+        }
+        assert.equal(request.method, "POST");
+        assert.equal(target.pathname, `/api/users/${user}/blobs/flush`);
+        assert.equal(target.searchParams.get("blob_id"), identifier);
+        assert.deepEqual(await request.json(), {
+          idempotency_key: "extract:dot",
+          append_operation_ids: [staged.operation_id],
+        });
+        return json(flushReceipt);
+      });
+      const prior = await api.getOperationByKey(user, identifier);
+      assert.deepEqual(prior, appendReceipt);
+      assert.deepEqual(await api.flushBlob(user, prior.blob_id, {
+        idempotency_key: "extract:dot",
+        append_operation_ids: [prior.operation_id],
+      }), flushReceipt);
+    }
+  });
+  it("finds a Fact flush by its accepted slash-bearing key", async () => {
+    const key = "fact/flush";
+    const api = client(async (url) => {
+      const target = new URL(new Request(url).url);
+      assert.equal(target.pathname, `/api/users/${user}/operations/by-key`);
+      assert.equal(target.searchParams.get("idempotency_key"), key);
+      return json(flush);
+    });
+    assert.deepEqual(await api.getOperationByKey(user, key), flush);
   });
   it("preserves only validated expiry receipts for a 409 rejection", async () => {
     const batch = { idempotency_key: "extract:expiry", append_operation_ids: [staged.operation_id] };
@@ -239,6 +278,17 @@ describe("fixed Blob flush contract", () => {
     await assert.rejects(api.retryOperation(user, eventId),
       (error) => error.code === "INVALID_RESPONSE" && error.outcome === "unknown");
   });
+
+  for (const method of ["getOperation", "retryOperation"]) {
+    it(`${method} accepts the canonical receipt for a mixed-case Operation UUID`, async () => {
+      const id = "abcdefab-cdef-4abc-8fab-cdefabcdefab";
+      const receipt = { ...flush, operation_id: id, flush: { ...progress, operation_id: id } };
+      const mixedCaseId = "ABCDefAB-cdef-4ABC-8Fab-cdEFabcdefAB";
+      assert.deepEqual(await client(async () => json(receipt))[method](user, mixedCaseId), receipt);
+      await assert.rejects(client(async () => json(flush))[method](user, mixedCaseId),
+        (error) => error.code === "INVALID_RESPONSE");
+    });
+  }
 
   it("preserves a retryable backoff error without declaring the original flush failed", async () => {
     const error = { code: "maintenance_lease_expired", retryable: true };
@@ -416,10 +466,37 @@ describe("fixed source identity and acknowledgement", () => {
     });
     assert.deepEqual(await api.getBlob(user, complete.blob_id), blob);
     assert.equal((await api.deleteMessages(user, "dialog-1", deletion)).status, "completed");
-    assert.equal(calls[0].url, `https://memoia.example/api/users/${user}/blobs/${complete.blob_id}`);
-    assert.equal(calls[1].url, `https://memoia.example/api/users/${user}/sources/dialog-1/messages`);
+    assert.equal(calls[0].url, `https://memoia.example/api/users/${user}/blobs/detail/by-id?blob_id=${complete.blob_id}`);
+    assert.equal(calls[1].url, `https://memoia.example/api/users/${user}/sources/messages/by-id?source_id=dialog-1`);
     assert.equal(calls[1].init.method, "DELETE");
     assert.deepEqual(JSON.parse(calls[1].init.body), deletion);
+  });
+
+  it("preserves exact Source and Blob IDs across detail and deletion requests", async () => {
+    for (const id of [".", "..", "normal:source"]) {
+      const blob = { blob_id: id, source_id: id, status: "active", message_ids: [], event_ids: [], created_at: "2026-10-02T00:00:00Z" };
+      const detail = { source_id: id, legacy: false, created_at: blob.created_at, message_ids: [], deleted_message_ids: [], blobs: [], evidence: [], next_message_offset: null, next_blob_offset: null, next_evidence_offset: null };
+      const api = client(async (url, init) => {
+        const request = new Request(url, init);
+        const target = new URL(request.url);
+        if (target.pathname.endsWith("/blobs/detail/by-id")) {
+          assert.equal(target.searchParams.get("blob_id"), id);
+          return json(blob);
+        }
+        assert.equal(target.searchParams.get("source_id"), id);
+        if (request.method === "GET") {
+          assert.equal(target.pathname, `/api/users/${user}/sources/detail/by-id`);
+          assert.equal(target.searchParams.get("limit"), "7");
+          return json(detail);
+        }
+        assert.equal(request.method, "DELETE");
+        assert.equal(target.pathname, `/api/users/${user}/sources/messages/by-id`);
+        return json({ ...complete, source_id: id, blob_id: null });
+      });
+      assert.deepEqual(await api.getBlob(user, id), blob);
+      assert.deepEqual(await api.getSource(user, id, undefined, { limit: 7 }), detail);
+      assert.equal((await api.deleteMessages(user, id, { idempotency_key: "delete", message_ids: ["1"] })).source_id, id);
+    }
   });
 
   it("does not replay a message deletion with a lost acknowledgement", async () => {
@@ -475,7 +552,7 @@ describe("fixed source identity and acknowledgement", () => {
     const api = client(async (url, init) => {
       methods.push(init.method);
       if (init.method === "POST") throw new TypeError("connection closed");
-      assert.match(url, /operations\/by-key\/luvel%3Abatch%3A1$/);
+      assert.equal(new URL(url).searchParams.get("idempotency_key"), source.idempotency_key);
       return json(complete);
     });
     await assert.rejects(api.importBlob(user, source), (error) => error instanceof MemoiaError && error.outcome === "unknown");
@@ -495,7 +572,8 @@ describe("fixed source identity and acknowledgement", () => {
       const calls = [];
       const failed = { ...complete, status: "failed", result: null, error: { code, retryable: true } };
       const api = client(async (url, init) => {
-        calls.push({ path: new URL(url).pathname, method: init.method, body: init.body });
+        const target = new URL(url);
+        calls.push({ path: target.pathname, key: target.searchParams.get("idempotency_key"), method: init.method, body: init.body });
         if (calls.length === 1) return json({ detail: { code, retryable: true } }, 409);
         if (init.method === "GET") return json(failed);
         return json(complete);
@@ -508,7 +586,8 @@ describe("fixed source identity and acknowledgement", () => {
       assert.deepEqual(operation, failed);
       assert.deepEqual(await api.retryOperation(user, operation.operation_id), complete);
       assert.deepEqual(calls.map(({ method }) => method), ["POST", "GET", "POST"]);
-      assert.match(calls[1].path, /operations\/by-key\/luvel%3Abatch%3A1$/);
+      assert.equal(calls[1].path, `/api/users/${user}/operations/by-key`);
+      assert.equal(calls[1].key, source.idempotency_key);
       assert.match(calls[2].path, /operations\/44444444-4444-4444-8444-444444444444\/retry$/);
       assert.equal(calls[2].body, undefined);
     }

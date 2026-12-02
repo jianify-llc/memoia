@@ -2,8 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Database } from "../src/db";
-import { getSource } from "../src/facts";
-import { context, getEvents, search } from "../src/retrieval";
+import { getBlob, getSource, stageImport } from "../src/facts";
+import { context, getEvents, queryFacts, search } from "../src/retrieval";
 
 const id = (n: number) =>
   `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -67,7 +67,7 @@ test("search ranks and bounds associated candidates before loading evidence", as
       [userId, projectId],
     );
     await db.query(
-      "INSERT INTO memoia.memory_blobs(id,user_id,project_id,source_id,message_ids,status) VALUES($3,$1,$2,'s','[\"m\"]','active'),($4,$1,$2,'other','[\"m\"]','active')",
+      "INSERT INTO memoia.memory_blobs(id,user_id,project_id,source_id,message_ids,status,external_id) VALUES($3,$1,$2,'s','[\"m\"]','active','s'),($4,$1,$2,'other','[\"m\"]','active',NULL)",
       [userId, projectId, blob, otherBlob],
     );
     await db.query(
@@ -148,10 +148,40 @@ test("search ranks and bounds associated candidates before loading evidence", as
     );
     assert.equal(factReads.length, 3);
 
+    const queried = await queryFacts(runtime, { userId, projectId }, { query: "hiking" });
+    const publicIds = [["s", "s"], [otherBlob, otherBlob]];
+    assert.deepEqual(result.facts.map((fact) => [fact.blob_id, fact.evidence.blob_id]), publicIds);
+    assert.deepEqual(queried.facts.map((fact) => [fact.blob_id, fact.evidence.blob_id]), publicIds);
+    const recalledContext = await context(runtime, { userId, projectId }, {});
+    assert.ok(recalledContext.context.includes('"blob_id":"s"'));
+    assert.ok(recalledContext.context.includes(`"blob_id":"${otherBlob}"`));
+    assert.ok(!recalledContext.context.includes(`"blob_id":"${blob}"`));
+
     const source = await getSource(runtime, { userId, projectId }, "other");
     assert.deepEqual(source.evidence[0]?.source_messages, [
       { message_id: "m", recorded_at: "2026-02-01T00:00:00.000000Z", time_zone: null },
     ]);
+
+    const scope = { userId, projectId };
+    assert.equal((await getBlob(runtime, scope, otherBlob)).source_id, "other");
+    const staged = await stageImport(
+      { ...runtime, db, deadline: Date.now() + 30_000 },
+      scope,
+      {
+        source_id: otherBlob,
+        idempotency_key: "colliding-session",
+        messages: [{
+          message_id: "new-message",
+          role: "user",
+          content: "New session",
+          occurred_at: "2026-03-01T00:00:00Z",
+        }],
+      },
+    );
+    assert.equal(staged.blob_id, otherBlob);
+    const readStart = reads.length;
+    assert.equal((await getBlob(runtime, scope, staged.blob_id)).source_id, otherBlob);
+    assert.equal(reads[readStart]?.count, 1, "only the selected session reaches projection");
 
     const coordinates = Array(1536).fill(0.01);
     const vector = JSON.stringify(coordinates);
@@ -178,7 +208,6 @@ test("search ranks and bounds associated candidates before loading evidence", as
         transaction: () => assert.fail("semantic retrieval must use standalone SQL"),
       },
     };
-    const scope = { userId, projectId };
     const query = "no lexical matches for this query";
     const semantic = await search(vectorRuntime, scope, { query });
     assert.equal(semantic.facts[0]?.id, strong);

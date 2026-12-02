@@ -61,8 +61,12 @@ const targets = {
   validateHistoryQuery: ["get", `${route}/history`, "query"],
   validateOperationsQuery: ["get", `${route}/operations`, "query"],
   validateMaintenance: ["get", `${route}/maintenance`, "response"],
-  validateFactFlushConflict: ["post", `${route}/blobs/{blob_id}/flush`, 409],
-  validateFactFlushInput: ["post", `${route}/blobs/{blob_id}/flush`, "request"],
+  validateOperationKeyQuery: ["get", `${route}/operations/by-key`, "query"],
+  validateBlobIdQuery: ["get", `${route}/blobs/detail/by-id`, "query"],
+  validateSourceIdQuery: ["delete", `${route}/sources/messages/by-id`, "query"],
+  validateFactFlushQuery: ["post", `${route}/blobs/flush`, "query"],
+  validateFactFlushConflict: ["post", `${route}/blobs/flush`, 409],
+  validateFactFlushInput: ["post", `${route}/blobs/flush`, "request"],
   validateFlushInput: ["post", `${route}/flush`, "request"],
   validateProjects: ["get", "/api/projects", "response"],
   validateProject: ["post", "/api/projects", "response"],
@@ -105,6 +109,9 @@ const bundled = await build({
 const generated = {
   "openapi.ts": astToString(await openapiTS(api, { defaultNonNullable: false })),
   "validators.js": `// Generated from server OpenAPI; do not edit.\n${bundled.outputFiles[0].text}`,
+  "validators.d.ts": `// Generated from server OpenAPI; do not edit.\n${Object.keys(refs)
+    .map((name) => `export function ${name}(value: unknown): boolean;`)
+    .join("\n")}\n`,
   "manifest.json": `${JSON.stringify({ sdkVersion, openapiSha256: createHash("sha256").update(apiText).digest("hex") }, null, 2)}\n`,
 };
 const checking = process.argv.includes("--check");

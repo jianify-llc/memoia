@@ -127,11 +127,12 @@ export async function getBlob(
   scope: UserScope,
   blobId: string,
 ) {
-  const { rows } = await runtime.db.query(blobQuery + " AND (b.external_id=$3 OR (b.external_id IS NULL AND b.id::text=lower($3)))", [
-    scope.userId,
-    scope.projectId,
-    blobId,
-  ]);
+  const { rows } = await runtime.db.query(
+    `${blobQuery}
+      AND (b.external_id=$3 OR (b.external_id IS NULL AND b.id::text=lower($3)))
+      ORDER BY (b.external_id IS NOT NULL) DESC LIMIT 1`,
+    [scope.userId, scope.projectId, blobId],
+  );
   if (!rows.length)
     throw new SourceError("blob_not_found", "Blob not found", 404);
   return (await publicBlobs(runtime, scope, rows))[0];

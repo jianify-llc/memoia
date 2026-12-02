@@ -103,7 +103,7 @@ export default {
       const pathId = decodeURIComponent(url.pathname.split("/").at(-1));
       const marker = input
         ? (input.source_id ?? input.query).slice("probe:".length)
-        : forgetMarkers[pathId] ?? pathId;
+        : url.searchParams.get("idempotency_key") ?? forgetMarkers[pathId] ?? pathId;
       calls.push({
         marker, origin: url.origin, method: request.method,
         path: url.pathname, body,
@@ -180,6 +180,7 @@ describe("Memoia SDK in the real workerd runtime", { concurrency: false }, () =>
       const [call] = received(marker);
       assert.equal(received(marker).length, 1);
       assert.equal(call.method, "GET");
+      assert.equal(call.path, `/api/users/${userId}/operations/by-key`);
       assert.equal(call.body, "");
       assert.equal(call.authorization, `Bearer ${apiKey}`);
       assert.equal(call.cacheControl, "no-cache");

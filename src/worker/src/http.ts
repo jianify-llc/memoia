@@ -414,10 +414,15 @@ export function createApp(
       ).stageImport(runtime(c), scope(c), body(c, "Import")),
     ),
   );
-  app.post("/api/users/:user_id/blobs/:blob_id/flush", async (c) =>
+  const flushFactBlob = async (c: C, blobId: string) =>
     receipt(c, await (await import("./fact-flush.js")).flushBlob(
-      runtime(c), scope(c), c.req.param("blob_id"), body(c, "FactFlushInput"),
-    )),
+      runtime(c), scope(c), blobId, body(c, "FactFlushInput"),
+    ));
+  app.post("/api/users/:user_id/blobs/flush", (c) =>
+    flushFactBlob(c, check("FactFlushQuery", c.req.query()).blob_id),
+  );
+  app.post("/api/users/:user_id/blobs/:blob_id/flush", (c) =>
+    flushFactBlob(c, c.req.param("blob_id")),
   );
   app.get("/api/users/:user_id/operations", async (c) => {
     const p = page(c, { limit: 50, offset: 0 });
@@ -427,12 +432,13 @@ export function createApp(
       ).listOperations(runtime(c), scope(c), p.limit, p.offset),
     });
   });
-  app.get("/api/users/:user_id/operations/by-key/:key", async (c) =>
-    c.json(
-      await (
-        await factApi()
-      ).getOperation(runtime(c), scope(c), { key: c.req.param("key") }),
-    ),
+  const operationByKey = async (c: C, key: string) =>
+    c.json(await (await factApi()).getOperation(runtime(c), scope(c), { key }));
+  app.get("/api/users/:user_id/operations/by-key", (c) =>
+    operationByKey(c, check("OperationKeyQuery", c.req.query()).idempotency_key),
+  );
+  app.get("/api/users/:user_id/operations/by-key/:key", (c) =>
+    operationByKey(c, c.req.param("key")),
   );
   app.get("/api/users/:user_id/operations/:operation_id", async (c) =>
     c.json(
@@ -474,44 +480,32 @@ export function createApp(
       ).listSources(runtime(c), scope(c), p.limit, p.offset),
     });
   });
-  app.get("/api/users/:user_id/sources/:source_id", async (c) => {
+  const sourceDetail = async (c: C, sourceId: string) => {
     const p = page(c, {
       limit: 50,
       message_offset: 0,
       blob_offset: 0,
       evidence_offset: 0,
     });
-    return c.json(
-      await (
-        await factApi()
-      ).getSource(runtime(c), scope(c), c.req.param("source_id"), {
-        limit: p.limit,
-        messageOffset: p.message_offset,
-        blobOffset: p.blob_offset,
-        evidenceOffset: p.evidence_offset,
-      }),
-    );
-  });
-  app.delete("/api/users/:user_id/sources/:source_id/messages", async (c) =>
-    receipt(
-      c,
-      await (
-        await factApi()
-      ).deleteMessages(
-        runtime(c),
-        scope(c),
-        c.req.param("source_id"),
-        body(c, "MessageDeletion"),
-      ),
-    ),
-  );
-  app.get("/api/users/:user_id/blobs/:blob_id", async (c) =>
-    c.json(
-      await (
-        await factApi()
-      ).getBlob(runtime(c), scope(c), c.req.param("blob_id")),
-    ),
-  );
+    return c.json(await (await factApi()).getSource(runtime(c), scope(c), sourceId, {
+      limit: p.limit,
+      messageOffset: p.message_offset,
+      blobOffset: p.blob_offset,
+      evidenceOffset: p.evidence_offset,
+    }));
+  };
+  const sourceQueryId = (c: C) => check("SourceIdQuery", { source_id: c.req.query("source_id") }).source_id;
+  app.get("/api/users/:user_id/sources/detail/by-id", (c) => sourceDetail(c, sourceQueryId(c)));
+  app.get("/api/users/:user_id/sources/:source_id", (c) => sourceDetail(c, c.req.param("source_id")));
+  const removeMessages = async (c: C, sourceId: string) =>
+    receipt(c, await (await factApi()).deleteMessages(runtime(c), scope(c), sourceId, body(c, "MessageDeletion")));
+  app.delete("/api/users/:user_id/sources/messages/by-id", (c) => removeMessages(c, sourceQueryId(c)));
+  app.delete("/api/users/:user_id/sources/:source_id/messages", (c) => removeMessages(c, c.req.param("source_id")));
+  const blobDetail = async (c: C, blobId: string) =>
+    c.json(await (await factApi()).getBlob(runtime(c), scope(c), blobId));
+  app.get("/api/users/:user_id/blobs/detail/by-id", (c) =>
+    blobDetail(c, check("BlobIdQuery", c.req.query()).blob_id));
+  app.get("/api/users/:user_id/blobs/:blob_id", (c) => blobDetail(c, c.req.param("blob_id")));
   app.put("/api/users/:user_id/facts/:fact_id", async (c) =>
     receipt(
       c,
