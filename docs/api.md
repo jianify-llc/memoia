@@ -176,7 +176,9 @@ POST search 的 `query` 保留在请求正文：并行计算查询向量和文�
 
 Luvel 用固定 Fact 回执确认批次/删除，不等待 Event ID；派生失败不得重新导入。压缩、任务调度、Mem0 分支和删除补偿仍由 Luvel 负责。Inspector 保留原页面/可选 Playground，展示状态、原 flush 操作恢复与故事字段；同源写入保护和失败不得报成功不变。
 
-所有写请求只发送一次；HTTP5xx/超时/响应丢失为未知提交，先查回执。retryable=true 的 write_conflict/lease_lost 表示明确未提交，不授权 SDK 盲目重放。安全读可有限退避，幂等键由调用方持有。项目/key scope、到期/撤销逐请求校验，缺少凭据失败关闭，不能跨项目。
+SDK 的写请求只发送一次。HTTP 5xx、超时或响应丢失时，持有 Operation 或幂等键的调用方先查原回执。`retryable=true` 的 `write_conflict`／`lease_lost` 表示明确未提交，后续恢复由调用方决定。安全读可有限退避，幂等键由调用方持有。每次请求按项目、scope、到期和撤销状态核验凭据。
+
+凭据管理的明文只随成功响应返回。创建 API Key 时用本次操作可识别的名称，响应丢失后由仍有效的管理员凭据查 `GET /api/projects/{project_id}/keys`，核对并撤销已创建但未收到明文的 Key。项目 Token 轮换提交时原值立即失效。轮换前准备可独立使用的根凭据或项目管理员 Key，响应丢失时通过它恢复管理访问。
 
 ## 迁移、发布与验证
 
@@ -196,6 +198,6 @@ SDK 0.10.0 新增 `queryFacts`、`queryEvents`、`queryProfiles`，分别对应 
 
 用量按模型调用实时累加。项目日用量查询最多返回最近 30 天（含当天），每天清理已过期的计数。当月额度使用独立的月汇总。
 
-`GET /api/project/usage/events?date=2026-11-16&user_id=<uuid>&limit=100` 读取当前项目的逐次用量。可按项目内用户过滤，每页最多 100 条，按原查询传回 `next_cursor` 续读。首页的 `first_recorded_date` 是项目或所选用户的首个记录日，与该页明细来自同一快照；请求日期无明细时仍返回首日。TypeScript SDK 使用 `listUsageEvents`。
+`GET /api/project/usage/events?date=2026-11-16&user_id=<uuid>&limit=100` 读取当前项目的逐次用量。可按项目内用户过滤，每页最多 100 条，按数据库保存的 UTC 入账时间（毫秒精度）和明细 ID 升序。按原查询传回 `next_cursor` 续读。首页的 `first_recorded_date` 是项目或所选用户的首个记录日，与该页明细来自同一快照；请求日期无明细时仍返回首日。TypeScript SDK 使用 `listUsageEvents`。
 
 `date` 按明细写入时的 UTC 日过滤，`occurred_at` 用于按发生时间归账。使用明细 ID 去重。明细包括实际 Fact 抽取、派生维护和 embedding 的供应商、模型、服务层级及可用的 Token 数据。暂存、封批登记和回执查询不记模型用量。缺少供应商计量时数值为 `null`，账号删除时清除该账号的明细。

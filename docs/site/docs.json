@@ -50,21 +50,14 @@
   "navbar": {
     "links": [
       {
-        "label": "Support",
-        "href": "https://github.com/memodb-io/memobase?tab=readme-ov-file#support"
+        "label": "GitHub",
+        "href": "https://github.com/jianify-llc/memoia"
       }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://app.memobase.io/dashboard"
-    }
+    ]
   },
   "footer": {
     "socials": {
-      "x": "https://x.com/memobase_io",
-      "github": "https://github.com/memodb-io",
-      "discord": "https://discord.gg/YdgwU4d9NB"
+      "github": "https://github.com/jianify-llc/memoia"
     }
   },
   "integrations": {

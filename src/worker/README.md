@@ -2,7 +2,7 @@
 
 Cloudflare Worker and Node/Docker adapters share one TypeScript service. Local checks do not imply deployment or Test acceptance.
 
-The Worker serves the existing `/api` contract. Luvel's original Task calls Fact imports synchronously through the SDK's injected `fetch`; only unified maintenance uses Memoia's Queue. PostgreSQL `memoia` owns Operations, receipts, fixed Blobs, leases and all memory; Queue messages carry only identities.
+The Worker serves the [`/api` contract](../../docs/api.md). An append returns `202 staged`. A separate Blob flush fixes the append range and creates a Fact task, which the caller follows through its Operation receipt. PostgreSQL owns Operations, receipts, Blobs, leases and memory. Cloudflare Queue wakes Fact and Profile/Event maintenance tasks by identity. Node polls the same PostgreSQL tasks.
 
 ## Local checks
 

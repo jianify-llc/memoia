@@ -1,12 +1,14 @@
 # Fact 与维护 Prompt 效果比较
 
-## 当前结论（2026-10-24）
+## 历史结论（2026-10-24）
+
+本页记录各轮当时的实验，不代表当前版本状态。文中 `.local-ci-results` 报告当时仅保留在本机，不在仓库中；下述结果无法通过本仓库的相对链接查看。
 
 用户确认保留 Fact 默认 `gpt-6-luna / high / standard`，停止本轮 Prompt 微调。
 同四组输入的12次真实抽取均完成；High/Pro、XHigh/Standard未显示稳定净质量收益，
 费用分别为High/Standard的3.29倍、1.91倍，平均耗时约70秒，基准约38秒。
 这是小样本比较，不是长期错误率或零错误保证。Pro 模式合同撤回由另一会话按用户另行授权处理。
-详见[参数对照及首次结果](../../../.local-ci-results/luna-reasoning-comparison-20261024/REPORT.md)。
+参数对照及首次结果当时记录在本机 `.local-ci-results/luna-reasoning-comparison-20261024/REPORT.md`。
 
 基准仍存在独立确认未单独保留、多余证据依赖、个别关系漏记和正文限定缺少组内依据。
 这些作为已知模型质量限制保留，不通过放宽评分、反复重跑或继续堆Prompt宣称消除。
@@ -14,8 +16,8 @@
 
 本轮已完成冻结候选的一条本地真实链路：正常导入、人工纠错、删除消息及三次自动 flush，
 均首次完成。纠错保留原 ID 的两条 Profile、两条 Event；删除只清除失去支撑的内容，
-有独立证据的演出、感受和计划继续保留。相关回归 89 项通过。详见
-[首次链路结果](../../../.local-ci-results/review-scope-real-20261024/REPORT.md)。
+有独立证据的演出、感受和计划继续保留。相关回归 89 项通过。
+首次链路结果当时记录在本机 `.local-ci-results/review-scope-real-20261024/REPORT.md`。
 
 仍有一处派生证据缺口：计划 Event 保留团名，但未关联提供团名的存活 Fact；
 代码保存了模型原样提交的关联。这不是必处理范围漏项或数据库误删，仍不能标为语义全通过。
@@ -23,8 +25,9 @@
 
 测试期间另一会话修改了模式相关代码，本次结果只覆盖未重启的原冻结进程，
 不替代最新 Standard-only 组合的回归与验收。样本经正常用户删除清理，独立本地资源已回收。
-此前[首次失败记录](../../../.local-ci-results/impact-keep-real-20261024/REPORT.md)及
-[合同回归](../../../.local-ci-results/review-scope-contract-20261024/REPORT.md)继续保留。
+此前首次失败记录及合同回归当时分别记录在本机
+`.local-ci-results/impact-keep-real-20261024/REPORT.md` 和
+`.local-ci-results/review-scope-contract-20261024/REPORT.md`。
 抽取残余误差的接受不放宽删除、纠错、隔离和旧执行者提交保护。
 
 本轮改造仍有未提交代码及前向迁移；提交、推送、共享Test迁移和部署验收分别确认。
