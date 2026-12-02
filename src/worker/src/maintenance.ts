@@ -14,8 +14,6 @@ import { reasoningEffort, type ReasoningEffort } from "./config.js";
 import { inSpan } from "./observability.js";
 import {
   assertRunning,
-  closeRuntime,
-  createRuntime,
   type Runtime,
   type Wakeup,
 } from "./runtime.js";
@@ -886,18 +884,13 @@ export async function consume(runtime: Runtime, message: Wakeup) {
         signal: runtime.signal,
         renew: () => maintenanceTasks.renewInTx(runtime.db, c.id, c.owner),
         onTimeout: async () => {
-          const isolated = createRuntime(runtime.env);
-          try {
-            await maintenanceTasks.revokeInTx(
-              isolated.db,
-              c.id,
-              { code: "maintenance_timeout", retryable: true },
-              maintenanceRetryPolicy,
-              c.owner,
-            );
-          } finally {
-            await closeRuntime(isolated);
-          }
+          await maintenanceTasks.revokeInTx(
+            runtime.db,
+            c.id,
+            { code: "maintenance_timeout", retryable: true },
+            maintenanceRetryPolicy,
+            c.owner,
+          );
         },
         execute: async (budget) => {
           const sliceRuntime = {

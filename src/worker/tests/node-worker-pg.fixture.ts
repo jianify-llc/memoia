@@ -304,11 +304,13 @@ try {
     const op = await flush(runtime, scope, "cleanup-contention");
     const statement = db.query.bind(db);
     let cleanupAttempts = 0;
+    let usageCleanupAttempts = 0;
     t.mock.method(db, "query", async (...args: Parameters<Database["query"]>) => {
       if (args[2] === "purge_expired_inputs") {
         cleanupAttempts++;
         throw new Error("local cleanup failure");
       }
+      if (args[0].includes("DELETE FROM memoia.usage_counters")) usageCleanupAttempts++;
       return statement(...args);
     });
     const worker = startMaintenanceWorker(runtime.env, db, {
@@ -323,6 +325,7 @@ try {
         await new Promise((resolve) => setTimeout(resolve, 20));
       assert.equal((await task(op.operation_id))?.status, "succeeded");
       assert.equal(cleanupAttempts, 1);
+      assert.equal(usageCleanupAttempts, 1);
     } finally {
       assert.equal(await worker.stop(5000), true);
     }

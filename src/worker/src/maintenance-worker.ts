@@ -45,14 +45,20 @@ export function startMaintenanceWorker(
           nextCleanup = Date.now() + 5 * 60_000;
           try {
             await purgeExpiredInputs(runtime);
-            if (Date.now() >= nextUsageCleanup) {
-              await purgeExpiredUsage(database);
-              nextUsageCleanup = Date.now() + 24 * 60 * 60_000;
-            }
           } catch {
             console.warn(
               JSON.stringify({ event: "maintenance_cleanup_failed" }),
             );
+          }
+          if (Date.now() >= nextUsageCleanup) {
+            try {
+              await purgeExpiredUsage(database);
+              nextUsageCleanup = Date.now() + 24 * 60 * 60_000;
+            } catch {
+              console.warn(
+                JSON.stringify({ event: "maintenance_usage_cleanup_failed" }),
+              );
+            }
           }
         }
         const ready = await pollMaintenance(runtime, concurrency - active.size);
