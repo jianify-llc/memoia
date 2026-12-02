@@ -325,12 +325,6 @@ export async function recordUsage(
       );
     }
   }
-  if (malformed)
-    throw new SourceError(
-      "maintenance_usage_invalid",
-      "Provider returned invalid token usage",
-      502,
-    );
   try {
     if (!complete) {
       await addUsage(runtime.db, projectId, { llm_usage_unknown: 1 });
@@ -397,6 +391,12 @@ export async function recordUsage(
       }),
     );
   }
+  if (malformed)
+    throw new SourceError(
+      "maintenance_usage_invalid",
+      "Provider returned invalid token usage",
+      502,
+    );
   if (kind === "agent_loop" && output != null && Number(output) > 32768)
     throw new SourceError(
       "maintenance_completion_length",

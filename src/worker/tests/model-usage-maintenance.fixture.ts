@@ -121,17 +121,10 @@ test("malformed maintenance usage stops before tools, fallback or commit", async
         const db = new Database(
           "postgresql://unused:unused@127.0.0.1:1/unused",
         );
-        const sqlCalls: string[] = [];
+        const calls: Array<{ sql: string; values: unknown[] }> = [];
         let requests = 0;
-        db.transaction = async (fn: any) =>
-          fn({
-            query: async (statement: string) => {
-              sqlCalls.push(statement);
-              return { rows: [], rowCount: 1 };
-            },
-          });
-        db.query = async (statement) => {
-          sqlCalls.push(statement);
+        const query: Database["query"] = async (sql, values = []) => {
+          calls.push({ sql, values });
           return {
             rows: [],
             rowCount: 1,
@@ -140,6 +133,8 @@ test("malformed maintenance usage stops before tools, fallback or commit", async
             fields: [],
           };
         };
+        db.query = query;
+        db.transaction = async (fn) => fn({ query });
         const context = new MaintenanceContext(
           {
             db,
@@ -207,16 +202,14 @@ test("malformed maintenance usage stops before tools, fallback or commit", async
             1,
             "malformed usage cannot trigger standard fallback or SDK retry",
           );
-          assert.equal(
-            sqlCalls.length,
-            usage.output_tokens > 32768 ? 2 : 1,
-            "only unknown usage recording is permitted before rejecting the overlong response",
+          assert.deepEqual(
+            calls
+              .filter(({ sql }) => sql.includes("INSERT INTO memoia.usage_counters"))
+              .map(({ values }) => [values[1], values[2]]),
+            [[["llm_usage_unknown"], [1]]],
           );
-          assert.ok(
-            sqlCalls.every((statement) =>
-              statement.includes("INSERT INTO memoia.usage_"),
-            ),
-          );
+          assert.equal(calls.length, 2, "only the usage detail and unknown counter are written");
+          assert.ok(calls.every(({ sql }) => sql.includes("INSERT INTO memoia.usage_")));
         } finally {
           await db.close();
         }
