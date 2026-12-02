@@ -400,20 +400,41 @@ async function readRegistration(sql: Sql, scope: UserScope, key: string, kind: s
   return existing;
 }
 
-async function ensureSource(sql: Sql, scope: UserScope, sourceId: string) {
+const lockUserForWrite = (tx: Sql, scope: UserScope) => tx.query(
+  "SELECT 1 FROM memoia.users WHERE id=$1 AND project_id=$2 FOR KEY SHARE",
+  [scope.userId, scope.projectId],
+);
+
+// Append and retract share the Source lock through commit. Take the parent
+// FK lock first so forgetting cannot take users and then wait for this Source.
+async function lockSourceForWrite(tx: Sql, scope: UserScope, sourceId: string) {
   const args = [scope.userId, scope.projectId];
-  await sql.query(
-    "INSERT INTO memoia.users (id,project_id,additional_fields) VALUES ($1,$2,'{}'::jsonb) ON CONFLICT DO NOTHING",
-    args,
+  if (!(await lockUserForWrite(tx, scope)).rowCount) {
+    const created = await tx.query(
+      "INSERT INTO memoia.users (id,project_id,additional_fields) VALUES ($1,$2,'{}'::jsonb) ON CONFLICT DO NOTHING",
+      args,
+    );
+    if (!created.rowCount && !(await lockUserForWrite(tx, scope)).rowCount)
+      throw new SourceError("user_not_found", "User not found", 404);
+  }
+  const sourceArgs = [...args, sourceId];
+  const lockSource = () => tx.query(
+    "SELECT 1 FROM memoia.memory_sources WHERE user_id=$1 AND project_id=$2 AND source_id=$3 FOR NO KEY UPDATE",
+    sourceArgs,
   );
-  await sql.query(
-    "INSERT INTO memoia.memory_sources (user_id,project_id,source_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
-    [...args, sourceId],
-  );
+  if (!(await lockSource()).rowCount) {
+    const created = await tx.query(
+      "INSERT INTO memoia.memory_sources (user_id,project_id,source_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+      sourceArgs,
+    );
+    if (!created.rowCount) await lockSource();
+  }
 }
 
 async function checkForgottenUser(db: Sql, scope: UserScope, error: unknown) {
-  if (isForgottenUser(error) || ((error as { code?: string }).code === "23503" && (await db.query(
+  const missing = (error as { code?: string }).code === "23503" ||
+    (error instanceof SourceError && error.code === "user_not_found");
+  if (isForgottenUser(error) || (missing && (await db.query(
     "SELECT 1 FROM memoia.memory_user_tombstones WHERE user_id=$1 AND project_id=$2",
     [scope.userId, scope.projectId],
   )).rowCount))
@@ -504,56 +525,55 @@ async function appendImport(runtime: Runtime, scope: UserScope, input: ImportInp
   const prior = await readRegistration(db, scope, key, "append", digest);
   if (prior) return publicOperation({ ...prior, external_id: sourceId });
 
-  await ensureSource(db, scope, sourceId);
   const scopeArgs = [scope.userId, scope.projectId, sourceId];
   const ids = messages.map((m) => m.message_id);
   const hashes = await Promise.all(messages.map(messageHash));
-  const known = (await db.query(
-    "SELECT message_id,content_hash,time_zone,deleted,processed FROM memoia.memory_messages WHERE user_id=$1 AND project_id=$2 AND source_id=$3 AND message_id=ANY($4::text[])",
-    [...scopeArgs, ids],
-  )).rows;
-  const knownById = new Map(known.map((row) => [row.message_id, row]));
-  const conflict = () => new SourceError(
-    "message_conflict", "Message identity has different content, visual description, role or recording time", 409,
-  );
-  const novel: SourceMessage[] = [];
-  const changed: { message: SourceMessage; hash: string }[] = [];
-  let hasLiveInput = false;
-  messages.forEach((message, index) => {
-    const row = knownById.get(message.message_id);
-    if ((row?.content_hash && row.content_hash !== hashes[index]) ||
-        (row?.time_zone && message.time_zone && row.time_zone !== message.time_zone))
-      throw conflict();
-    if (!row?.deleted) {
-      hasLiveInput = true;
-      if (!row?.processed) novel.push(message);
-    }
-    if (!row || (!row.deleted && !row.processed) || (!row.time_zone && message.time_zone))
-      changed.push({ message, hash: hashes[index] });
-  });
-  const saved = {
-    ...payload, messages: novel,
+  const saved = pythonJson({
+    ...payload,
     ...(input.maintenance_reasoning_effort === undefined ? {} :
       { maintenance_reasoning_effort: input.maintenance_reasoning_effort }),
-  };
-  // Persist pending input alongside the message identities it refers to. A
-  // concurrent retract either removes both or finishes before this append.
-  const { rows: [registration] } = await db.query(
-    `WITH messages AS (
+  });
+  const blobId = crypto.randomUUID();
+  const operationId = crypto.randomUUID();
+  const inputIds = JSON.stringify(ids);
+  const retention = inputRetention(runtime);
+  let receipt: QueryResultRow | undefined;
+  try {
+    receipt = await db.transaction(async (tx) => {
+      await lockSourceForWrite(tx, scope, sourceId);
+      const known = (await tx.query(
+        "SELECT message_id,content_hash,time_zone,deleted,processed FROM memoia.memory_messages WHERE user_id=$1 AND project_id=$2 AND source_id=$3 AND message_id=ANY($4::text[])",
+        [...scopeArgs, ids],
+      )).rows;
+      const knownById = new Map(known.map((row) => [row.message_id, row]));
+      const changed: { message: SourceMessage; hash: string }[] = [];
+      let hasLiveInput = false;
+      messages.forEach((message, index) => {
+        const row = knownById.get(message.message_id);
+        if ((row?.content_hash && row.content_hash !== hashes[index]) ||
+            (row?.time_zone && message.time_zone && row.time_zone !== message.time_zone))
+          throw new SourceError(
+            "message_conflict", "Message identity has different content, visual description, role or recording time", 409,
+          );
+        if (!row?.deleted) hasLiveInput = true;
+        if (!row || (!row.deleted && !row.processed) || (!row.time_zone && message.time_zone))
+          changed.push({ message, hash: hashes[index] });
+      });
+      // Fact publication can still mark rows processed. Use the flags returned
+      // by the upsert when deciding which input belongs in the new receipt.
+      const { rows: [registration] } = await tx.query(
+        `WITH messages AS (
        INSERT INTO memoia.memory_messages AS target
          (user_id,project_id,source_id,message_id,content_hash,role,occurred_at,time_zone)
        SELECT $1,$2,$3,m.* FROM unnest($4::text[],$5::text[],$6::text[],$7::timestamptz[],$8::text[]) m(message_id,content_hash,role,occurred_at,time_zone)
        ORDER BY m.message_id
        ON CONFLICT (user_id,project_id,source_id,message_id) DO UPDATE SET
          time_zone=coalesce(target.time_zone,excluded.time_zone)
-       WHERE (target.content_hash IS NULL OR target.content_hash=excluded.content_hash)
-         AND (target.time_zone IS NULL OR excluded.time_zone IS NULL OR target.time_zone=excluded.time_zone)
        RETURNING message_id,processed,deleted
      ), blob AS (
        INSERT INTO memoia.memory_blobs AS b
          (id,user_id,project_id,source_id,kind,message_ids,status,external_id)
        SELECT $9,$1,$2,$3,'import',$10::jsonb,$11,$3
-       WHERE (SELECT count(*) FROM messages)=cardinality($4)
        ON CONFLICT (user_id,project_id,external_id) WHERE external_id IS NOT NULL
        DO UPDATE SET status=CASE WHEN EXCLUDED.status='active' THEN 'active' ELSE b.status END,message_ids=(
          SELECT jsonb_agg(value ORDER BY position) FROM (
@@ -575,16 +595,21 @@ async function appendImport(runtime: Runtime, scope: UserScope, input: ImportInp
        ON CONFLICT (user_id,project_id,idempotency_key) DO NOTHING
        RETURNING id,kind,status,source_id,blob_id,result,error
      )
-     SELECT EXISTS(SELECT 1 FROM blob) AS accepted,(SELECT to_jsonb(o) FROM operation o) AS receipt`,
-    [...scopeArgs, changed.map(({ message }) => message.message_id), changed.map(({ hash }) => hash),
-      changed.map(({ message }) => message.role), changed.map(({ message }) => message.occurred_at),
-      changed.map(({ message }) => message.time_zone ?? null), crypto.randomUUID(),
-      JSON.stringify(ids), hasLiveInput ? "active" : "retracted", crypto.randomUUID(),
-      key, digest, pythonJson(saved), inputRetention(runtime)],
-  );
-  if (!registration.accepted) throw conflict();
-  const op = registration.receipt;
-  const receipt = op ?? await readRegistration(db, scope, key, "append", digest);
+     SELECT * FROM operation`,
+        [...scopeArgs, changed.map(({ message }) => message.message_id), changed.map(({ hash }) => hash),
+          changed.map(({ message }) => message.role), changed.map(({ message }) => message.occurred_at),
+          changed.map(({ message }) => message.time_zone ?? null), blobId,
+          inputIds, hasLiveInput ? "active" : "retracted", operationId,
+          key, digest, saved, retention],
+      );
+      if (!registration)
+        throw new SourceError("idempotency_conflict", "Another request registered this operation", 409);
+      return registration;
+    });
+  } catch (error) {
+    if (!(error instanceof SourceError) || error.code !== "idempotency_conflict") throw error;
+    receipt = await readRegistration(db, scope, key, "append", digest);
+  }
   if (!receipt) throw new SourceError("user_not_found", "User not found", 404);
   return publicOperation({ ...receipt, external_id: sourceId });
 }
@@ -822,6 +847,7 @@ export async function commitFactFlush(
     }
   }
   const output = await runtime.db.transaction(async (tx) => {
+    await lockUserForWrite(tx, scope);
     const version = await bumpMemoryVersion(tx, scope);
     const changes = await insertFacts(tx, scope, first.blob_id, version, facts, vectors);
     await tx.query(
@@ -965,7 +991,7 @@ export async function deleteMessages(
       })),
     ];
     const completed = await runtime.db.transaction(async (tx) => {
-      await ensureSource(tx, scope, sourceId);
+      await lockSourceForWrite(tx, scope, sourceId);
       const version = await bumpMemoryVersion(tx, scope);
       if (version !== previousVersion + 1)
         throw new SourceError("write_conflict", "Fact state changed while preparing the deletion", 409, true);
@@ -1184,6 +1210,8 @@ async function correctFact(
       }
     }
     const completed = await runtime.db.transaction(async (tx) => {
+      if (!(await lockUserForWrite(tx, scope)).rowCount)
+        throw new SourceError("user_not_found", "User not found", 404);
       const version = changed ? await bumpMemoryVersion(tx, scope) : await memoryVersion(tx, scope);
       const target = [factId, scope.userId, scope.projectId, input.expected_revision];
       const applied = action === "delete"

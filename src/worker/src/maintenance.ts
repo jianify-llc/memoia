@@ -123,6 +123,20 @@ const publicationFence = `
         WHERE f.revision IS DISTINCT FROM seen.revision
       )
   )`;
+// Match user deletion's users -> state lock order before publishing FK-backed rows.
+const publicationState = (versionParam: number) => `
+  locked_user AS MATERIALIZED (
+    SELECT u.id FROM memoia.users u CROSS JOIN allowed
+    WHERE u.id=$1 AND u.project_id=$2 FOR KEY SHARE OF u
+  ), current_facts AS (
+    INSERT INTO memoia.memory_user_states AS state(user_id,project_id,version)
+    SELECT $1,$2,0 FROM locked_user
+    WHERE $${versionParam}::bigint=0 OR EXISTS (
+      SELECT 1 FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2)
+    ON CONFLICT (user_id,project_id) DO UPDATE SET version=state.version
+      WHERE state.version=$${versionParam}::bigint
+    RETURNING 1
+  )`;
 const checkpointMutation = z
   .object({
     action: z.enum(["upsert", "keep", "remove"]),
@@ -1783,9 +1797,9 @@ export class MaintenanceContext {
         "Project model configuration changed",
         true,
       );
-    const factVersion = [...this.staged.events.values()].some((change) => change.action === "upsert")
-      ? await memoryVersion(db, this.claim)
-      : 0;
+    const needsFactVersion = [...this.staged.profiles.values()].some((change) => change.action !== "keep") ||
+      [...this.staged.events.values()].some((change) => change.action === "upsert");
+    const factVersion = needsFactVersion ? await memoryVersion(db, this.claim) : 0;
     const readSet = await this.readSet(resuming);
     if (!readSet)
       return fail("maintenance_read_conflict", "Read memory changed", true);
@@ -1898,15 +1912,7 @@ export class MaintenanceContext {
       ].sort();
       // Serialize only publication with the existing Fact version write. Model I/O is already done.
       const written = await db.query(
-        `WITH ${publicationFence}, current_facts AS (
-           INSERT INTO memoia.memory_user_states AS state(user_id,project_id,version)
-           SELECT $1,$2,0 FROM allowed
-           WHERE $13::bigint=0 OR EXISTS (
-             SELECT 1 FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2)
-           ON CONFLICT (user_id,project_id) DO UPDATE SET version=state.version
-             WHERE state.version=$13::bigint
-           RETURNING 1
-         ), changed AS (
+        `WITH ${publicationFence}, ${publicationState(13)}, changed AS (
            UPDATE memoia.user_events SET event_data=$10::jsonb,
              embedding=CASE WHEN $14::boolean THEN $11 ELSE embedding END,
              version=version+1,updated_at=clock_timestamp()
@@ -1958,6 +1964,7 @@ export class MaintenanceContext {
     if (profiles.length)
       await this.publishProfiles(
         fence,
+        factVersion,
         profiles.map(([id, change]) => ({
           id,
           version: this.reads.profiles.get(id) ?? null,
@@ -1990,6 +1997,7 @@ export class MaintenanceContext {
 
   private async publishProfiles(
     fence: unknown[],
+    factVersion: number,
     changes: {
       id: string;
       version: string | null;
@@ -2053,9 +2061,9 @@ export class MaintenanceContext {
     });
     this.active();
     const written = await db.query(
-      `WITH ${publicationFence}, input AS MATERIALIZED (
+      `WITH ${publicationFence}, ${publicationState(12)}, input AS MATERIALIZED (
          SELECT p.* FROM jsonb_to_recordset($8::jsonb) AS p(id uuid,version bigint,content text,data jsonb)
-         CROSS JOIN allowed
+         CROSS JOIN current_facts
        ), removed AS (
          DELETE FROM memoia.user_profiles existing USING input
          WHERE input.content IS NULL AND existing.id=input.id AND existing.user_id=$1
@@ -2122,7 +2130,7 @@ export class MaintenanceContext {
          )
        )
        SELECT id FROM applied`,
-      [...fence, JSON.stringify(changes), crypto.randomUUID(), JSON.stringify(history), [...futureIds]],
+      [...fence, JSON.stringify(changes), crypto.randomUUID(), JSON.stringify(history), [...futureIds], factVersion],
     );
     if (written.rowCount !== changes.length)
       fail(

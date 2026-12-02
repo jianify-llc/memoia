@@ -1751,6 +1751,180 @@ try {
     }
   });
 
+  await test("a withdrawal committed after a Profile statement began prevents stale Profile and history publication", async (t) => {
+    const scope = await user();
+    const [factId] = await seedRetraction(scope, [{ content: "Went to a library", dated: true }]);
+    await db.query(
+      "UPDATE memoia.memory_blobs b SET fact_changes=$2 FROM memoia.memory_facts f WHERE f.id=$1 AND b.id=f.blob_id",
+      [factId, JSON.stringify([{ kind: "added", fact_id: factId, version: 1 }])],
+    );
+    const configured = runtime;
+    const op = await flush(configured, scope, "derive-event");
+    let modelCalls = 0;
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+      return ++modelCalls === 1 ? toolResponse("stage_profile", {
+        changes: [{ action: "upsert", content: "Enjoys library visits", topic: "interests_preferences", sub_topic: "reading", fact_ids: ["f1"] }],
+      }) : response();
+    });
+    const withdrawDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+    const transaction = withdrawDb.transaction.bind(withdrawDb);
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => { held = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    t.mock.method(withdrawDb, "transaction", (async (fn, options) =>
+      transaction(async (tx) => {
+        const result = await fn(tx);
+        held();
+        await released;
+        return result;
+      }, options)) as typeof withdrawDb.transaction);
+    const query = db.query.bind(db);
+    let withdrawing: ReturnType<typeof deleteMessages> | undefined;
+    t.mock.method(db, "query", (async (sql, values, operation) => {
+      if (sql.includes("INSERT INTO memoia.user_profiles") && !withdrawing) {
+        withdrawing = deleteMessages({ ...configured, db: withdrawDb }, scope, "s", {
+          idempotency_key: "withdraw-date", message_ids: ["withdrawn"],
+        });
+        await Promise.race([holding, withdrawing]);
+        const writing = query(sql, values, operation);
+        // Confirm the Profile statement is waiting on the same version row.
+        try {
+          for (let i = 0; i < 50; i++) {
+            const waiting = (await query(
+              "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%current_facts AS%'",
+            )).rowCount;
+            if (waiting) break;
+            if (i === 49) assert.fail("Profile did not wait for the in-flight withdrawal");
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+        } finally {
+          release();
+          await writing.catch(() => undefined);
+        }
+        return writing;
+      }
+      return query(sql, values, operation);
+    }) as typeof db.query);
+    try {
+      await consume(configured, wake(scope, op.operation_id));
+      assert.equal((await withdrawing)?.status, "completed");
+      assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "retry_wait");
+      assert.equal((await db.query(
+        "SELECT id FROM memoia.user_profiles WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
+      )).rowCount, 0);
+      assert.equal((await db.query(
+        "SELECT id FROM memoia.memory_profile_revisions WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
+      )).rowCount, 0);
+    } finally {
+      release();
+      await withdrawing?.catch(() => undefined);
+      await withdrawDb.close();
+    }
+  });
+
+  for (const kind of ["profile", "event"] as const) {
+    await test(`permanent forgetting completes during ${kind} publication`, async (t) => {
+      const scope = await user();
+      const [factId] = await seedRetraction(scope, [{ content: "Went to a library", dated: true }]);
+      await db.query(
+        "UPDATE memoia.memory_blobs b SET fact_changes=$2 FROM memoia.memory_facts f WHERE f.id=$1 AND b.id=f.blob_id",
+        [factId, JSON.stringify([{ kind: "added", fact_id: factId, version: 1 }])],
+      );
+      await db.query(
+        "INSERT INTO memoia.memory_user_states (user_id,project_id,version) VALUES ($1,$2,1)",
+        [scope.userId, projectId],
+      );
+      const op = await flush(runtime, scope, `forget-during-${kind}`);
+      let calls = 0;
+      t.mock.method(globalThis, "fetch", async () => ++calls === 1
+        ? toolResponse(kind === "profile" ? "stage_profile" : "stage_event", {
+            changes: [kind === "profile"
+              ? { action: "upsert", content: "Enjoys library visits", topic: "interests_preferences", sub_topic: "reading", fact_ids: ["f1"] }
+              : { action: "upsert", content: "Visited a library", fact_ids: ["f1"] }],
+          })
+        : response());
+      const suffix = crypto.randomUUID().replaceAll("-", "");
+      const func = `memoia.test_pause_${suffix}`;
+      const trigger = `test_pause_${suffix}`;
+      const gateKey = Math.floor(Math.random() * 1000000000) + 1000000000;
+      const gateDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+      const forgetDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const gateLocked = new Promise<void>((resolve) => { locked = resolve; });
+      let gate: Promise<void> | undefined;
+      let forgetting: ReturnType<typeof forgetUser> | undefined;
+      let coordinationError: unknown;
+      let publicationError: unknown;
+      const waitFor = async (condition: () => Promise<boolean>, message: string) => {
+        for (let i = 0; i < 200; i++) {
+          if (await condition()) return;
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+        assert.fail(message);
+      };
+      try {
+        await db.query(`CREATE FUNCTION ${func}() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN PERFORM pg_advisory_xact_lock(${gateKey}); RETURN NEW; END $$`);
+        await db.query(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON memoia.memory_user_states
+          FOR EACH ROW WHEN (OLD.user_id = '${scope.userId}'::uuid) EXECUTE FUNCTION ${func}()`);
+        gate = gateDb.transaction(async (tx) => {
+          await tx.query("SELECT pg_advisory_xact_lock($1)", [gateKey]);
+          locked();
+          await released;
+        });
+        await gateLocked;
+        const query = db.query.bind(db);
+        t.mock.method(db, "query", (async (sql, values, operation) => {
+          if (sql.includes(`INSERT INTO memoia.user_${kind === "profile" ? "profiles" : "events"}`) && !forgetting) {
+            const publishing = query(sql, values, operation);
+            try {
+              await waitFor(async () => Boolean((await query(
+                "SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE '%current_facts AS%'",
+              )).rowCount), "publication did not reach the state update");
+              forgetting = forgetUser({ ...runtime, db: forgetDb }, scope);
+              void forgetting.catch(() => undefined);
+              await waitFor(async () => Boolean((await query(
+                "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DELETE FROM memoia.users%'",
+              )).rowCount), "forgetting did not reach the concurrent deletion");
+            } catch (error) {
+              coordinationError = error;
+              throw error;
+            } finally {
+              release();
+              await gate;
+            }
+            try {
+              return await publishing;
+            } catch (error) {
+              publicationError = error;
+              throw error;
+            }
+          }
+          return query(sql, values, operation);
+        }) as typeof db.query);
+        await consume(runtime, wake(scope, op.operation_id));
+        if (coordinationError) throw coordinationError;
+        if (publicationError) throw publicationError;
+        assert.ok(forgetting, "permanent forgetting was started during publication");
+        assert.deepEqual(await forgetting, { user_id: scope.userId, forgotten: true });
+        for (const table of ["users", "user_profiles", "user_events", "memory_profile_revisions"])
+          assert.equal((await query(`SELECT 1 FROM memoia.${table} WHERE ${table === "users" ? "id" : "user_id"}=$1 AND project_id=$2`, [scope.userId, projectId])).rowCount, 0);
+        assert.equal((await query("SELECT 1 FROM memoia.memory_user_tombstones WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId])).rowCount, 1);
+      } finally {
+        release();
+        await gate?.catch(() => undefined);
+        await forgetting?.catch(() => undefined);
+        await db.query(`DROP TRIGGER IF EXISTS ${trigger} ON memoia.memory_user_states`);
+        await db.query(`DROP FUNCTION IF EXISTS ${func}()`);
+        await gateDb.close();
+        await forgetDb.close();
+      }
+    });
+  }
+
   await test("Event vector failure leaves the Event unwritten and retries the saved Agent result", async (t) => {
     const scope = await user();
     await batch(scope, "added");

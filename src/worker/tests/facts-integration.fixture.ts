@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import type { QueryResultRow } from "pg";
 import { Database, DatabaseUnavailableError } from "../src/db";
 import { parseImportMetadata } from "../src/canonical";
 import {
@@ -31,11 +32,12 @@ test("large processed imports batch identity checks and record deletion in the r
   const reads: string[] = [];
   const trackedDb = new Proxy(db, {
     get(target, property) {
-      if (property === "query")
-        return (sql: string, values: unknown[]) => {
+      if (property === "transaction") return ((work, options) => target.transaction((tx) => work({
+        query<T extends QueryResultRow>(sql: string, values?: unknown[]) {
           if (/^SELECT .* FROM memoia\.memory_messages WHERE/.test(sql)) reads.push(sql);
-          return target.query(sql, values);
-        };
+          return tx.query<T>(sql, values);
+        },
+      }), options)) as Database["transaction"];
       const value = Reflect.get(target, property, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -556,6 +558,79 @@ test("fixed imports, evidence retraction, corrections and forgetting commit atom
   }
 });
 
+test("a racing append commits all messages, its Blob and its receipt or changes nothing", async () => {
+  const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const projectId = `append_conflict_${randomUUID()}`;
+  const scope = { userId: randomUUID(), projectId };
+  const runtime = { db, env: { OPENAI_API_KEY: "unused" }, deadline: Date.now() + 60_000 };
+  const message = (id: string, content: string) => ({
+    message_id: id,
+    content,
+    role: "user" as const,
+    occurred_at: "2024-05-01T12:00:00Z",
+  });
+  const append = (
+    source_id: string,
+    idempotency_key: string,
+    messages: ReturnType<typeof message>[],
+  ) => ({ source_id, idempotency_key, messages });
+  const competeAfterRead = (winner: Parameters<typeof stageImport>[2]) => {
+    let competing = false;
+    return new Proxy(db, {
+      get(target, property) {
+        if (property === "query") return async (sql: string, args?: unknown[]) => {
+          const result = await target.query(sql, args);
+          if (!competing && sql.includes("FROM memoia.memory_operations WHERE user_id")) {
+            competing = true;
+            await stageImport(runtime, scope, winner);
+          }
+          return result;
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  try {
+    await db.query(
+      "INSERT INTO memoia.projects(id,project_id,project_secret,status) VALUES ($1,$2,'local','active')",
+      [randomUUID(), projectId],
+    );
+    const winner = append("winner", "shared-key", [message("accepted", "accepted")]);
+    const conflict = append("reject", "shared-key", [message("rejected", "rejected")]);
+    await assert.rejects(stageImport({ ...runtime, db: competeAfterRead(winner) }, scope, conflict),
+      { code: "idempotency_conflict" });
+    for (const table of ["memory_sources", "memory_messages", "memory_blobs"]) {
+      assert.equal((await db.query(
+        `SELECT 1 FROM memoia.${table} WHERE user_id=$1 AND project_id=$2 AND source_id=$3`,
+        [scope.userId, projectId, "reject"],
+      )).rowCount, 0, table);
+    }
+
+    const shared = append("dialog", "keep", [message("shared", "kept")]);
+    const partial = append("dialog", "partial", [
+      message("new-first", "must roll back"),
+      message("shared", "conflict"),
+    ]);
+    await assert.rejects(stageImport({ ...runtime, db: competeAfterRead(shared) }, scope, partial),
+      { code: "message_conflict" });
+    const { rows } = await db.query(
+      "SELECT message_id FROM memoia.memory_messages WHERE user_id=$1 AND project_id=$2 AND source_id=$3",
+      [scope.userId, projectId, "dialog"],
+    );
+    assert.deepEqual(rows, [{ message_id: "shared" }]);
+    const corrected = { ...partial, messages: [message("new-first", "corrected")] };
+    assert.equal((await stageImport(runtime, scope, corrected)).status, "staged");
+
+    const repeat = append("repeat", "repeat", [message("repeat", "deduplicated")]);
+    const repeated = await stageImport({ ...runtime, db: competeAfterRead(repeat) }, scope, repeat);
+    assert.deepEqual(repeated, await stageImport(runtime, scope, repeat));
+  } finally {
+    await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [projectId]);
+    await db.close();
+  }
+});
+
 test("a retract waiting for append acceptance clears that exact staged input", async () => {
   const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
   const projectId = `retract_append_${randomUUID()}`;
@@ -586,19 +661,18 @@ test("a retract waiting for append acceptance clears that exact staged input", a
     await stageImport(runtime, scope, { ...request, idempotency_key: "seed" });
     const pausedDb = new Proxy(db, {
       get(target, property) {
-        if (property !== "query") {
-          const value = Reflect.get(target, property, target);
-          return typeof value === "function" ? value.bind(target) : value;
-        }
-        return (sql: string, args?: unknown[]) => {
-          if (!sql.startsWith("WITH messages AS (")) return target.query(sql, args);
-          return target.transaction(async (tx) => {
-            const result = await tx.query(sql, args);
-            signal((await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
-            await commit;
+        if (property === "transaction") return ((work, options) => target.transaction((tx) => work({
+          async query<T extends QueryResultRow>(sql: string, args?: unknown[]) {
+            const result = await tx.query<T>(sql, args);
+            if (sql.startsWith("WITH messages AS (")) {
+              signal((await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+              await commit;
+            }
             return result;
-          });
-        };
+          },
+        }), options)) as Database["transaction"];
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
       },
     });
     append = stageImport({ ...runtime, db: pausedDb }, scope, request);
@@ -613,7 +687,7 @@ test("a retract waiting for append acceptance clears that exact staged input", a
     let blocked = false;
     for (let attempt = 0; attempt < 100 && !blocked; attempt++) {
       blocked = (await db.query(
-        "SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE 'DELETE FROM memoia.memory_messages%'",
+        "SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%FOR NO KEY UPDATE%'",
         [pid],
       )).rowCount === 1;
       if (!blocked) await delay(10);
@@ -635,6 +709,101 @@ test("a retract waiting for append acceptance clears that exact staged input", a
   } finally {
     release();
     await Promise.allSettled([append, retract]);
+    await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [projectId]);
+    await db.close();
+  }
+});
+
+test("a retract and an append to one source commit in order without blocking another source", async () => {
+  const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const projectId = `append_retract_${randomUUID()}`;
+  const scope = { userId: randomUUID(), projectId };
+  const runtime = { db, env: { OPENAI_API_KEY: "unused" }, deadline: Date.now() + 60_000 };
+  const message = {
+    message_id: "message",
+    role: "user" as const,
+    content: "A message submitted after the withdrawal",
+    occurred_at: "2024-05-01T12:00:00Z",
+  };
+  try {
+    await db.query(
+      "INSERT INTO memoia.projects(id,project_id,project_secret,status) VALUES ($1,$2,'local','active')",
+      [randomUUID(), projectId],
+    );
+    await db.query("INSERT INTO memoia.users(id,project_id) VALUES ($1,$2)", [scope.userId, projectId]);
+    for (const processed of [false, true]) {
+      const source_id = processed ? "processed" : "missing";
+      await db.query("INSERT INTO memoia.memory_sources(user_id,project_id,source_id) VALUES ($1,$2,$3)", [
+        scope.userId, projectId, source_id,
+      ]);
+      if (processed) {
+        await stageImport(runtime, scope, { source_id, idempotency_key: "seed-processed", messages: [message] });
+        await db.query(
+          "UPDATE memoia.memory_messages SET processed=true WHERE user_id=$1 AND project_id=$2 AND source_id=$3",
+          [scope.userId, projectId, source_id],
+        );
+      }
+      let notify!: (pid: number) => void;
+      const deleted = new Promise<number>((resolve) => { notify = resolve; });
+      let release!: () => void;
+      const canCommit = new Promise<void>((resolve) => { release = resolve; });
+      const pausedDb = new Proxy(db, {
+        get(target, property) {
+          if (property === "transaction") return ((work, options) => target.transaction((tx) => work({
+            async query<T extends QueryResultRow>(sql: string, args?: unknown[]) {
+              const result = await tx.query<T>(sql, args);
+              if (sql.startsWith("DELETE FROM memoia.memory_messages")) {
+                notify((await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+                await canCommit;
+              }
+              return result;
+            },
+          }), options)) as Database["transaction"];
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const withdraw = deleteMessages({ ...runtime, db: pausedDb }, scope, source_id, {
+        idempotency_key: `withdraw-${source_id}`, message_ids: [message.message_id],
+      });
+      let pending: ReturnType<typeof stageImport> | undefined;
+      try {
+        const pid = await Promise.race([deleted, withdraw.then(() => {
+          throw new Error("Expected retract to pause after the message DELETE");
+        })]);
+        await stageImport(runtime, scope, {
+          source_id: `other-${source_id}`, idempotency_key: `other-${source_id}`, messages: [message],
+        });
+        let finished = false;
+        pending = stageImport(runtime, scope, { source_id, idempotency_key: `new-${source_id}`, messages: [message] });
+        void pending.then(() => { finished = true; }, () => { finished = true; });
+        let waiting = false;
+        for (let attempt = 0; attempt < 100 && !finished && !waiting; attempt++) {
+          waiting = Boolean((await db.query(
+            "SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%FOR NO KEY UPDATE%'",
+            [pid],
+          )).rowCount);
+          if (!waiting && !finished) await delay(10);
+        }
+        assert.ok(finished || waiting, "append neither finished nor reached the Source lock");
+        release();
+        const [receipt] = await Promise.all([pending, withdraw]);
+        assert.equal(receipt.status, "staged");
+        const staged = await db.query("SELECT request->'messages' AS messages FROM memoia.memory_operations WHERE id=$1", [
+          receipt.operation_id,
+        ]);
+        assert.equal(staged.rows[0]?.messages[0]?.content, message.content);
+        const identities = await db.query(
+          "SELECT processed FROM memoia.memory_messages WHERE user_id=$1 AND project_id=$2 AND source_id=$3",
+          [scope.userId, projectId, source_id],
+        );
+        assert.deepEqual(identities.rows, [{ processed: false }]);
+      } finally {
+        release();
+        await Promise.allSettled([withdraw, pending]);
+      }
+    }
+  } finally {
     await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [projectId]);
     await db.close();
   }
@@ -713,5 +882,78 @@ test("old receipts remain readable and only staged imports accept new input", as
       projectId,
     ]);
     await db.close();
+  }
+});
+
+test("Fact correction and permanent forgetting finish without a lock cycle", async () => {
+  const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const gateDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const forgetDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const projectId = `correct_forget_${randomUUID()}`;
+  const scope = { userId: randomUUID(), projectId };
+  const blobId = randomUUID(), factId = randomUUID();
+  const suffix = randomUUID().replaceAll("-", "");
+  const func = `memoia.test_pause_${suffix}`;
+  const trigger = `test_pause_${suffix}`;
+  const gateKey = Math.floor(Math.random() * 1000000000) + 1000000000;
+  const runtime = { db, env: { OPENAI_API_KEY: "unused", MAINTENANCE_ENABLED: "false" }, deadline: Date.now() + 60000 };
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let locked!: () => void;
+  const gateLocked = new Promise<void>((resolve) => { locked = resolve; });
+  let gate: Promise<void> | undefined;
+  let correction: ReturnType<typeof deleteFact> | undefined;
+  let forgetting: ReturnType<typeof forgetUser> | undefined;
+  const waitFor = async (condition: () => Promise<boolean>, message: string) => {
+    for (let i = 0; i < 200; i++) {
+      if (await condition()) return;
+      await delay(5);
+    }
+    assert.fail(message);
+  };
+  try {
+    await db.query("INSERT INTO memoia.projects(id,project_id,project_secret,status) VALUES ($1,$2,'local','active')", [randomUUID(), projectId]);
+    await db.query("INSERT INTO memoia.users(id,project_id) VALUES ($1,$2)", [scope.userId, projectId]);
+    await db.query("INSERT INTO memoia.memory_sources(user_id,project_id,source_id) VALUES ($1,$2,'s')", [scope.userId, projectId]);
+    await db.query("INSERT INTO memoia.memory_messages(user_id,project_id,source_id,message_id,content_hash,role,occurred_at,processed) VALUES ($1,$2,'s','m',$3,'user','2024-05-01T12:00:00Z',true)", [scope.userId, projectId, "a".repeat(64)]);
+    await db.query("INSERT INTO memoia.memory_blobs(id,user_id,project_id,source_id,message_ids,status) VALUES ($1,$2,$3,'s','[\"m\"]'::jsonb,'active')", [blobId, scope.userId, projectId]);
+    await db.query("INSERT INTO memoia.memory_facts(id,user_id,project_id,blob_id,content,subject,reporter,certainty,support_groups,occurred_at) VALUES ($1,$2,$3,$4,'private','user','user','asserted','[[\"m\"]]'::jsonb,'2024-05-01T12:00:00Z')", [factId, scope.userId, projectId, blobId]);
+    await db.query("INSERT INTO memoia.memory_user_states(user_id,project_id,version) VALUES ($1,$2,1)", [scope.userId, projectId]);
+    await db.query(`CREATE FUNCTION ${func}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(${gateKey}); RETURN NEW; END $$`);
+    await db.query(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON memoia.memory_user_states
+      FOR EACH ROW WHEN (OLD.user_id = '${scope.userId}'::uuid) EXECUTE FUNCTION ${func}()`);
+    gate = gateDb.transaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock($1)", [gateKey]);
+      locked();
+      await released;
+    });
+    await gateLocked;
+    correction = deleteFact(runtime, scope, factId, { idempotency_key: "delete-fact", expected_revision: 1, reason: "forget" });
+    void correction.catch(() => undefined);
+    await waitFor(async () => Boolean((await db.query(
+      "SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE '%INSERT INTO memoia.memory_user_states%'",
+    )).rowCount), "Fact correction did not reach the version update");
+    forgetting = forgetUser({ ...runtime, db: forgetDb }, scope);
+    void forgetting.catch(() => undefined);
+    await waitFor(async () => Boolean((await db.query(
+      "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE 'DELETE FROM memoia.users%'",
+    )).rowCount), "forgetting did not reach the concurrent deletion");
+    release();
+    await gate;
+    assert.equal((await correction).status, "completed");
+    assert.deepEqual(await forgetting, { user_id: scope.userId, forgotten: true });
+    for (const table of ["users", "memory_facts", "memory_blobs", "memory_operations"])
+      assert.equal((await db.query(`SELECT 1 FROM memoia.${table} WHERE ${table === "users" ? "id" : "user_id"}=$1 AND project_id=$2`, [scope.userId, projectId])).rowCount, 0);
+    assert.equal((await db.query("SELECT 1 FROM memoia.memory_user_tombstones WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId])).rowCount, 1);
+  } finally {
+    release();
+    await gate?.catch(() => undefined);
+    await correction?.catch(() => undefined);
+    await forgetting?.catch(() => undefined);
+    await db.query(`DROP TRIGGER IF EXISTS ${trigger} ON memoia.memory_user_states`);
+    await db.query(`DROP FUNCTION IF EXISTS ${func}()`);
+    await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [projectId]);
+    await Promise.all([db.close(), gateDb.close(), forgetDb.close()]);
   }
 });
