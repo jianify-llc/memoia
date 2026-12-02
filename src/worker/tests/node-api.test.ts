@@ -85,6 +85,14 @@ test("Node environment requires credentials without exposing their values", asyn
       .MEMOIA_WRITES_ENABLED,
     "false",
   );
+  for (const name of ["MEMOIA_WRITES_ENABLED", "MAINTENANCE_ENABLED"] as const) {
+    for (const valid of ["true", "false"]) {
+      assert.equal(readNodeEnv({ ...values, [name]: valid })[name], valid);
+    }
+    for (const invalid of ["", "TRUE", " false", "flase", "1"]) {
+      assert.throws(() => readNodeEnv({ ...values, [name]: invalid }), new RegExp(`${name} must be true or false`));
+    }
+  }
 });
 
 test("Node adapter serves the existing API and keeps authentication", async () => {

@@ -12,6 +12,10 @@ export function readNodeEnv(
   ] as const) {
     if (!input[name]?.trim()) throw new Error(`${name} is required`);
   }
+  for (const name of ["MEMOIA_WRITES_ENABLED", "MAINTENANCE_ENABLED"] as const) {
+    if (input[name] !== undefined && input[name] !== "true" && input[name] !== "false")
+      throw new Error(`${name} must be true or false`);
+  }
   readServiceConfig(input.MEMOIA_CONFIG);
   return {
     DATABASE_URL: input.DATABASE_URL,

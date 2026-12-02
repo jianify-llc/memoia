@@ -52,12 +52,18 @@ export async function release(options: {args?: string[], configPath?: string, ap
     bundleEntry = verifyArtifact(resolve(directory),digest,source,stage,options.configPath);
   }
   if (action === 'rollback' && !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(argsInput[2] ?? '')) throw new Error('Explicit Worker version UUID required');
+  const enablementNames = ['MEMOIA_WRITES_ENABLED', 'MAINTENANCE_ENABLED'] as const;
   {
     if (config.routes?.length || selected.routes?.length || config.route || selected.route) throw new Error('Routes are maintained outside deployment');
     const hyperdrives = selected.hyperdrive;
     if (!Array.isArray(hyperdrives) || hyperdrives.length !== 1 || hyperdrives[0].binding !== 'HYPERDRIVE' || !/^[a-f0-9]{32}$/.test(hyperdrives[0].id ?? '')) throw new Error('An existing environment Hyperdrive ID is required');
     if (action === 'deploy' && (!Array.isArray(selected.secrets?.required) || !['ACCESS_TOKEN','OPENAI_API_KEY'].every(name => selected.secrets.required.includes(name)))) throw new Error('Required Worker secrets must be declared');
-    if (!['MEMOIA_WRITES_ENABLED','MAINTENANCE_ENABLED'].every(name => typeof selected.vars?.[name] === 'string')) throw new Error('Worker enablement values must be declared');
+    for (const name of enablementNames) {
+      const value = selected.vars?.[name];
+      if (typeof value !== 'string') throw new Error('Worker enablement values must be declared');
+      if (action === 'deploy' && value !== 'true' && value !== 'false')
+        throw new Error(`${name} must be true or false`);
+    }
   }
   const token = process.env.CLOUDFLARE_API_TOKEN;
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -93,7 +99,7 @@ export async function release(options: {args?: string[], configPath?: string, ap
         targets[0]?.type !== 'region'
       ) throw new Error('Uploaded version placement differs from the Test region');
     }
-    for (const name of ['MEMOIA_WRITES_ENABLED','MAINTENANCE_ENABLED']) {
+    for (const name of enablementNames) {
       if (action === 'deploy') requireBinding(name,'plain_text','text',selected.vars[name]);
       else {
         const matches = bindings.filter((item:any) => item.name === name);
