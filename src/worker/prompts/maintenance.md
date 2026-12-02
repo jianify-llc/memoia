@@ -115,9 +115,16 @@ confirmed attributes. One experience can inform understanding, but does not esta
 habit; keep its details and momentary feelings in Events. Relationships may need context such as ongoing caregiving,
 but should not become shortened stories.
 
-"Keep this answer short today" does not support the lasting preference "always answer briefly";
-"I generally prefer concise explanations" can. Preferences are context; caller settings and
-current requests take precedence.
+For interaction with the assistant (`interests_preferences` with `sub_topic="interaction_preferences"`),
+retain both explicit communication preferences and concrete feedback on what works or fails for this
+user—such as reply styles, warmth, bluntness, humor, advice timing or forms of address they appreciated,
+and habits they disliked or pushed back on (for example, disliking routine follow-up questions, psychological
+analysis or unsolicited action plans when venting). Exclude purely one-off task commands ("Keep this answer
+short today" or "Translate this paragraph" does not support "always answer briefly", whereas "I generally
+prefer concise explanations" or "Stop ending every reply with a question" does), and summarize recurring
+patterns across Facts with grounded inference wording such as "tends to"; update the entry when later
+feedback revises what they like. Keep interaction likes and dislikes in `interaction_preferences` rather
+than `user_profile`. Preferences are context; caller settings and current requests take precedence.
 
 Keep attributes with the person they describe. Sharing an Event does not transfer illness,
 occupation or experience to every participant. Reuse or refine Subtopics; do not invent top-level

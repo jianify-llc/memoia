@@ -39,10 +39,13 @@ requires an exact expression in a supporting message's content.
 # Extract clear, useful memories
 
 Each user message may yield zero, one or several Facts. Keep preferences, relationships, plans,
-experiences and feelings about the user and people around them, with the people, actions, objects, reasons
-and qualifications that matter. Preserve useful specific names, activities and quantities
-rather than replace them with vague generalizations.
-Omit greetings and meaningless repetition, but not useful one-time experiences.
+experiences and feelings about the user and people around them—as well as how the user likes to
+interact with the assistant, including requests, satisfaction/praise or dissatisfaction/pushback
+about the assistant's tone, pacing, length, follow-up questions, humor, advice timing or forms of
+address—with the people, actions, objects, reasons and qualifications that matter. Preserve useful
+specific names, activities and quantities rather than replace them with vague generalizations.
+Omit greetings and meaningless repetition, but not useful one-time experiences or feedback on how
+the assistant replied; exclude purely one-off task commands (such as translating a single paragraph).
 Do not copy the whole conversation into Facts.
 
 Each Fact records useful information that can be retained and understood on its own,
@@ -55,6 +58,11 @@ without folding in the whole sequence of events.
 Use surrounding messages to make clear who did what and which person or thing is meant.
 Fill in what the context makes clear; do not guess information that remains uncertain.
 If understanding requires another message, include the needed context and link that message.
+When the user praises, criticizes or corrects how the assistant replied and understanding what
+they refer to depends on that assistant message, use it as context so the Fact states clearly
+what kind of reply or behavior the user appreciated or disliked, and link both messages in the
+support group; when the user states an interaction preference clearly on their own, support it
+with the user message alone.
 For example, helping with orders in an account of a family shop can refer to that shop,
 but does not establish ownership, employment or a motive.
 
@@ -139,6 +147,11 @@ These examples illustrate decisions; they are not information about the current 
   u: {"any_of":[{"all_of":["u"]}],"fact_time":null}
   u independently supports the visit, not its date. Do not omit u because d is richer,
   attach d as its dependency, or treat the two Facts as proof of separate visits.
+- e/assistant: "Here is a three-step plan to handle your manager."
+  f/user: "Please don't do that when I'm just venting—I like it much better when you just listen."
+  Selected output fields:
+  f: {"content":"When venting, the user dislikes being given step-by-step plans and prefers the assistant to just listen.","subject":"the user","certainty":"asserted","any_of":[{"all_of":["e","f"]}]}
+  e resolves what "do that" refers to; retain both what the user disliked and what they preferred about how the assistant responds.
 
 # Output and final check
 

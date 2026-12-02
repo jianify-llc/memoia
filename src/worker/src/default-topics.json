@@ -22,7 +22,7 @@
     },
     {
       "topic": "interests_preferences",
-      "description": "The user's stable interests, tastes, activities and preferences. Use sub_topic=interaction_preferences for explicitly expressed lasting conversation preferences; exclude one-off instructions, temporary mood and assistant guesses. Keep other preferences in meaningful subtopics.",
+      "description": "The user's stable interests, tastes, activities and likes. Use sub_topic=interaction_preferences for how the user likes to interact with the assistant: preferred tone, pacing, forms of address and boundaries, as well as what kinds of replies they have appreciated or disliked/pushed back on; exclude purely one-off task commands and unsupported assistant guesses. Keep other preferences in meaningful subtopics.",
       "sub_topics": []
     },
     {
@@ -64,7 +64,7 @@
     },
     {
       "topic": "interests_preferences",
-      "description": "用户本人的稳定兴趣、口味、活动及偏好。明确表达的长期交流偏好使用二级分类 interaction_preferences；不包含一次性指示、短期情绪或助手推测，其它偏好保留有意义的二级分类。",
+      "description": "用户本人的稳定兴趣、口味、活动及喜好。与助手相处的偏好统一使用二级分类 interaction_preferences，记录用户偏好的沟通风格、称呼与边界，以及对助手回应方式表达过的满意点（哪种接话、安慰、打趣或建议方式受用）与不满或雷区；排除仅限当次任务的临时指令和无依据的助手推测。其它喜好保留有意义的二级分类。",
       "sub_topics": []
     },
     {
