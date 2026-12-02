@@ -664,9 +664,16 @@ export async function retryFlush(
     );
     if (expired) task = expired;
   }
-  if (task.status === "failed" || task.status === "manual")
-    task = (await maintenanceTasks.recoverInTx(db, id)) ??
-      (await maintenanceTasks.readInTx(db, id)) ?? task;
+  if (task.status === "failed" || task.status === "manual") {
+    task = await db.transaction(async (tx) => {
+      const current = await maintenanceTasks.readInTx(tx, id, true);
+      if (!current) throw new Error("Flush execution task is missing");
+      if ((current.status === "failed" || current.status === "manual") &&
+          projectFlush(op, current).error?.retryable !== false)
+        return (await maintenanceTasks.recoverInTx(tx, id)) ?? current;
+      return current;
+    });
+  }
   const row = projectFlush(op, task);
   if (row.status === "processing") await dispatch(runtime, row);
   return receipt(row);

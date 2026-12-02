@@ -478,6 +478,67 @@ try {
     assert.equal(prepare.mock.callCount(), 1);
     assert.equal(row.result.blob_ids.length, 1);
   });
+  await test("HTTP retry preserves a terminal maintenance capacity receipt", async () => {
+    const scope = await user();
+    const blob = await batch(scope, "noop");
+    await db.query("UPDATE memoia.memory_blobs SET fact_changes=$2::jsonb WHERE id=$1", [
+      blob, JSON.stringify([{ kind: "noop", version: 1, content: "x".repeat(262144) }]),
+    ]);
+    const app = createApp(() => ({ ...runtime, ownsDatabase: false }));
+    const request = (path: string, body?: unknown) => app.request(path, {
+      method: "POST",
+      headers: { Authorization: `Bearer sk-${projectId}-local`, "Content-Type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }, runtime.env);
+    const first = await request(`/api/users/${scope.userId}/flush`, { idempotency_key: "capacity" });
+    assert.equal(first.status, 200);
+    const original = await first.json() as any;
+    assert.deepEqual(original.error, { code: "maintenance_capacity", retryable: false });
+    const before = await maintenanceTasks.readInTx(db, original.operation_id);
+    const retried = await request(`/api/users/${scope.userId}/operations/${original.operation_id}/retry`);
+    assert.equal(retried.status, 200);
+    assert.deepEqual(await retried.json(), original);
+    assert.deepEqual(await maintenanceTasks.readInTx(db, original.operation_id), before);
+  });
+  await test("HTTP retry observes a terminal failure committed while waiting for its task", async () => {
+    const scope = await user();
+    await batch(scope, "noop");
+    const op = await flush(runtime, scope, "retry-race");
+    assert.ok(await maintenanceTasks.decideInTx(db, op.operation_id,
+      { status: "pending", runAttempts: 0 }, { status: "failed", resultCode: "model_unavailable" }));
+    const failure = (retryable: boolean) => JSON.stringify([{ resultCode: "model_unavailable", retryable }]);
+    await db.query("UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb WHERE id=$1", [op.operation_id, failure(true)]);
+    const app = createApp(() => ({ ...runtime, ownsDatabase: false }));
+    const retry = async () => app.request(`/api/users/${scope.userId}/operations/${op.operation_id}/retry`, {
+      method: "POST", headers: { Authorization: `Bearer sk-${projectId}-local` },
+    }, runtime.env);
+    let racing: Promise<Response> | undefined;
+    try {
+      await db.transaction(async (tx) => {
+        const holder = (await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        await tx.query("UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb WHERE id=$1", [op.operation_id, failure(false)]);
+        racing = retry();
+        let waiting = false;
+        for (let i = 0; i < 100 && !waiting; i++) {
+          const blocked = await db.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))", [holder]);
+          waiting = blocked.rowCount !== 0;
+          if (!waiting) await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        assert.ok(waiting, "retry must wait for the task holder");
+      });
+    } finally {
+      if (racing) await racing;
+    }
+    assert.ok(racing);
+    const result = await racing;
+    assert.equal(result.status, 200);
+    assert.deepEqual((await result.json() as any).error, { code: "model_unavailable", retryable: false });
+    assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "failed");
+    await db.query("UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb WHERE id=$1", [op.operation_id, failure(true)]);
+    const recovered = await retry();
+    assert.equal(recovered.status, 202);
+    assert.equal((await recovered.json() as any).operation_id, op.operation_id);
+  });
   await test("receipt reads join Legato state in one query and leave payloads in PostgreSQL", async (t) => {
     const scope = await user();
     await batch(scope, "noop");
@@ -1257,6 +1318,74 @@ try {
     await consume(runtime, group.message);
     assert.equal((await operationState(group.id)).result.fact_ids.length, 2);
     assert.equal(attempted.filter((id) => id === "ready").length, 1);
+  });
+
+  await test("Fact provider quota pauses the original flush until explicit retry", async () => {
+    for (const quota of [
+      { code: "insufficient_quota", type: "provider_error" },
+      { code: "other", type: "project_spend_limit_exceeded" },
+    ]) {
+      const scope = await user();
+      const group = await importGroup(scope, ["quota"]);
+      const appendId = group.staged[0]!.operationId;
+      const before = await operationState(appendId);
+      const tiers: string[] = [];
+      globalThis.fetch = async (_url, init) => {
+        tiers.push(JSON.parse(String(init?.body)).service_tier);
+        return Response.json({ error: { ...quota, message: "quota exhausted" } }, { status: 429 });
+      };
+      await consume(runtime, group.message);
+      assert.deepEqual(tiers, ["flex"]);
+      const failed = await getOperation(runtime, scope, { operationId: group.id });
+      assert.equal(failed.status, "failed");
+      assert.deepEqual(failed.error, { code: "fact_provider_quota_exhausted", retryable: true });
+      const task = await db.query("SELECT status FROM memoia.queue_tasks WHERE id=$1", [group.id]);
+      assert.equal(task.rows[0]?.status, "manual");
+      await consume(runtime, group.message);
+      assert.deepEqual(tiers, ["flex"]);
+      const after = await operationState(appendId);
+      assert.deepEqual(after.request, before.request);
+      assert.deepEqual(after.input_expires_at, before.input_expires_at);
+      const retry = await retryOperation(runtime, scope, group.id);
+      assert.equal(retry.operation_id, group.id);
+      assert.equal(retry.status, "processing");
+      globalThis.fetch = async () => toolResponse("finish_facts", { candidate: factCandidate("quota") });
+      await consume(runtime, group.message);
+      assert.equal((await operationState(group.id)).result.fact_ids.length, 1);
+    }
+  });
+
+  await test("Fact quota pause retains a draft checkpoint for retry", async () => {
+    const scope = await user();
+    const group = await importGroup(scope, ["draft-quota"]);
+    let calls = 0;
+    globalThis.fetch = async () => ++calls === 1
+      ? toolResponse("stage_facts", factCandidate("draft-quota"))
+      : Response.json({ error: { code: "insufficient_quota", message: "quota exhausted" } }, { status: 429 });
+    await consume(runtime, group.message);
+    assert.equal(calls, 2);
+    const checkpoint = await operationState(group.staged[0]!.operationId);
+    assert.ok(checkpoint.request.fact_draft);
+    assert.equal((await getOperation(runtime, scope, { operationId: group.id })).status, "failed");
+    await retryOperation(runtime, scope, group.id);
+    globalThis.fetch = async () => toolResponse("finish_facts", { candidate: null });
+    await consume(runtime, group.message);
+    assert.equal((await operationState(group.id)).result.fact_ids.length, 1);
+  });
+
+  await test("Fact transient provider failure still falls back to Standard", async () => {
+    const scope = await user();
+    const group = await importGroup(scope, ["transient"]);
+    const tiers: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      tiers.push(JSON.parse(String(init?.body)).service_tier);
+      return tiers.length === 1
+        ? Response.json({ error: { message: "overloaded" } }, { status: 503 })
+        : toolResponse("finish_facts", { candidate: factCandidate("transient") });
+    };
+    await consume(runtime, group.message);
+    assert.deepEqual(tiers, ["flex", "default"]);
+    assert.equal((await operationState(group.id)).result.fact_ids.length, 1);
   });
 
   await test("Fact flush preserves a permanent model rejection after clearing the input", async () => {

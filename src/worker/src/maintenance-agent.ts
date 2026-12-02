@@ -24,6 +24,7 @@ import {
   provider,
   recordUsage,
   errorUsage,
+  isProviderQuotaError,
   supportsPromptCache,
 } from "./models.js";
 import { SourceError } from "./errors.js";
@@ -42,15 +43,6 @@ export async function maintenancePromptHash(): Promise<string> {
     byte.toString(16).padStart(2, "0"),
   ).join("");
 }
-
-const quotaErrors = new Set([
-  "insufficient_quota",
-  "credit_balance_exhausted",
-  "project_spend_limit_exceeded",
-  "organization_spend_limit_exceeded",
-  "organization_usage_limit_exceeded",
-  "usage_limit_exceeded",
-]);
 
 function retryAfterMs(error: unknown): number {
   if (!(error instanceof OpenAI.APIError)) return 0;
@@ -412,8 +404,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
           requestTimedOut ||
           error instanceof OpenAI.APIConnectionError ||
           (error instanceof OpenAI.APIError &&
-            !quotaErrors.has(error.code ?? "") &&
-            !quotaErrors.has(error.type ?? "") &&
+            !isProviderQuotaError(error) &&
             error.headers?.get("x-should-retry")?.toLowerCase() !== "false" &&
             ([408, 429].includes(error.status ?? 0) ||
               (error.status ?? 0) >= 500 ||

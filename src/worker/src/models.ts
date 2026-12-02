@@ -16,6 +16,20 @@ import {
 import { writeUsageEvent } from "./usage.js";
 import type { components } from "../../../sdks/typescript/src/generated/openapi";
 
+const quotaErrors = new Set([
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "project_spend_limit_exceeded",
+  "organization_spend_limit_exceeded",
+  "organization_usage_limit_exceeded",
+  "usage_limit_exceeded",
+]);
+
+export function isProviderQuotaError(error: unknown): boolean {
+  return error instanceof OpenAI.APIError &&
+    (quotaErrors.has(error.code ?? "") || quotaErrors.has(error.type ?? ""));
+}
+
 export const countTokens = (text: string): number => encode(text).length;
 export function eventIndexText(event: Partial<Pick<
   components["schemas"]["EventData"],

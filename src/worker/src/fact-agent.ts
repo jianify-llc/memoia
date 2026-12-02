@@ -19,6 +19,7 @@ import { extractionSchema, localDate } from "./extraction.js";
 import {
   errorUsage,
   getConfig,
+  isProviderQuotaError,
   provider,
   recordUsage,
   supportsPromptCache,
@@ -132,6 +133,13 @@ class FactModel extends OpenAIResponsesModel {
             requested_service_tier: tier,
           },
         );
+        if (isProviderQuotaError(error))
+          throw new SourceError(
+            "fact_provider_quota_exhausted",
+            "Fact provider quota is exhausted",
+            503,
+            true,
+          );
         if (
           tier === "flex" &&
           error instanceof OpenAI.APIError &&

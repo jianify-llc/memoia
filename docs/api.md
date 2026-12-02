@@ -69,6 +69,8 @@ Fact.created_at 是首次数据库插入时间，updated_at 是最近修改时�
 
 请求最大 2 MiB，每批最多 1,000 条完整消息。模型拒绝超出上下文容量的抽取请求时，原 Fact flush 回执记录 `fact_model_input_rejected`。旧配置 `source_max_input_tokens` 和 `source_context_window_tokens` 仍可读取，抽取输出由 `source_output_reserve_tokens` 限制。固定抽取指令与 `source_material` 分开，原文和 `visual_description` 按用户资料发送。参数和鉴权错误不会自动重试。embedding 每批默认 64，严格校验索引、条数、维度及有限数值。
 
+模型供应商额度不足时，原 Fact flush 回执记录 `fact_provider_quota_exhausted`。额度恢复后，可在原输入有效期内用同一个 Operation ID 请求重试。
+
 Source／用户整组清理仍由 PostgreSQL 外键在原事务内完成。0016 在所属 Source 已消失时跳过无意义的延迟逐消息扫描；来源仍在时保留证据及 Blob 成员约束，并使用现有归属和消息成员索引。移除重复旧单列 Fact→Blob 外键，保留复合归属外键；不新增清理任务、不延长超时、不改删除 API 语义。
 
 ## 会话 Blob、flush 与统一 AgentLoop
@@ -161,6 +163,8 @@ Fact 人工编辑、删除或时间证据变化时同步清理相关历史画像
 - GET users/{uid}/events/{event_id} 和 GET users/{uid}/profiles/{profile_id} 按 ID 返回一条完整记录，使用 read scope。条目不存在或不属于当前项目和用户时返回 404。单条读取沿用列表的返回结构与证据过滤。
 - PUT users/{uid}/facts/{fact_id}、DELETE users/{uid}/facts/{fact_id}：write scope；稳定 idempotency_key、expected_revision 和人工 reason，成功后返回 kind=correct 的完成 Operation。编辑提交完整 content/subject/reporter/certainty/support_groups/fact_time，证据遵循上文的原 Blob 支持组约束；原文已清除，身份和结构校验不能证明编辑内容语义为真。版本冲突先读当前 Fact，再确认修改。
 - POST search、POST context：私密查询留在 JSON body，使用 read scope。
+
+维护 flush 的失败回执标记 `retryable: false` 时，`POST operations/{id}/retry` 返回原失败回执。
 
 POST search 的 `query` 保留在请求正文：并行计算查询向量和文本候选，以 pgvector、PostgreSQL FTS/字面匹配融合排序。先按顺序选择完整 Fact，再读取这些 Fact 关联的 Event/Profile；返回 `facts`、`events`、`profiles` 三个独立字段，不把 Fact 包装成 Event，也不新增查询分类模型。相同关联条目去重；三类完整对象及证据共同计入 `max_token_size`（默认 8,192，上限 10,000），放不下整条就跳过，不截断正文或证据。无 Event 的有效 Fact 立即可搜，删除 Event 不影响 Fact 召回。
 

@@ -350,6 +350,10 @@ export async function consumeFactFlush(
           retryable:
             !(error instanceof SourceError) ||
             error.code !== "fact_flush_manifest_mismatch",
+          ...(error instanceof SourceError &&
+          error.code === "fact_provider_quota_exhausted"
+            ? { manual: true }
+            : {}),
         },
         factFlushRetryPolicy,
       );
