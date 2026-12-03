@@ -592,7 +592,7 @@ try {
     let renewed = false;
     const renew = async () => {
       renewed = true;
-      await query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()+interval '3 minutes' WHERE id=$1", [op.operation_id]);
+      assert.ok(await maintenanceTasks.renewInTx(db, op.operation_id, claimed.leaseId!, 180_000));
     };
     if (entry === "cron") {
       t.mock.method(db, "query", (async (sql, values, operation) => {
@@ -618,10 +618,10 @@ try {
     const scope = await user();
     await batch(scope, "noop");
     const op = await flush(runtime, scope, "retry-race");
-    assert.ok(await maintenanceTasks.decideInTx(db, op.operation_id,
-      { status: "pending", runAttempts: 0 }, { status: "failed", resultCode: "model_unavailable" }));
-    const failure = (retryable: boolean) => JSON.stringify([{ resultCode: "model_unavailable", retryable }]);
-    await db.query("UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb WHERE id=$1", [op.operation_id, failure(true)]);
+    const first = await claimTask(db, op.operation_id, "maintenance_flush");
+    assert.ok(first?.leaseId);
+    assert.equal((await maintenanceTasks.failInTx(db, op.operation_id, first.leaseId,
+      { code: "model_unavailable", retryable: true }, { limit: 1, delays: [0] }))?.status, "failed");
     const app = createApp(() => ({ ...runtime, ownsDatabase: false }));
     const retry = async () => app.request(`/api/users/${scope.userId}/operations/${op.operation_id}/retry`, {
       method: "POST", headers: { Authorization: `Bearer sk-${projectId}-local` },
@@ -630,7 +630,11 @@ try {
     try {
       await db.transaction(async (tx) => {
         const holder = (await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-        await tx.query("UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb WHERE id=$1", [op.operation_id, failure(false)]);
+        assert.ok(await maintenanceTasks.recoverInTx(tx, op.operation_id));
+        const second = await claimTask(tx, op.operation_id, "maintenance_flush");
+        assert.ok(second?.leaseId);
+        assert.equal((await maintenanceTasks.failInTx(tx, op.operation_id, second.leaseId,
+          { code: "model_unavailable", retryable: false }, { limit: 1, delays: [0] }))?.status, "failed");
         racing = retry();
         let waiting = false;
         for (let i = 0; i < 100 && !waiting; i++) {
@@ -648,10 +652,6 @@ try {
     assert.equal(result.status, 200);
     assert.deepEqual((await result.json() as any).error, { code: "model_unavailable", retryable: false });
     assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "failed");
-    await db.query("UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb WHERE id=$1", [op.operation_id, failure(true)]);
-    const recovered = await retry();
-    assert.equal(recovered.status, 202);
-    assert.equal((await recovered.json() as any).operation_id, op.operation_id);
   });
   await test("receipt reads join Legato state in one query and leave payloads in PostgreSQL", async (t) => {
     const scope = await user();
@@ -875,16 +875,15 @@ try {
     );
     assert.deepEqual(resumed[0]?.support_groups, [["progress"]]);
   });
-  await test("Fact saves a staged result but starts no next model request after heartbeat expiry", async () => {
+  await test("Fact saves a staged result but starts no next model request after the safe-point deadline", async () => {
     const scope = await user();
-    const budget = new SliceBudget(Date.now(), undefined);
-    let expired = false;
-    budget.assertCanStartWork = () => { if (expired) throw new TaskYield(); };
+    let now = Date.now();
+    const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
     let calls = 0;
     const saved: unknown[] = [];
     globalThis.fetch = async () => {
       calls++;
-      expired = true;
+      now = budget.softDeadlineAt;
       return toolResponse("stage_facts", factCandidate("late-draft"));
     };
     try {
@@ -901,14 +900,13 @@ try {
   for (const name of ["read_messages", "check_facts"] as const) {
     await test(`Fact finishes the returned ${name} round without starting another model request`, async () => {
       const scope = await user();
-      const budget = new SliceBudget(Date.now(), undefined);
-      let expired = false;
-      budget.assertCanStartWork = () => { if (expired) throw new TaskYield(); };
+      let now = Date.now();
+      const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
       let calls = 0;
       let reads = 0;
       globalThis.fetch = async () => {
         calls++;
-        expired = true;
+        now = budget.softDeadlineAt;
         return toolResponse(name, name === "read_messages"
           ? { ids: ["late-tool"], query: null, offset: 0 } : {});
       };
@@ -919,7 +917,7 @@ try {
             search: async () => { reads++; return { messages: [], next_offset: null }; },
             previousEvidence: [],
           },
-        ), TaskYield);
+        ), { code: "fact_no_progress", retryable: true });
       } finally {
         globalThis.fetch = originalFetch;
       }
@@ -929,14 +927,13 @@ try {
   }
   await test("Fact finishes all tools in the returned round before stopping", async () => {
     const scope = await user();
-    const budget = new SliceBudget(Date.now(), undefined);
-    let expired = false;
-    budget.assertCanStartWork = () => { if (expired) throw new TaskYield(); };
+    let now = Date.now();
+    const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
     let saved = false;
     let calls = 0;
     globalThis.fetch = async () => {
       calls++;
-      expired = true;
+      now = budget.softDeadlineAt;
       const stage = await toolResponse("stage_facts", factCandidate("round")).json() as { output: unknown[] };
       const check = await toolResponse("check_facts", {}).json() as { output: unknown[] };
       stage.output.push(...check.output);

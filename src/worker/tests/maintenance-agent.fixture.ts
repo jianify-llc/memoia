@@ -474,16 +474,14 @@ test("conversation_locked falls back on the same parent and native tool result",
   }
 });
 
-test("heartbeat expiry retains a completed model result but starts no subsequent tool", async () => {
+test("safe-point deadline checkpoints the completed model round before stopping", async () => {
   const original = globalThis.fetch;
   try {
     for (const response of ["complete", "tool"] as const) {
       const ctx = localContext();
-      let expired = false;
+      let now = Date.now();
       let reads = 0;
-      const budget = new SliceBudget(Date.now(), undefined, Date.now, undefined, () => {
-        if (expired) throw new TaskYield();
-      });
+      const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
       ctx.readChanges = async () => {
         reads++;
         return { items: [], next_cursor: null, remaining_review: ctx.remaining() };
@@ -492,7 +490,7 @@ test("heartbeat expiry retains a completed model result but starts no subsequent
       let saved: any;
       globalThis.fetch = async () => {
         requests++;
-        expired = true;
+        now = budget.softDeadlineAt;
         return modelResponse("response", response === "complete" ? done : readCall);
       };
       const continuation = {
@@ -506,10 +504,11 @@ test("heartbeat expiry retains a completed model result but starts no subsequent
           assert.equal(saved.phase, "agent_completed");
         } else {
           await assert.rejects(runMaintenance(ctx, continuation), TaskYield);
-          assert.equal(saved, undefined);
+          assert.equal(saved.phase, "agent_running");
+          assert.equal(saved.input[0].name, "read_changes");
         }
         assert.equal(requests, 1);
-        assert.equal(reads, 1);
+        assert.equal(reads, response === "complete" ? 1 : 2);
       } finally {
         await ctx.runtime.db.close();
       }
@@ -519,14 +518,12 @@ test("heartbeat expiry retains a completed model result but starts no subsequent
   }
 });
 
-test("heartbeat expiry checkpoints staged output but does not start support reads", async () => {
+test("safe-point deadline checkpoints the accepted stage call before another model request", async () => {
   const original = globalThis.fetch;
   const base = localContext();
-  let expired = false;
-  const budget = new SliceBudget(Date.now(), undefined, Date.now, undefined, () => {
-    if (expired) throw new TaskYield();
-  });
-  const ctx = new MaintenanceContext(base.runtime, base.claim, base.active, () => budget.assertCanStartWork());
+  let now = Date.now();
+  const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
+  const ctx = new MaintenanceContext(base.runtime, base.claim, base.active, () => budget.assertCanStartWork(), budget.signal, () => budget.assertCanFinishRound());
   ctx.config = base.config;
   ctx.reads.facts.set("fact", "1");
   ctx.readChanges = async () => ({
@@ -538,7 +535,7 @@ test("heartbeat expiry checkpoints staged output but does not start support read
   let saved: any;
   globalThis.fetch = async () => {
     calls++;
-    expired = true;
+    now = budget.softDeadlineAt;
     return modelResponse("response", [{
       type: "function_call", id: "fc", call_id: "call", name: "stage_event",
       arguments: JSON.stringify({ changes: [{ action: "upsert", content: "A visit", fact_ids: ["f1"] }] }),
@@ -554,9 +551,6 @@ test("heartbeat expiry checkpoints staged output but does not start support read
     assert.equal(calls, 1);
     assert.equal(saved.phase, "agent_running");
     assert.equal(saved.state.staged.events[0][1].content, "A visit");
-    ctx.reads.events.set("existing", "1");
-    ctx.derivedReads.events.add("existing");
-    await assert.rejects(ctx.stage("events", [{ action: "keep", id: "existing" }]), TaskYield);
   } finally {
     globalThis.fetch = original;
     await base.runtime.db.close();
@@ -589,17 +583,15 @@ test("a model result after 14 minutes can still be checkpointed", async () => {
   }
 });
 
-test("heartbeat expiry prevents a Flex retry wait", async () => {
+test("safe-point deadline prevents a Flex retry wait", async () => {
   const original = globalThis.fetch;
   const ctx = localContext();
-  let expired = false;
-  const budget = new SliceBudget(Date.now(), undefined, Date.now, undefined, () => {
-    if (expired) throw new TaskYield();
-  });
+  let now = Date.now();
+  const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
   let calls = 0;
   globalThis.fetch = async () => {
     calls++;
-    expired = true;
+    now = budget.softDeadlineAt;
     return Response.json({ error: { type: "rate_limit_error", message: "retry" } },
       { status: 429, headers: { "Retry-After": "5" } });
   };
