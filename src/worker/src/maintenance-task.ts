@@ -1,8 +1,35 @@
-import { TaskRepository, type TaskRecord } from "@jianify/legato";
+import { TaskLeaseLost, TaskRepository, type TaskRecord } from "@jianify/legato";
 import type { QueryResultRow } from "pg";
-import type { Sql } from "./db.js";
+import type { Database, Sql } from "./db.js";
 
-export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid");
+const taskPolicy = { finishAfterHeartbeatExpiry: true } as const;
+export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid", taskPolicy);
+const leaseMs = 180_000;
+
+export function taskHeartbeat(sql: Sql, id: string, owner: string) {
+  return {
+    renewIntervalMs: 60_000,
+    ...taskPolicy,
+    renew: () => maintenanceTasks.renewInTx(sql, id, owner, leaseMs),
+  };
+}
+
+/** A write to another table and its ownership check must commit or roll back together. */
+export function publishTaskResult<T>(
+  db: Database, id: string, owner: string, write: (tx: Sql) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    const result = await write(tx);
+    const updated = await tx.query(
+      `UPDATE memoia.queue_tasks SET updated_at=clock_timestamp()
+       WHERE id=$1 AND lease_id=$2`,
+      [id, owner],
+    );
+    if (!updated.rowCount) throw new TaskLeaseLost();
+    return result;
+  });
+}
+
 export const maintenanceRetryPolicy = {
   limit: 4,
   delays: [5, 15, 60],
@@ -18,6 +45,7 @@ export async function claimTask(sql: Sql, id: string, type: "fact_flush" | "main
   try {
     return await maintenanceTasks.claimInTx(sql, id, {
       type,
+      leaseMs,
       limit: type === "maintenance_flush" ? maintenanceRetryPolicy.limit : null,
     });
   } catch (error) {

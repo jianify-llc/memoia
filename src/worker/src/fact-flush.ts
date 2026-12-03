@@ -1,7 +1,6 @@
 import {
   runSlice,
   TaskLeaseLost,
-  TaskTimeout,
   TaskYield,
 } from "@jianify/legato";
 import { pythonHash } from "./canonical.js";
@@ -13,7 +12,7 @@ import {
 import { ExpiredAppendInputs, SourceError } from "./errors.js";
 import { commitFactFlush, getOperation, prepareFactAppend, publicOperation } from "./facts.js";
 import { dispatch } from "./maintenance.js";
-import { claimTask, factFlushRetryPolicy, maintenanceTasks, projectFlush, projectOperation } from "./maintenance-task.js";
+import { claimTask, factFlushRetryPolicy, maintenanceTasks, projectFlush, projectOperation, taskHeartbeat } from "./maintenance-task.js";
 import { getConfig } from "./models.js";
 import type { Runtime, Wakeup } from "./runtime.js";
 
@@ -212,151 +211,135 @@ export async function consumeFactFlush(
   const { leaseId: owner, startedAt, leaseExpiresAt } = claimed;
   const appendIds = record.request.append_operation_ids as string[];
   const { db } = runtime;
-  try {
-    await runSlice({
+  await runSlice({
       startedAt,
       leaseExpiresAt,
       signal: runtime.signal,
-      renew: () => maintenanceTasks.renewInTx(db, id, owner),
-      onTimeout: async () => {
-        await maintenanceTasks.revokeInTx(
-          db,
-          id,
-          { code: "fact_flush_timeout", retryable: true },
-          factFlushRetryPolicy,
-          owner,
-        );
-      },
+      ...taskHeartbeat(db, id, owner),
       execute: async (budget) => {
-        const slice = {
-          ...runtime,
-          signal: budget.signal,
-          deadline: budget.hardDeadlineAt,
-        };
-        // Each slice shares one project configuration across its appends and model calls.
-        let configRead: ReturnType<typeof getConfig> | undefined;
-        const readConfig = () =>
-          (configRead ??= getConfig(slice, scope.projectId));
-        const ready = await runtime.db.query<{ id: string }>(
-          `SELECT a.id FROM memoia.memory_operations a JOIN memoia.memory_operations o ON o.id=a.fact_flush_id
-            WHERE a.fact_flush_id=$1 AND a.status='processing'
-              AND a.input_expires_at>clock_timestamp()
-              AND NOT EXISTS (
-                SELECT 1 FROM memoia.memory_operations f WHERE f.fact_flush_id=$1
-                  AND (f.status='failed' OR f.input_expires_at IS NULL OR f.input_expires_at<=clock_timestamp())
-              )
-              AND (a.available_at IS NULL OR a.available_at<=clock_timestamp())
-              AND a.request->'fact_prepared'->>'input_revision' IS DISTINCT FROM coalesce(o.request->>'input_revision','0')
-            ORDER BY a.available_at NULLS FIRST,a.created_at,a.id`,
-          [id],
-        );
-        for (const { id: appendId } of ready.rows) {
-          if (budget.shouldYield(30_000)) throw new TaskYield();
-          await prepareFactAppend(
-            slice,
-            scope,
-            id,
-            owner,
-            appendId,
-            budget,
-            readConfig,
+        try {
+          const slice = { ...runtime, deadline: Infinity };
+          // Each slice shares one project configuration across its appends and model calls.
+          let configRead: ReturnType<typeof getConfig> | undefined;
+          const readConfig = () =>
+            (configRead ??= getConfig(slice, scope.projectId));
+          const ready = await runtime.db.query<{ id: string }>(
+            `SELECT a.id FROM memoia.memory_operations a JOIN memoia.memory_operations o ON o.id=a.fact_flush_id
+              WHERE a.fact_flush_id=$1 AND a.status='processing'
+                AND a.input_expires_at>clock_timestamp()
+                AND NOT EXISTS (
+                  SELECT 1 FROM memoia.memory_operations f WHERE f.fact_flush_id=$1
+                    AND (f.status='failed' OR f.input_expires_at IS NULL OR f.input_expires_at<=clock_timestamp())
+                )
+                AND (a.available_at IS NULL OR a.available_at<=clock_timestamp())
+                AND a.request->'fact_prepared'->>'input_revision' IS DISTINCT FROM coalesce(o.request->>'input_revision','0')
+              ORDER BY a.available_at NULLS FIRST,a.created_at,a.id`,
+            [id],
           );
-        }
-        // The normal path checks ownership and inputs in the publication transaction.
-        const { rows } = await db.query(
-          `SELECT a.id,a.blob_id,a.status,a.error,a.request->'fact_prepared' AS prepared,
-                  a.request->>'maintenance_reasoning_effort' AS maintenance_effort,
-                  (a.input_expires_at IS NULL OR a.input_expires_at<=clock_timestamp()) AS expired,
-                  (a.request->'fact_prepared'->>'input_revision'=coalesce(o.request->>'input_revision','0')) AS ready,
-                  least(coalesce(a.available_at,clock_timestamp()),a.input_expires_at) AS next_run_at
-             FROM memoia.memory_operations a JOIN memoia.memory_operations o ON o.id=a.fact_flush_id
-            WHERE a.fact_flush_id=$1 ORDER BY a.created_at,a.id`,
-          [id],
-        );
-        if (
-          rows.length !== appendIds.length ||
-          rows.map((row) => row.id).sort().some((id, i) => id !== appendIds[i])
-        )
-          throw new SourceError(
-            "fact_flush_manifest_mismatch",
-            "The sealed append list changed",
-            409,
-          );
-        const failures = rows.filter(
-          (row) => row.status === "failed" || row.expired,
-        );
-        const waiting = rows.filter((row) => !row.ready);
-        if (!failures.length && !waiting.length) {
-          await commitFactFlush(slice, scope, id, owner, budget, rows.map((row) => ({
-            id: row.id, blob_id: row.blob_id, prepared: row.prepared,
-            maintenance_effort: row.maintenance_effort,
-          })));
-          return;
-        }
-        // Missing input or explicit rejection takes precedence over recoverable failure.
-        const failed =
-          failures.find(
-            (row) => row.expired || row.error?.retryable !== true,
-          ) ?? failures[0];
-        if (failed) {
-          // Permanent rejection clears the payload as well as its expiry.
-          const expired =
-            failed.expired &&
-            !(failed.status === "failed" && failed.error?.retryable === false);
-          const task = await maintenanceTasks.failInTx(
-            db,
-            id,
-            owner,
-            {
-              code: expired
-                ? "input_required"
-                : (failed.error?.code ?? "fact_flush_failed"),
-              retryable: !expired && failed.error?.retryable === true,
-              manual: true,
-            },
-            factFlushRetryPolicy,
-          );
-          if (!task) throw new TaskLeaseLost();
-        } else {
-          const next = Math.min(
-            ...waiting.map((row) => new Date(row.next_run_at).getTime()),
+          for (const { id: appendId } of ready.rows) {
+            budget.assertCanStartWork();
+            await prepareFactAppend(
+              slice,
+              scope,
+              id,
+              owner,
+              appendId,
+              budget,
+              readConfig,
+            );
+          }
+          // The normal path checks ownership and inputs in the publication transaction.
+          const { rows } = await db.query(
+            `SELECT a.id,a.blob_id,a.status,a.error,a.request->'fact_prepared' AS prepared,
+                    a.request->>'maintenance_reasoning_effort' AS maintenance_effort,
+                    (a.input_expires_at IS NULL OR a.input_expires_at<=clock_timestamp()) AS expired,
+                    (a.request->'fact_prepared'->>'input_revision'=coalesce(o.request->>'input_revision','0')) AS ready,
+                    least(coalesce(a.available_at,clock_timestamp()),a.input_expires_at) AS next_run_at
+               FROM memoia.memory_operations a JOIN memoia.memory_operations o ON o.id=a.fact_flush_id
+              WHERE a.fact_flush_id=$1 ORDER BY a.created_at,a.id`,
+            [id],
           );
           if (
-            !(await maintenanceTasks.yieldInTx(
+            rows.length !== appendIds.length ||
+            rows.map((row) => row.id).sort().some((id, i) => id !== appendIds[i])
+          )
+            throw new SourceError(
+              "fact_flush_manifest_mismatch",
+              "The sealed append list changed",
+              409,
+            );
+          const failures = rows.filter(
+            (row) => row.status === "failed" || row.expired,
+          );
+          const waiting = rows.filter((row) => !row.ready);
+          if (!failures.length && !waiting.length) {
+            await commitFactFlush(slice, scope, id, owner, budget, rows.map((row) => ({
+              id: row.id, blob_id: row.blob_id, prepared: row.prepared,
+              maintenance_effort: row.maintenance_effort,
+            })));
+            return;
+          }
+          // Missing input or explicit rejection takes precedence over recoverable failure.
+          const failed =
+            failures.find(
+              (row) => row.expired || row.error?.retryable !== true,
+            ) ?? failures[0];
+          if (failed) {
+            // Permanent rejection clears the payload as well as its expiry.
+            const expired =
+              failed.expired &&
+              !(failed.status === "failed" && failed.error?.retryable === false);
+            const task = await maintenanceTasks.failInTx(
               db,
               id,
               owner,
-              null,
-              new Date(next),
-            ))
-          )
-            throw new TaskLeaseLost();
+              {
+                code: expired
+                  ? "input_required"
+                  : (failed.error?.code ?? "fact_flush_failed"),
+                retryable: !expired && failed.error?.retryable === true,
+                manual: true,
+              },
+              factFlushRetryPolicy,
+            );
+            if (!task) throw new TaskLeaseLost();
+          } else {
+            const next = Math.min(
+              ...waiting.map((row) => new Date(row.next_run_at).getTime()),
+            );
+            if (
+              !(await maintenanceTasks.yieldInTx(
+                db,
+                id,
+                owner,
+                null,
+                new Date(next),
+              ))
+            )
+              throw new TaskLeaseLost();
+          }
+        } catch (error) {
+          if (runtime.signal?.aborted) throw runtime.signal.reason;
+          if (error instanceof TaskYield || error instanceof TaskLeaseLost) return;
+          if (error instanceof LeaseLostError) {
+            await maintenanceTasks.yieldInTx(db, id, owner, null);
+            return;
+          }
+          await maintenanceTasks.failInTx(
+            db, id, owner,
+            {
+              code: error instanceof SourceError ? error.code : "fact_flush_failed",
+              retryable:
+                !(error instanceof SourceError) ||
+                error.code !== "fact_flush_manifest_mismatch",
+              ...(error instanceof SourceError &&
+              error.code === "fact_provider_quota_exhausted"
+                ? { manual: true }
+                : {}),
+            },
+            factFlushRetryPolicy,
+          );
         }
       },
     });
-  } catch (error) {
-    if (error instanceof TaskYield || error instanceof LeaseLostError) {
-      await maintenanceTasks.yieldInTx(db, id, owner, null);
-    } else if (
-      !(error instanceof TaskLeaseLost) &&
-      !(error instanceof TaskTimeout)
-    ) {
-      await maintenanceTasks.failInTx(
-        db,
-        id,
-        owner,
-        {
-          code: error instanceof SourceError ? error.code : "fact_flush_failed",
-          retryable:
-            !(error instanceof SourceError) ||
-            error.code !== "fact_flush_manifest_mismatch",
-          ...(error instanceof SourceError &&
-          error.code === "fact_provider_quota_exhausted"
-            ? { manual: true }
-            : {}),
-        },
-        factFlushRetryPolicy,
-      );
-    }
-  }
 }

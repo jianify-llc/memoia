@@ -184,15 +184,6 @@ await test("SIGKILL and restart resume the saved checkpoint on the original task
     );
     second = start();
     secondExit = exited(second);
-    await until(
-      read,
-      (row) => row?.status === "retry_wait",
-      "expired lease recovery",
-    );
-    await db.query(
-      "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()-interval '1 second' WHERE id=$1",
-      [op.operation_id],
-    );
     const after = await until(
       read,
       (row) => row?.status === "succeeded",
@@ -210,7 +201,7 @@ ${stderr}`, { cause: error });
     });
     assert.equal(requests, 1);
     assert.equal(Number(after!.runAttempts), Number(before!.runAttempts) + 1);
-    assert.equal(Number(after!.failureCount), 1);
+    assert.equal(after!.failureCount, before!.failureCount);
     assert.deepEqual(after!.result?.blob_ids, [blobId]);
     assert.equal(
       Number(

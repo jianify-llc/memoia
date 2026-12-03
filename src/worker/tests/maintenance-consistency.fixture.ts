@@ -4,6 +4,7 @@ import { Database } from "../src/db";
 import { maintenanceTasks } from "../src/maintenance-task";
 import { MaintenanceContext, flush, type Claim } from "../src/maintenance";
 import { addProfile, updateProfile } from "../src/management";
+import { TaskLeaseLost } from "@jianify/legato";
 
 test("maintenance rejects related changes before writing and accepts unrelated additions", async () => {
   const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
@@ -18,7 +19,11 @@ test("maintenance rejects related changes before writing and accepts unrelated a
       "derived-read-deleted",
       "foreign-publication",
       "deadline",
+      "deadline-during-publication",
       "unrelated",
+      "expired-heartbeat",
+      "reclaimed",
+      "reclaimed-during-publication",
     ] as const) {
       const projectId = `fence_${crypto.randomUUID()}`,
         userId = crypto.randomUUID();
@@ -34,6 +39,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
         deadline: Date.now() + 60000,
       };
       const originalQuery = db.query;
+      const originalTransaction = db.transaction;
       try {
         await db.transaction(async (tx) => {
           await tx.query(
@@ -119,17 +125,18 @@ test("maintenance rejects related changes before writing and accepts unrelated a
             action: "upsert", id: target.id, content: "Stale profile proposal",
             topic: "interests_preferences", sub_topic: "reading_style", fact_ids: [factId],
           }]);
-          const query = db.query.bind(db);
           let edited = false;
-          db.query = (async (sql, values, operation) => {
-            if (!edited && sql.includes("INSERT INTO memoia.user_profiles")) {
-              edited = true;
-              await updateProfile(db, scope, target.id, {
-                content: "Manual edit", topic: "interests_preferences", sub_topic: "reading_style",
-              });
-            }
-            return query(sql, values, operation);
-          }) as typeof db.query;
+          db.transaction = ((fn, options) => originalTransaction.call(db, (tx) => fn({
+            query: (async (sql, values) => {
+              if (!edited && sql.includes("INSERT INTO memoia.user_profiles")) {
+                edited = true;
+                await updateProfile(db, scope, target.id, {
+                  content: "Manual edit", topic: "interests_preferences", sub_topic: "reading_style",
+                });
+              }
+              return tx.query(sql, values);
+            }) as typeof tx.query,
+          }), options)) as typeof db.transaction;
           await assert.rejects(ctx.commit(), { code: "maintenance_read_conflict" });
           assert.equal(edited, true);
           const { rows: profiles } = await db.query(
@@ -232,20 +239,54 @@ test("maintenance rejects related changes before writing and accepts unrelated a
             [userId, projectId, crypto.randomUUID(), blobId],
           );
         if (conflict === "deadline") runtime.deadline = Date.now() - 1;
-        const query = db.query.bind(db);
+        if (conflict === "expired-heartbeat" || conflict === "reclaimed")
+          await db.query(
+            "UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+            [row.id],
+          );
+        if (conflict === "reclaimed")
+          assert.ok(await maintenanceTasks.reclaimExpiredInTx(db, row.id, owner));
         if (conflict === "model-during-publication") {
-          db.query = async (sql, values) => {
-            if (sql.includes("INSERT INTO memoia.user_events")) {
-              await query(
-                "UPDATE memoia.projects SET profile_config='llm_model: changed-before-first-write' WHERE project_id=$1",
-                [projectId],
-              );
-            }
-            return query(sql, values);
-          };
+          db.transaction = ((fn, options) => originalTransaction.call(db, (tx) => fn({
+            query: (async (sql, values) => {
+              if (sql.includes("INSERT INTO memoia.user_events"))
+                await db.query(
+                  "UPDATE memoia.projects SET profile_config='llm_model: changed-before-first-write' WHERE project_id=$1",
+                  [projectId],
+                );
+              return tx.query(sql, values);
+            }) as typeof tx.query,
+          }), options)) as typeof db.transaction;
         }
-        if (conflict === "unrelated") {
+        if (conflict === "deadline-during-publication") {
+          db.transaction = ((fn, options) => originalTransaction.call(db, (tx) => fn({
+            query: (async (sql, values) => {
+              const result = await tx.query(sql, values);
+              if (sql.includes("INSERT INTO memoia.user_events"))
+                await tx.query("UPDATE memoia.queue_tasks SET started_at=clock_timestamp()-interval '15 minutes' WHERE id=$1", [row.id]);
+              return result;
+            }) as typeof tx.query,
+          }), options)) as typeof db.transaction;
+        }
+        if (conflict === "reclaimed-during-publication") {
+          let interrupted = false;
+          db.transaction = ((fn, options) => originalTransaction.call(db, (tx) => fn({
+            query: (async (sql, values) => {
+              const result = await tx.query(sql, values);
+              if (!interrupted && sql.includes("INSERT INTO memoia.user_events")) {
+                assert.equal(result.rowCount, 1);
+                interrupted = true;
+                await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [row.id]);
+                assert.ok(await maintenanceTasks.reclaimExpiredInTx(db, row.id, owner));
+              }
+              return result;
+            }) as typeof tx.query,
+          }), options)) as typeof db.transaction;
+        }
+        if (["unrelated", "expired-heartbeat", "deadline", "deadline-during-publication"].includes(conflict)) {
           await ctx.commit();
+          assert.equal((await db.query("SELECT count(*)::int n FROM memoia.user_profiles WHERE id=$1", [profile.ids[0]])).rows[0].n, 1);
+          assert.equal((await db.query("SELECT count(*)::int n FROM memoia.user_events WHERE id=$1", [event.ids[0]])).rows[0].n, 1);
           assert.equal(
             (
               await db.query(
@@ -259,10 +300,8 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           await assert.rejects(
             ctx.commit(conflict === "foreign-publication" || conflict === "derived-read-deleted"),
             (error: any) =>
-              error.code ===
-                (conflict === "deadline"
-                  ? "execution_deadline"
-                  : "maintenance_read_conflict") && error.retryable === true,
+              conflict === "reclaimed" || conflict === "reclaimed-during-publication" ? error instanceof TaskLeaseLost : error.code ===
+                "maintenance_read_conflict" && error.retryable === true,
           );
           assert.equal(
             (
@@ -271,7 +310,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
                 [row.id],
               )
             ).rows[0].status,
-            "running",
+            conflict === "reclaimed" || conflict === "reclaimed-during-publication" ? "pending" : "running",
           );
           assert.equal(
             (
@@ -303,6 +342,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
         }
       } finally {
         db.query = originalQuery;
+        db.transaction = originalTransaction;
         await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [
           projectId,
         ]);

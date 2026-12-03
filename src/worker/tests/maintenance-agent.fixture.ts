@@ -474,6 +474,148 @@ test("conversation_locked falls back on the same parent and native tool result",
   }
 });
 
+test("heartbeat expiry retains a completed model result but starts no subsequent tool", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const response of ["complete", "tool"] as const) {
+      const ctx = localContext();
+      let expired = false;
+      let reads = 0;
+      const budget = new SliceBudget(Date.now(), undefined, Date.now, undefined, () => {
+        if (expired) throw new TaskYield();
+      });
+      ctx.readChanges = async () => {
+        reads++;
+        return { items: [], next_cursor: null, remaining_review: ctx.remaining() };
+      };
+      let requests = 0;
+      let saved: any;
+      globalThis.fetch = async () => {
+        requests++;
+        expired = true;
+        return modelResponse("response", response === "complete" ? done : readCall);
+      };
+      const continuation = {
+        budget,
+        referenceTime: { current_date: "2026-11-04", time_zone: "UTC", time_zone_source: "service_default" },
+        save: async (value: unknown) => { saved = value; },
+      };
+      try {
+        if (response === "complete") {
+          await runMaintenance(ctx, continuation);
+          assert.equal(saved.phase, "agent_completed");
+        } else {
+          await assert.rejects(runMaintenance(ctx, continuation), TaskYield);
+          assert.equal(saved, undefined);
+        }
+        assert.equal(requests, 1);
+        assert.equal(reads, 1);
+      } finally {
+        await ctx.runtime.db.close();
+      }
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("heartbeat expiry checkpoints staged output but does not start support reads", async () => {
+  const original = globalThis.fetch;
+  const base = localContext();
+  let expired = false;
+  const budget = new SliceBudget(Date.now(), undefined, Date.now, undefined, () => {
+    if (expired) throw new TaskYield();
+  });
+  const ctx = new MaintenanceContext(base.runtime, base.claim, base.active, () => budget.assertCanStartWork());
+  ctx.config = base.config;
+  ctx.reads.facts.set("fact", "1");
+  ctx.readChanges = async () => ({
+    items: [{ fact_id: "fact", current_fact: { id: "fact" } }],
+    next_cursor: null,
+    remaining_review: ctx.remaining(),
+  });
+  let calls = 0;
+  let saved: any;
+  globalThis.fetch = async () => {
+    calls++;
+    expired = true;
+    return modelResponse("response", [{
+      type: "function_call", id: "fc", call_id: "call", name: "stage_event",
+      arguments: JSON.stringify({ changes: [{ action: "upsert", content: "A visit", fact_ids: ["f1"] }] }),
+      status: "completed",
+    }]);
+  };
+  try {
+    await assert.rejects(runMaintenance(ctx, {
+      budget,
+      referenceTime: { current_date: "2026-11-04", time_zone: "UTC", time_zone_source: "service_default" },
+      save: async (value) => { saved = value; },
+    }), TaskYield);
+    assert.equal(calls, 1);
+    assert.equal(saved.phase, "agent_running");
+    assert.equal(saved.state.staged.events[0][1].content, "A visit");
+    ctx.reads.events.set("existing", "1");
+    ctx.derivedReads.events.add("existing");
+    await assert.rejects(ctx.stage("events", [{ action: "keep", id: "existing" }]), TaskYield);
+  } finally {
+    globalThis.fetch = original;
+    await base.runtime.db.close();
+  }
+});
+
+test("a model result after 14 minutes can still be checkpointed", async () => {
+  const original = globalThis.fetch;
+  const base = localContext();
+  let now = Date.now();
+  const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
+  const ctx = new MaintenanceContext(base.runtime, base.claim, () => budget.assertActive(), () => budget.assertCanStartWork());
+  ctx.config = base.config;
+  ctx.readChanges = base.readChanges;
+  let saved: any;
+  globalThis.fetch = async () => {
+    now = budget.hardDeadlineAt;
+    return modelResponse("response", done);
+  };
+  try {
+    await runMaintenance(ctx, {
+      budget,
+      referenceTime: { current_date: "2026-11-04", time_zone: "UTC", time_zone_source: "service_default" },
+      save: async (value) => { saved = value; },
+    });
+    assert.equal(saved.phase, "agent_completed");
+  } finally {
+    globalThis.fetch = original;
+    await base.runtime.db.close();
+  }
+});
+
+test("heartbeat expiry prevents a Flex retry wait", async () => {
+  const original = globalThis.fetch;
+  const ctx = localContext();
+  let expired = false;
+  const budget = new SliceBudget(Date.now(), undefined, Date.now, undefined, () => {
+    if (expired) throw new TaskYield();
+  });
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls++;
+    expired = true;
+    return Response.json({ error: { type: "rate_limit_error", message: "retry" } },
+      { status: 429, headers: { "Retry-After": "5" } });
+  };
+  try {
+    await assert.rejects(runMaintenance(ctx, {
+      budget,
+      referenceTime: { current_date: "2026-11-04", time_zone: "UTC", time_zone_source: "service_default" },
+      save: async () => {},
+    }), TaskYield);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = original;
+    await ctx.runtime.db.close();
+  }
+});
+
 test("Flex failure at the soft deadline yields and the next slice resumes from Flex", async () => {
   const original = globalThis.fetch;
   const ctx = localContext();
@@ -579,7 +721,7 @@ test("Flex Retry-After that reaches the soft deadline switches to Standard immed
   }
 });
 
-test("the SDK aborts a pending provider request at the soft deadline", async () => {
+test("a strict slice aborts a pending provider request at its deadline", async () => {
   const original = globalThis.fetch;
   const ctx = localContext();
   let now = Date.now();

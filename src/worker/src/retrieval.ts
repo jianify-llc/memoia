@@ -4,6 +4,7 @@ import { SourceError } from "./errors";
 import { type SourceObservation, sourceObservations } from "./temporal";
 import { embeddings, countTokens, getConfig as getModelConfig } from "./models";
 import { parse as parseYaml } from "yaml";
+import { TaskLeaseLost, TaskYield } from "@jianify/legato";
 
 type Query = {
   query?: string | null;
@@ -247,6 +248,7 @@ async function queryVector(
   scope: UserScope,
   query: string,
   allowLexicalFallback = false,
+  beforeRequest?: () => void,
 ): Promise<string | null> {
   const config = await getModelConfig(runtime, scope.projectId);
   if (!config.enable_event_embedding) return null;
@@ -262,9 +264,11 @@ async function queryVector(
       "query",
       scope.userId,
       config,
+      beforeRequest,
     );
     return embedding ? `[${embedding.join(",")}]` : null;
   } catch (error: any) {
+    if (error instanceof TaskYield || error instanceof TaskLeaseLost) throw error;
     if (runtime.signal?.aborted) throw error;
     if (allowLexicalFallback && error instanceof SourceError &&
         error.code === "embedding_configuration_rejected") return null;
@@ -684,6 +688,7 @@ export async function search(
   scope: UserScope,
   input: Search,
   allowLexicalFallback = false,
+  beforeRequest?: () => void,
 ) {
   const count = input.limit ?? 10,
     max = input.max_token_size ?? 8192,
@@ -715,7 +720,7 @@ export async function search(
       includeEvents: input.include_events !== false,
     },
   };
-  const vector = queryVector(runtime, scope, input.query, allowLexicalFallback);
+  const vector = queryVector(runtime, scope, input.query, allowLexicalFallback, beforeRequest);
   const [unseen, seen, legacy] = await Promise.all([
     rank(runtime, scope, "facts", query, vector, rankWindow),
     excludedFacts.length

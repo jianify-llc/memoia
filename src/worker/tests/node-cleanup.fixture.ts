@@ -49,15 +49,20 @@ test("independent cleanup preserves five-minute retries and daily success", asyn
   }
 });
 
-test("maintenance hard timeout revokes through the invocation database", async (t) => {
+test("a cooperative stop leaves the lease for the scanner and the invocation database open", async (t) => {
   const { consume } = await import("../src/maintenance");
-  const { maintenanceRetryPolicy, maintenanceTasks } = await import(
+  const { maintenanceTasks } = await import(
     "../src/maintenance-task"
   );
   const { Database } = await import("../src/db");
-  const { HARD_SLICE_MS } = await import("@jianify/legato");
+  const { SOFT_SLICE_MS, TaskYield } = await import("@jianify/legato");
+  let exits = 0;
   const invocationDb = {
-    async query() {
+    async query(sql: string) {
+      if (sql.startsWith("SELECT fact_changes")) {
+        exits++;
+        throw new TaskYield();
+      }
       return { rows: [{ id: "operation", request: { blob_ids: [] } }] };
     },
   } as unknown as Database;
@@ -68,20 +73,13 @@ test("maintenance hard timeout revokes through the invocation database", async (
     async () =>
       ({
         leaseId: "owner",
-        startedAt: new Date(now - HARD_SLICE_MS - 1),
+        startedAt: new Date(now - SOFT_SLICE_MS - 1),
         leaseExpiresAt: new Date(now + 60_000),
         executionState: null,
       }) as never,
   );
-  const revocations: Parameters<typeof maintenanceTasks.revokeInTx>[] = [];
-  t.mock.method(
-    maintenanceTasks,
-    "revokeInTx",
-    async (...args: Parameters<typeof maintenanceTasks.revokeInTx>) => {
-      revocations.push(args);
-      return null;
-    },
-  );
+  const yields = t.mock.method(maintenanceTasks, "yieldInTx", async () => null);
+  const failures = t.mock.method(maintenanceTasks, "failInTx", async () => null);
   const closed: Database[] = [];
   t.mock.method(Database.prototype, "close", async function (this: Database) {
     closed.push(this);
@@ -99,13 +97,8 @@ test("maintenance hard timeout revokes through the invocation database", async (
       message,
     );
   }
-  const expected = [
-    invocationDb,
-    "operation",
-    { code: "maintenance_timeout", retryable: true },
-    maintenanceRetryPolicy,
-    "owner",
-  ];
-  assert.deepEqual(revocations, [expected, expected]);
+  assert.equal(exits, 2);
+  assert.equal(yields.mock.callCount(), 0);
+  assert.equal(failures.mock.callCount(), 0);
   assert.equal(closed.length, 0);
 });

@@ -9,10 +9,11 @@ import {
   type ModelRequest,
 } from "@openai/agents-core";
 import { OpenAIResponsesModel } from "@openai/agents-openai";
-import { type SliceBudget, TaskYield } from "@jianify/legato";
+import { type SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
 import OpenAI from "openai";
 import { z } from "zod";
 import instructions from "../prompts/fact_extraction.md";
+import { pythonJson } from "./canonical.js";
 import type { UserScope } from "./db.js";
 import { SourceError } from "./errors.js";
 import { extractionSchema, localDate } from "./extraction.js";
@@ -48,14 +49,13 @@ If a user corrects a past statement, record the correction with current evidence
 class FactSoftYield extends TaskYield {}
 
 class FactModel extends OpenAIResponsesModel {
-  attemptedRequest = false;
-
+  completedRequest = false;
   constructor(
     readonly runtime: Runtime,
     readonly scope: UserScope,
     readonly modelId: string,
     readonly budget: SliceBudget,
-    readonly assertFactInput: () => Promise<void>,
+    readonly assertRoundCurrent: () => void,
   ) {
     super(provider(runtime, undefined, 600_000), modelId);
   }
@@ -96,16 +96,16 @@ class FactModel extends OpenAIResponsesModel {
     let waitedForFlex = false;
     let tier: "flex" | "default" = "flex";
     while (true) {
-      if (this.budget.shouldYield(30_000)) throw new FactSoftYield();
-      await this.assertFactInput();
+      this.budget.assertCanFinishRound();
+      this.assertRoundCurrent();
+      if (this.budget.shouldYield()) throw new FactSoftYield();
       const remaining = this.budget.requestTimeout(600_000);
       const deadline = AbortSignal.timeout(remaining);
-      const signal = request.signal
-        ? AbortSignal.any([request.signal, deadline])
-        : deadline;
+      const signal = AbortSignal.any(
+        [request.signal, this.budget.signal, deadline].filter((s): s is AbortSignal => !!s),
+      );
       let response: OpenAI.Responses.Response;
       try {
-        this.attemptedRequest = true;
         response = await super._fetchResponse(
           {
             ...request,
@@ -151,8 +151,9 @@ class FactModel extends OpenAIResponsesModel {
             !waitedForFlex &&
             Number.isFinite(retryAfterMs) &&
             retryAfterMs > 0 &&
-            !this.budget.shouldYield(retryAfterMs + 30_000)
+            !this.budget.shouldYield(retryAfterMs)
           ) {
+            this.budget.assertCanStartWork();
             waitedForFlex = true;
             await wait(retryAfterMs, undefined, { signal: this.budget.signal });
           } else {
@@ -176,11 +177,7 @@ class FactModel extends OpenAIResponsesModel {
               503,
             );
         }
-        if (
-          this.budget.shouldYield(30_000) ||
-          (deadline.aborted && remaining < 600_000)
-        )
-          throw new FactSoftYield();
+        if (this.budget.shouldYield()) throw new FactSoftYield();
         if (error instanceof OpenAI.APIError) {
           throw new SourceError(
             "fact_model_unavailable",
@@ -208,8 +205,10 @@ class FactModel extends OpenAIResponsesModel {
         response.status === "completed" &&
         !response.error &&
         !response.incomplete_details
-      )
+      ) {
+        this.completedRequest = true;
         return response;
+      }
       if (
         tier === "flex" &&
         response.status === "failed" &&
@@ -238,7 +237,6 @@ export async function runFactAgent(
   budget: SliceBudget,
   previous: Draft | null,
   saveDraft: (draft: Draft, evidenceIds: string[]) => Promise<void>,
-  assertFactInput: () => Promise<void>,
   context?: {
     search: (args: {
       ids: string[] | null;
@@ -305,17 +303,37 @@ export async function runFactAgent(
       return { issue: error.message };
     }
   };
-  const covered = (input: Draft) =>
-    input.messages.filter(
-      (bucket) => !examine({ messages: [bucket] }, false).issue,
-    ).length;
+  const hasProgress = () => [...draft.values()].some((bucket) => {
+    const current = examine({ messages: [bucket] }, false).facts;
+    if (!current) return false;
+    const old = previous?.messages.find((item) => item.message_id === bucket.message_id);
+    const prior = old && examine({ messages: [old] }, false).facts;
+    if (!prior) return true;
+    const normalized = (facts: Fact[]) => facts.map((fact) => pythonJson({
+      ...fact,
+      support_groups: fact.support_groups.map((group) => [...group].sort()).map(pythonJson).sort(),
+    })).sort();
+    return pythonJson(normalized(prior)) !== pythonJson(normalized(current));
+  });
   let finished: Fact[] | undefined;
+  let roundInterrupted = false;
+  const inRound = async <T>(work: () => Promise<T>) => {
+    try {
+      return await work();
+    } catch (error) {
+      if (!(error instanceof TaskYield || error instanceof TaskLeaseLost)) throw error;
+      roundInterrupted = true;
+      return { issue: "Source input or execution lease is no longer current" };
+    }
+  };
   const modelAdapter = new FactModel(
     runtime,
     scope,
     model,
     budget,
-    assertFactInput,
+    () => {
+      if (roundInterrupted) throw new TaskYield();
+    },
   );
   const agent = new Agent({
     name: "Memoia Fact extraction",
@@ -332,7 +350,8 @@ export async function runFactAgent(
           offset: z.number().int().min(0),
         }),
         errorFunction: null,
-        execute: async ({ ids, query, offset }) => {
+        execute: async ({ ids, query, offset }) => inRound(async () => {
+          budget.assertCanFinishRound();
           if (context) {
             const result = await context.search({ ids, query, offset });
             for (const message of result.messages)
@@ -348,7 +367,7 @@ export async function runFactAgent(
             messages: matches.slice(offset, offset + 10),
             next_offset: offset + 10 < matches.length ? offset + 10 : null,
           };
-        },
+        }),
       }),
       tool({
         name: "stage_facts",
@@ -356,7 +375,7 @@ export async function runFactAgent(
           "Replace individual user message draft buckets. Empty facts clears that bucket.",
         parameters: schema,
         errorFunction: null,
-        execute: async (raw) => {
+        execute: async (raw) => inRound(async () => {
           const input = raw as Draft;
           if (
             !Array.isArray(input?.messages) ||
@@ -374,17 +393,21 @@ export async function runFactAgent(
           for (const bucket of input.messages)
             draft.set(bucket.message_id, bucket);
           return { staged: input.messages.map((bucket) => bucket.message_id) };
-        },
+        }),
       }),
       tool({
         name: "check_facts",
         description:
           "Check current draft coverage, evidence references and recorded time.",
         parameters: z.object({}),
-        execute: async () => ({
-          draft: snapshot(),
-          missing: [...users].filter((id) => !draft.has(id)),
-          issue: examine(snapshot()).issue ?? null,
+        errorFunction: null,
+        execute: async () => inRound(async () => {
+          budget.assertCanFinishRound();
+          return {
+            draft: snapshot(),
+            missing: [...users].filter((id) => !draft.has(id)),
+            issue: examine(snapshot()).issue ?? null,
+          };
         }),
       }),
       tool({
@@ -450,16 +473,12 @@ export async function runFactAgent(
           content: `<source_material>${source}</source_material>`,
         },
       ],
-      { signal: budget.signal, maxTurns: null, reasoningItemIdPolicy: "omit" },
+      { signal: runtime.signal, maxTurns: null, reasoningItemIdPolicy: "omit" },
     );
   } catch (caught) {
     const error = caught instanceof ToolCallError ? caught.error : caught;
-    if (
-      error instanceof FactSoftYield &&
-      modelAdapter.attemptedRequest &&
-      covered(snapshot()) <= covered(previous ?? { messages: [] })
-    ) {
-      await assertFactInput();
+    if (error instanceof FactSoftYield && modelAdapter.completedRequest && !hasProgress()) {
+      budget.assertCanFinishRound();
       throw new SourceError(
         "fact_no_progress",
         "Fact model made no durable progress before yielding",

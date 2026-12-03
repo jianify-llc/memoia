@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { QueryResultRow } from "pg";
-import { SliceBudget, TaskTimeout, TaskYield } from "@jianify/legato";
+import { SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
 import {
   Database,
   DatabaseUnavailableError,
@@ -25,6 +25,7 @@ import { SourceError } from "../src/errors";
 import {
   deleteMessages,
   forgetUser,
+  commitFactFlush,
   prepareFactAppend,
   getOperation,
   listOperations,
@@ -500,6 +501,119 @@ try {
     assert.deepEqual(await retried.json(), original);
     assert.deepEqual(await maintenanceTasks.readInTx(db, original.operation_id), before);
   });
+  await test("maintenance saves a complete tool boundary at 12 minutes and resumes after scanner reclaim", async (t) => {
+    const scope = await user();
+    await batch(scope, "added");
+    const op = await flush(runtime, scope, "soft-continuation");
+    const claim = maintenanceTasks.claimInTx.bind(maintenanceTasks);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    let first = true;
+    t.mock.method(maintenanceTasks, "claimInTx", (async (...args) => {
+      const result = await claim(...args);
+      if (result && args[1] === op.operation_id && first) {
+        first = false;
+        return { ...result, startedAt: new Date(now - 12 * 60_000 + 1) };
+      }
+      return result;
+    }) as typeof maintenanceTasks.claimInTx);
+    let calls = 0;
+    let resumedInput: any;
+    t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (++calls === 1) {
+        now += 2;
+        const staged = await toolResponse("stage_event", {
+          changes: [{ action: "upsert", content: "Visited the library", fact_ids: ["f1"] }],
+        }).json() as any;
+        const read = await toolResponse("read_changes", { cursor: null, limit: 100 }).json() as any;
+        staged.output.push(read.output[0]);
+        return Response.json(staged);
+      }
+      resumedInput = JSON.parse(String(init?.body));
+      return response();
+    });
+    await consume(runtime, wake(scope, op.operation_id));
+    const stopped = await maintenanceTasks.readInTx(db, op.operation_id);
+    assert.equal(stopped?.status, "running");
+    assert.equal((stopped.executionState as any)?.phase, "agent_running");
+    assert.equal((stopped.executionState as any)?.state.staged.events.length, 1);
+    assert.equal((stopped.executionState as any)?.callIds.length, 2);
+    assert.equal((stopped.executionState as any)?.input.length, 2);
+    assert.equal(calls, 1);
+    await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [op.operation_id]);
+    const deliveries: any[] = [];
+    await reconcile({ ...runtime, maintenanceWakeup: { send: async (message) => { deliveries.push(message); } } });
+    assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "queued");
+    const resumed = deliveries.filter((message) => message.operation_id === op.operation_id);
+    assert.equal(resumed.length, 1);
+    await consume(runtime, resumed[0]);
+    assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "succeeded");
+    assert.equal(calls, 2);
+    assert.equal(resumedInput.previous_response_id, (stopped.executionState as any).parentId);
+    assert.equal(resumedInput.input.length, 2);
+    assert.ok(resumedInput.input.every((item: any) => item.type === "function_call_output"));
+    assert.equal((await db.query("SELECT id FROM memoia.user_events WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId])).rowCount, 1);
+  });
+  for (const entry of ["cron", "retry"] as const) {
+    for (const expired of [false, true]) {
+      await test(`${entry} ${expired ? "reclaims expired lease without failure" : "keeps a renewed lease"}`, async () => {
+        const scope = await user();
+        await batch(scope, "noop");
+        const op = await flush(runtime, scope, `reclaim-${entry}-${expired}`);
+        const claimed = await maintenanceTasks.claimInTx(db, op.operation_id);
+        assert.ok(claimed?.leaseId);
+        const prior = Array.from({ length: 3 }, () => ({ resultCode: "model_unavailable", retryable: true }));
+        await db.query(
+          `UPDATE memoia.queue_tasks SET fail_reasons=$2::jsonb,execution_state=$3::jsonb,
+           started_at=clock_timestamp()-interval '15 minutes',
+           lease_expires_at=clock_timestamp()+($4::int * interval '1 second') WHERE id=$1`,
+          [op.operation_id, JSON.stringify(prior), JSON.stringify({ progress: "saved" }), expired ? -1 : 180],
+        );
+        if (entry === "cron") await reconcile(runtime);
+        else await retryFlush(runtime, scope, op.operation_id);
+        const { rows: [task] } = await db.query(
+          "SELECT status,fail_reasons,execution_state FROM memoia.queue_tasks WHERE id=$1", [op.operation_id],
+        );
+        assert.deepEqual(task.execution_state, { progress: "saved" });
+        assert.deepEqual(task.fail_reasons, prior);
+        assert.equal(task.status, expired ? "pending" : "running");
+      });
+    }
+  }
+  for (const entry of ["cron", "retry"] as const) await test(`${entry} cannot reclaim a renewed scanned lease`, async (t) => {
+    const scope = await user();
+    await batch(scope, "noop");
+    const op = await flush(runtime, scope, `renewed-scan-${entry}`);
+    const claimed = await maintenanceTasks.claimInTx(db, op.operation_id);
+    assert.ok(claimed?.leaseId);
+    await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [op.operation_id]);
+    const query = db.query.bind(db);
+    const read = maintenanceTasks.readInTx.bind(maintenanceTasks);
+    let renewed = false;
+    const renew = async () => {
+      renewed = true;
+      await query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()+interval '3 minutes' WHERE id=$1", [op.operation_id]);
+    };
+    if (entry === "cron") {
+      t.mock.method(db, "query", (async (sql, values, operation) => {
+        const result = await query(sql, values, operation);
+        if (!renewed && sql.includes("WITH expired AS")) await renew();
+        return result;
+      }) as typeof db.query);
+    } else {
+      t.mock.method(maintenanceTasks, "readInTx", (async (...args) => {
+        const result = await read(...args);
+        if (!renewed && args[1] === op.operation_id) await renew();
+        return result;
+      }) as typeof maintenanceTasks.readInTx);
+    }
+    if (entry === "cron") await reconcile(runtime);
+    else await retryFlush(runtime, scope, op.operation_id);
+    assert.equal(renewed, true);
+    const task = await maintenanceTasks.readInTx(db, op.operation_id);
+    assert.equal(task?.status, "running");
+    assert.equal(task.leaseId, claimed.leaseId);
+  });
   await test("HTTP retry observes a terminal failure committed while waiting for its task", async () => {
     const scope = await user();
     await batch(scope, "noop");
@@ -609,13 +723,13 @@ try {
     );
   });
 
-  await test("Fact soft yield preserves new evidence coverage and charges a no-progress attempt only after a model call", async () => {
+  await test("Fact safe-point stop saves progress and charges only a completed round without progress", async () => {
     const scope = await user();
     const messages = [sourceMessage("progress"), sourceMessage("other")];
     const attempt = () => {
       const startedAt = Date.now();
       let clock = startedAt;
-      const budget = new SliceBudget(startedAt, undefined, () => clock);
+      const budget = new SliceBudget(startedAt, undefined, () => clock, undefined, undefined, true);
       return {
         budget,
         reachSoftLimit: () => {
@@ -643,7 +757,6 @@ try {
         before.budget,
         null,
         save,
-        async () => {},
       ),
       TaskYield,
     );
@@ -663,7 +776,6 @@ try {
         noProgress.budget,
         null,
         save,
-        async () => {},
       ),
       { code: "fact_no_progress", retryable: true },
     );
@@ -683,7 +795,6 @@ try {
         progress.budget,
         null,
         save,
-        async () => {},
       ),
       TaskYield,
     );
@@ -704,16 +815,30 @@ try {
         repair.budget,
         wrong,
         save,
-        async () => {},
       ),
       TaskYield,
     );
     assert.deepEqual(saved.at(-1), factCandidate("progress"));
 
     const repeated = attempt();
+    const original = factCandidate("progress");
+    original.messages[0]!.facts[0]!.any_of = [
+      { all_of: ["progress", "other"] }, { all_of: ["progress"] },
+    ];
+    original.messages[0]!.facts.push({
+      ...structuredClone(original.messages[0]!.facts[0]!),
+      content: "The user enjoys green tea.",
+    });
+    const reordered = structuredClone(original);
+    reordered.messages[0]!.facts[0]!.any_of.reverse();
+    reordered.messages[0]!.facts[0]!.any_of[1]!.all_of.reverse();
+    reordered.messages[0]!.facts[0] = Object.fromEntries(
+      Object.entries(reordered.messages[0]!.facts[0]!).reverse(),
+    ) as typeof reordered.messages[0]["facts"][0];
+    reordered.messages[0]!.facts.reverse();
     globalThis.fetch = async () => {
       repeated.reachSoftLimit();
-      return toolResponse("stage_facts", factCandidate("progress"));
+      return toolResponse("stage_facts", reordered);
     };
     await assert.rejects(
       runFactAgent(
@@ -721,12 +846,22 @@ try {
         scope,
         messages,
         repeated.budget,
-        saved[0]!,
+        original,
         save,
-        async () => {},
       ),
-      { code: "fact_no_progress" },
+      { code: "fact_no_progress", retryable: true },
     );
+
+    const edited = attempt();
+    const revised = factCandidate("progress");
+    revised.messages[0]!.facts[0]!.content = "The user prefers tea.";
+    globalThis.fetch = async () => {
+      edited.reachSoftLimit();
+      return toolResponse("stage_facts", revised);
+    };
+    await assert.rejects(runFactAgent(runtime, scope, messages, edited.budget,
+      saved[0]!, save), TaskYield);
+    assert.deepEqual(saved.at(-1), revised);
 
     globalThis.fetch = async () =>
       toolResponse("finish_facts", { candidate: null });
@@ -737,9 +872,215 @@ try {
       attempt().budget,
       { messages: [...saved[0]!.messages, { message_id: "other", facts: [] }] },
       save,
-      async () => {},
     );
     assert.deepEqual(resumed[0]?.support_groups, [["progress"]]);
+  });
+  await test("Fact saves a staged result but starts no next model request after heartbeat expiry", async () => {
+    const scope = await user();
+    const budget = new SliceBudget(Date.now(), undefined);
+    let expired = false;
+    budget.assertCanStartWork = () => { if (expired) throw new TaskYield(); };
+    let calls = 0;
+    const saved: unknown[] = [];
+    globalThis.fetch = async () => {
+      calls++;
+      expired = true;
+      return toolResponse("stage_facts", factCandidate("late-draft"));
+    };
+    try {
+      await assert.rejects(runFactAgent(
+        runtime, scope, [sourceMessage("late-draft")], budget, null,
+        async (draft) => { saved.push(draft); },
+      ), TaskYield);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(calls, 1);
+    assert.deepEqual(saved, [factCandidate("late-draft")]);
+  });
+  for (const name of ["read_messages", "check_facts"] as const) {
+    await test(`Fact finishes the returned ${name} round without starting another model request`, async () => {
+      const scope = await user();
+      const budget = new SliceBudget(Date.now(), undefined);
+      let expired = false;
+      budget.assertCanStartWork = () => { if (expired) throw new TaskYield(); };
+      let calls = 0;
+      let reads = 0;
+      globalThis.fetch = async () => {
+        calls++;
+        expired = true;
+        return toolResponse(name, name === "read_messages"
+          ? { ids: ["late-tool"], query: null, offset: 0 } : {});
+      };
+      try {
+        await assert.rejects(runFactAgent(
+          runtime, scope, [sourceMessage("late-tool")], budget, null,
+          async () => {}, {
+            search: async () => { reads++; return { messages: [], next_offset: null }; },
+            previousEvidence: [],
+          },
+        ), TaskYield);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+      assert.equal(calls, 1);
+      assert.equal(reads, name === "read_messages" ? 1 : 0);
+    });
+  }
+  await test("Fact finishes all tools in the returned round before stopping", async () => {
+    const scope = await user();
+    const budget = new SliceBudget(Date.now(), undefined);
+    let expired = false;
+    budget.assertCanStartWork = () => { if (expired) throw new TaskYield(); };
+    let saved = false;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      expired = true;
+      const stage = await toolResponse("stage_facts", factCandidate("round")).json() as { output: unknown[] };
+      const check = await toolResponse("check_facts", {}).json() as { output: unknown[] };
+      stage.output.push(...check.output);
+      return Response.json(stage);
+    };
+    try {
+      await assert.rejects(runFactAgent(
+        runtime, scope, [sourceMessage("round")], budget, null,
+        async () => { await new Promise((resolve) => setTimeout(resolve, 5)); saved = true; },
+      ), TaskYield);
+      assert.equal(saved, true);
+      assert.equal(calls, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+  await test("Fact falls back to standard when Flex retry would cross the safe-point deadline", async () => {
+    const scope = await user();
+    const started = Date.now();
+    let now = started + 12 * 60_000 - 1000;
+    const budget = new SliceBudget(started, undefined, () => now, undefined, undefined, true);
+    const tiers: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      tiers.push(JSON.parse(String(init?.body)).service_tier);
+      if (tiers.length === 1)
+        return Response.json({ error: { message: "busy" } }, { status: 503, headers: { "retry-after": "3600" } });
+      return toolResponse("finish_facts", { candidate: factCandidate("fallback") });
+    };
+    try {
+      const facts = await runFactAgent(runtime, scope, [sourceMessage("fallback")], budget,
+        null, async () => {});
+      assert.equal(facts.length, 1);
+      assert.deepEqual(tiers, ["flex", "default"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+  await test("Fact result crossing the safe-point deadline can still save and publish under its original lease", async () => {
+    const scope = await user();
+    const group = await importGroup(scope, ["hard-result"]);
+    const claimed = await maintenanceTasks.claimInTx(db, group.id);
+    assert.ok(claimed?.leaseId);
+    let now = Date.now();
+    const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
+    globalThis.fetch = async (_url, init) => {
+      now = budget.softDeadlineAt;
+      assert.equal(init?.signal?.aborted, false);
+      return toolResponse("finish_facts", { candidate: factCandidate("hard-result") });
+    };
+    try {
+      await prepareFactAppend(runtime, scope, group.id, claimed.leaseId,
+        group.staged[0]!.operationId, budget, () => getConfig(runtime, scope.projectId));
+      const { rows } = await db.query<{
+        id: string; blob_id: string; prepared: Parameters<typeof commitFactFlush>[5][number]["prepared"];
+      }>(
+        "SELECT id,blob_id,request->'fact_prepared' AS prepared FROM memoia.memory_operations WHERE id=$1",
+        [group.staged[0]!.operationId],
+      );
+      assert.ok(rows[0]?.prepared);
+      await commitFactFlush(runtime, scope, group.id, claimed.leaseId, budget,
+        [{ ...rows[0], maintenance_effort: null }]);
+      const result = await operationState(group.id);
+      assert.equal(result.status, "completed");
+      assert.equal(result.result.fact_ids.length, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+  await test("Fact safe-point stop leaves the lease running for scanner recovery", async (t) => {
+    const scope = await user();
+    const group = await importGroup(scope, ["safe-stop"]);
+    const claim = maintenanceTasks.claimInTx.bind(maintenanceTasks);
+    const mockedClaim = t.mock.method(maintenanceTasks, "claimInTx", async (...args: Parameters<typeof claim>) => {
+      const task = await claim(...args);
+      if (task) task.startedAt = new Date(Date.now() - 12 * 60_000 - 1000);
+      return task;
+    });
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return toolResponse("finish_facts", { candidate: factCandidate("safe-stop") });
+    };
+    try {
+      await consume(runtime, group.message);
+      mockedClaim.mock.restore();
+      const stopped = await maintenanceTasks.readInTx(db, group.id);
+      assert.equal(stopped?.status, "running");
+      assert.ok(stopped?.leaseId);
+      assert.equal(stopped?.failureCount, 0);
+      assert.equal(calls, 0);
+      await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [group.id]);
+      await reconcile(runtime);
+      assert.equal((await maintenanceTasks.readInTx(db, group.id))?.status, "pending");
+      await consume(runtime, group.message);
+      assert.equal((await operationState(group.id)).status, "completed");
+      assert.equal(calls, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+  await test("Fact resumes embedding batches from the saved prefix after the deadline", async () => {
+    const scope = await user();
+    const group = await importGroup(scope, ["vector-round"]);
+    const claimed = await maintenanceTasks.claimInTx(db, group.id);
+    assert.ok(claimed?.leaseId);
+    const started = Date.now();
+    let now = started;
+    const budget = new SliceBudget(started, undefined, () => now, undefined, undefined, true);
+    const vectorRuntime = { ...runtime, env: { ...runtime.env, MEMOIA_CONFIG: JSON.stringify({ embedding_batch_size: 1 }) } };
+    let batches = 0;
+    const vectorInputs: string[] = [];
+    globalThis.fetch = async (url, init) => {
+      if (String(url).endsWith("/embeddings")) {
+        batches++;
+        vectorInputs.push(JSON.parse(String(init?.body)).input[0]);
+        now = budget.softDeadlineAt;
+        return Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.01) }] });
+      }
+      const candidate = factCandidate("vector-round");
+      candidate.messages[0]!.facts.push({ ...candidate.messages[0]!.facts[0]!, content: "The user enjoys tea." });
+      return toolResponse("finish_facts", { candidate });
+    };
+    try {
+      await assert.rejects(prepareFactAppend(vectorRuntime, scope, group.id, claimed.leaseId,
+        group.staged[0]!.operationId, budget, () => getConfig(vectorRuntime, scope.projectId)), TaskYield);
+      const { rows: [partial] } = await db.query(
+        "SELECT request->'fact_review_candidate'->'embedding' AS embedding FROM memoia.memory_operations WHERE id=$1",
+        [group.staged[0]!.operationId],
+      );
+      assert.equal(batches, 1);
+      assert.equal(partial.embedding.vectors.length, 1);
+      now = started;
+      await prepareFactAppend(vectorRuntime, scope, group.id, claimed.leaseId,
+        group.staged[0]!.operationId, budget, () => getConfig(vectorRuntime, scope.projectId));
+      const { rows: [row] } = await db.query(
+        "SELECT request->'fact_prepared' AS prepared FROM memoia.memory_operations WHERE id=$1",
+        [group.staged[0]!.operationId],
+      );
+      assert.equal(batches, 2);
+      assert.notEqual(vectorInputs[0], vectorInputs[1]);
+      assert.equal(row.prepared.vectors.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
   await test("Fact flush recovers beyond four lost slices", async () => {
     const scope = await user();
@@ -750,10 +1091,10 @@ try {
       assert.ok(claimed?.leaseId);
       if (i === 0) {
         let now = Date.now();
-        const budget = new SliceBudget(now, undefined, () => now);
+        const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
         globalThis.fetch = async () => {
-          now = budget.hardDeadlineAt;
-          return toolResponse("check_facts", {});
+          now = budget.softDeadlineAt;
+          return toolResponse("stage_facts", factCandidate("first"));
         };
         await assert.rejects(
           prepareFactAppend(
@@ -765,7 +1106,7 @@ try {
             budget,
             () => getConfig(runtime, scope.projectId),
           ),
-          TaskTimeout,
+          TaskYield,
         );
       } else if (i === 1) {
         globalThis.fetch = async () => {
@@ -795,8 +1136,8 @@ try {
       );
       await reconcile(runtime);
       const revoked = await maintenanceTasks.readInTx(db, group.id);
-      assert.equal(revoked?.status, "retry_wait");
-      assert.equal(revoked?.failureCount, i + 1);
+      assert.equal(revoked?.status, "pending");
+      assert.equal(revoked?.failureCount, 0);
       await db.query(
         "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1",
         [group.id],
@@ -1051,6 +1392,9 @@ try {
     assert.equal(failed.status, "failed");
     assert.equal(failed.error.code, "input_required");
     assert.equal(failed.request.messages, undefined);
+    assert.equal((await maintenanceTasks.readInTx(db, group.id))?.status, "running");
+    await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [group.id]);
+    await reconcile(runtime);
     await consume(runtime, group.message);
     assert.equal((await operationState(group.id)).status, "failed");
     assert.equal(calls, 1);
@@ -1089,25 +1433,48 @@ try {
         idempotency_key: "delete",
         message_ids: ["photo"],
       });
-      const query = db.query.bind(db);
-      t.mock.method(db, "query", async (sql: string, values?: unknown[]) => {
-        if (!withdrawn && sql.includes("request=jsonb_set(o.request,ARRAY") &&
-            values?.[4] === staged.operation_id && values?.[6] === "fact_review_candidate") {
-          withdrawn = true;
-          if (timing === "before") await withdraw();
-          const result = await query(sql, values);
-          assert.equal(result.rowCount, timing === "before" ? 0 : 1);
-          if (timing === "after") await withdraw();
-          return result;
-        }
-        return query(sql, values);
-      });
-      await consume(runtime, message);
+      const factDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+      const transaction = factDb.transaction.bind(factDb);
+      t.mock.method(factDb, "transaction", (async (fn, options) => {
+        let candidateWritten = false;
+        const result = await transaction(async (tx) => {
+          const query = tx.query.bind(tx);
+          const wrapped = new Proxy(tx, {
+            get(target, key) {
+              if (key !== "query") return Reflect.get(target, key);
+              return async (sql: string, values?: unknown[]) => {
+                if (!withdrawn && sql.includes("request=jsonb_set(o.request,ARRAY") &&
+                    values?.[3] === staged.operation_id && values?.[5] === "fact_review_candidate") {
+                  withdrawn = true;
+                  if (timing === "before") await withdraw();
+                  const updated = await query(sql, values);
+                  assert.equal(updated.rowCount, timing === "before" ? 0 : 1);
+                  candidateWritten = true;
+                  return updated;
+                }
+                return query(sql, values);
+              };
+            },
+          });
+          return fn(wrapped);
+        }, options);
+        if (candidateWritten && timing === "after") await withdraw();
+        return result;
+      }) as typeof factDb.transaction);
+      try {
+        await consume({ ...runtime, db: factDb }, message);
+      } finally {
+        await factDb.close();
+      }
       assert.equal(withdrawn, true);
       const interrupted = await operationState(staged.operation_id);
       assert.equal(interrupted.status, "processing");
       assert.deepEqual(interrupted.request.messages, []);
       assert.equal(interrupted.request.fact_review_candidate, undefined);
+      assert.equal((await maintenanceTasks.readInTx(db, operation_id))?.status, "running");
+      await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [operation_id]);
+      await reconcile(runtime);
+      await db.query("UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1", [operation_id]);
       await consume(runtime, message);
       assert.equal((await operationState(operation_id)).status, "completed");
       const completed = await operationState(staged.operation_id);
@@ -1615,7 +1982,29 @@ try {
     );
     assert.deepEqual([...fact.support_groups[0]].sort(), ["first", "second"]);
   });
-  for (const invalidation of ["lease expiration", "input withdrawal"] as const) {
+  await test("Fact result publishes after heartbeat expiry while the original lease still owns it", async () => {
+    const scope = await user();
+    const group = await importGroup(scope, ["late-result"]);
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      await db.query(
+        "UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        [group.id],
+      );
+      return toolResponse("finish_facts", { candidate: factCandidate("late-result") });
+    };
+    try {
+      await consume(runtime, group.message);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    const result = await operationState(group.id);
+    assert.equal(calls, 1);
+    assert.equal(result.status, "completed");
+    assert.equal(result.result.fact_ids.length, 1);
+  });
+  for (const invalidation of ["lease reclamation", "input withdrawal"] as const) {
     await test(`Fact evidence read yields after ${invalidation}`, async (t) => {
       const scope = await user();
       const group = await importGroup(scope, ["first", "second"]);
@@ -1629,10 +2018,10 @@ try {
       }) as typeof db.query);
       globalThis.fetch = async () => {
         assert.equal(++modelCalls, 1);
-        if (invalidation === "lease expiration") {
+        if (invalidation === "lease reclamation") {
           await db.query(
-            "UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp() WHERE id=$1",
-            [group.id],
+            "UPDATE memoia.queue_tasks SET lease_id=$2 WHERE id=$1",
+            [group.id, crypto.randomUUID()],
           );
         } else {
           await deleteMessages(runtime, scope, "s", {
@@ -1841,13 +2230,15 @@ try {
       }, options)) as typeof withdrawDb.transaction);
     const query = db.query.bind(db);
     let withdrawing: ReturnType<typeof deleteMessages> | undefined;
-    t.mock.method(db, "query", (async (sql, values, operation) => {
+    const transactionWrite = db.transaction.bind(db);
+    t.mock.method(db, "transaction", ((fn, options) => transactionWrite((tx) => fn({
+      query: (async (sql, values) => {
       if (sql.includes("INSERT INTO memoia.user_events") && !withdrawing) {
         withdrawing = deleteMessages({ ...configured, db: withdrawDb }, scope, "s", {
           idempotency_key: "withdraw-date", message_ids: ["withdrawn"],
         });
         await Promise.race([holding, withdrawing]);
-        const writing = query(sql, values, operation);
+        const writing = tx.query(sql, values);
         // Confirm the Event statement is waiting on the same version row.
         try {
           for (let i = 0; i < 50; i++) {
@@ -1864,8 +2255,9 @@ try {
         }
         return writing;
       }
-      return query(sql, values, operation);
-    }) as typeof db.query);
+      return tx.query(sql, values);
+      }) as typeof tx.query,
+    }), options)) as typeof db.transaction);
     try {
       await consume(configured, wake(scope, op.operation_id));
       assert.equal((await withdrawing)?.status, "completed");
@@ -1910,13 +2302,15 @@ try {
       }, options)) as typeof withdrawDb.transaction);
     const query = db.query.bind(db);
     let withdrawing: ReturnType<typeof deleteMessages> | undefined;
-    t.mock.method(db, "query", (async (sql, values, operation) => {
+    const transactionWrite = db.transaction.bind(db);
+    t.mock.method(db, "transaction", ((fn, options) => transactionWrite((tx) => fn({
+      query: (async (sql, values) => {
       if (sql.includes("INSERT INTO memoia.user_profiles") && !withdrawing) {
         withdrawing = deleteMessages({ ...configured, db: withdrawDb }, scope, "s", {
           idempotency_key: "withdraw-date", message_ids: ["withdrawn"],
         });
         await Promise.race([holding, withdrawing]);
-        const writing = query(sql, values, operation);
+        const writing = tx.query(sql, values);
         // Confirm the Profile statement is waiting on the same version row.
         try {
           for (let i = 0; i < 50; i++) {
@@ -1933,8 +2327,9 @@ try {
         }
         return writing;
       }
-      return query(sql, values, operation);
-    }) as typeof db.query);
+      return tx.query(sql, values);
+      }) as typeof tx.query,
+    }), options)) as typeof db.transaction);
     try {
       await consume(configured, wake(scope, op.operation_id));
       assert.equal((await withdrawing)?.status, "completed");
@@ -2006,9 +2401,11 @@ try {
         });
         await gateLocked;
         const query = db.query.bind(db);
-        t.mock.method(db, "query", (async (sql, values, operation) => {
+        const transactionWrite = db.transaction.bind(db);
+        t.mock.method(db, "transaction", ((fn, options) => transactionWrite((tx) => fn({
+          query: (async (sql, values) => {
           if (sql.includes(`INSERT INTO memoia.user_${kind === "profile" ? "profiles" : "events"}`) && !forgetting) {
-            const publishing = query(sql, values, operation);
+            const publishing = tx.query(sql, values);
             try {
               await waitFor(async () => Boolean((await query(
                 "SELECT 1 FROM pg_stat_activity WHERE wait_event='advisory' AND query LIKE '%current_facts AS%'",
@@ -2032,8 +2429,9 @@ try {
               throw error;
             }
           }
-          return query(sql, values, operation);
-        }) as typeof db.query);
+          return tx.query(sql, values);
+          }) as typeof tx.query,
+        }), options)) as typeof db.transaction);
         await consume(runtime, wake(scope, op.operation_id));
         if (coordinationError) throw coordinationError;
         if (publicationError) throw publicationError;
@@ -2053,6 +2451,50 @@ try {
       }
     });
   }
+
+  await test("Event embedding publishes completed batches before yielding and resumes without repeats", async (t) => {
+    const scope = await user();
+    const blob = await batch(scope, "added");
+    const configured = { ...indexedRuntime(), deadline: Infinity, env: {
+      ...indexedRuntime().env, MEMOIA_CONFIG: JSON.stringify({ embedding_provider: "jina", embedding_batch_size: 1 }),
+    } };
+    const op = await flush(configured, scope, "soft-vectors");
+    const task = await maintenanceTasks.claimInTx(db, op.operation_id);
+    assert.ok(task?.leaseId);
+    const factId = (await db.query("SELECT id FROM memoia.memory_facts WHERE blob_id=$1", [blob])).rows[0].id;
+    let now = Date.now();
+    const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
+    const ctx = new MaintenanceContext(configured, {
+      ...scope, id: op.operation_id, owner: task.leaseId, blobIds: [blob],
+      changes: [{ kind: "added", fact_id: factId, version: 1 }],
+    }, () => budget.assertActive(), () => {
+      if (budget.shouldYield()) throw new TaskYield();
+      budget.assertCanStartWork();
+    }, undefined, () => budget.assertCanFinishRound());
+    await ctx.prepare();
+    await ctx.readChanges();
+    const staged = await ctx.stage("events", [
+      { action: "upsert", content: "Visited a library", fact_ids: [factId] },
+      { action: "upsert", content: "Read a book", fact_ids: [factId] },
+    ]);
+    assert.equal(staged.staged, true);
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      calls++;
+      if (calls === 1) now = budget.softDeadlineAt;
+      return fixtureVectors();
+    });
+    await assert.rejects(ctx.commit(), TaskYield);
+    assert.equal(calls, 1);
+    const first = await db.query("SELECT id,version FROM memoia.user_events WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId]);
+    assert.deepEqual(first.rows, [{ id: staged.ids[0], version: "1" }]);
+    now = Date.now();
+    await ctx.commit(true);
+    assert.equal(calls, 2);
+    assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "succeeded");
+    const written = await db.query("SELECT id,version FROM memoia.user_events WHERE user_id=$1 AND project_id=$2 ORDER BY id", [scope.userId, projectId]);
+    assert.deepEqual(written.rows, staged.ids.map((id) => ({ id, version: "1" })).sort((a, b) => a.id.localeCompare(b.id)));
+  });
 
   await test("Event vector failure leaves the Event unwritten and retries the saved Agent result", async (t) => {
     const scope = await user();
@@ -2338,10 +2780,12 @@ try {
     const yielded = await db.transaction((tx) =>
       maintenanceTasks.readInTx(tx, op.operation_id),
     );
-    assert.equal(yielded?.status, "pending");
+    assert.equal(yielded?.status, "running");
     assert.equal(yielded.runAttempts, 1);
     assert.equal(yielded.failureCount, 0);
     assert.equal(calls, 0);
+    await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [op.operation_id]);
+    await reconcile(runtime);
     await Promise.all([
       consume(runtime, wake(scope, op.operation_id)),
       consume(runtime, wake(scope, op.operation_id)),
@@ -2539,17 +2983,24 @@ try {
       );
       return response();
     };
-    const query = db.query.bind(db);
     let eventWrites = 0,
       profileWrites = 0;
-    t.mock.method(db, "query", async (statement: string, values?: unknown[]) => {
-      const result = await query(statement, values);
-      if (statement.includes("INSERT INTO memoia.user_events") && ++eventWrites === 1)
+    const transaction = db.transaction.bind(db);
+    t.mock.method(db, "transaction", (async (fn, options) => {
+      let event = false, profile = false;
+      const result = await transaction((tx) => fn({
+        query: (async (sql, values) => {
+          event ||= sql.includes("INSERT INTO memoia.user_events");
+          profile ||= sql.includes("INSERT INTO memoia.user_profiles");
+          return tx.query(sql, values);
+        }) as typeof tx.query,
+      }), options);
+      if (event && ++eventWrites === 1)
         throw new DatabaseUnavailableError();
-      if (statement.includes("INSERT INTO memoia.user_profiles") && ++profileWrites === 1)
+      if (profile && ++profileWrites === 1)
         throw new DatabaseUnavailableError();
       return result;
-    });
+    }) as typeof db.transaction);
     const readback = async () => {
       const events = (
         await db.query(
@@ -2890,9 +3341,7 @@ try {
     );
     await assert.rejects(
       ctx.commit(),
-      (error: unknown) =>
-        error instanceof SourceError &&
-        error.code === "maintenance_read_conflict",
+      TaskLeaseLost,
     );
     assert.equal(
       (

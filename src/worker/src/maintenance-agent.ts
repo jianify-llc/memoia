@@ -15,7 +15,6 @@ import {
   SliceBudget,
   TaskYield,
   TaskLeaseLost,
-  TaskTimeout,
 } from "@jianify/legato";
 import { z } from "zod";
 import instructions from "../prompts/maintenance.md";
@@ -416,6 +415,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
           const wait = Math.max(0, retryAt - Date.now());
           // The provider's Flex wait must fit in this slice. Otherwise try Standard immediately.
           if (budget && wait > 0 && !budget.shouldYield(wait)) {
+            budget.assertCanStartWork();
             try {
               await sleep(wait, undefined, { signal: budget.signal });
             } catch (error) {
@@ -566,6 +566,7 @@ export async function runMaintenance(
   context: MaintenanceContext,
   continuation?: MaintenanceContinuation,
 ): Promise<void> {
+  continuation?.budget.assertCanStartWork();
   const refs = continuation?.resume
     ? References.restore(continuation.resume.refs)
     : new References();
@@ -585,6 +586,7 @@ export async function runMaintenance(
     }),
     errorFunction: null,
     execute: async (args) => {
+      continuation?.budget.assertCanFinishRound();
       const page = await context.read(
         args.collection,
         args.ids?.map((r) => refs.decode(args.collection, r)) ?? null,
@@ -610,8 +612,10 @@ export async function runMaintenance(
       limit: z.number().int().min(1).max(200),
     }),
     errorFunction: null,
-    execute: async (args) =>
-      refs.changes(await context.readChanges(args.cursor, args.limit)),
+    execute: async (args) => {
+      continuation?.budget.assertCanFinishRound();
+      return refs.changes(await context.readChanges(args.cursor, args.limit));
+    },
   });
   const search = tool({
     name: "search_memory",
@@ -623,12 +627,13 @@ export async function runMaintenance(
     }),
     errorFunction: null,
     execute: async (args) => {
+      continuation?.budget.assertCanFinishRound();
       const { search: query } = await import("./retrieval.js");
-      const hits = await query(context.runtime, context.claim, {
+      const hits = await query({ ...context.runtime, signal: context.workSignal }, context.claim, {
         query: args.query,
         limit: args.limit,
         max_token_size: 8192,
-      }, true);
+      }, true, context.finishRound);
       const output: Record<string, unknown> = {};
       for (const kind of ["facts", "profiles", "events"] as const) {
         const ids = (hits[kind] ?? []).map((r: { id: string }) => r.id);
@@ -726,22 +731,20 @@ export async function runMaintenance(
       contextManagement: [{ type: "compaction", compactThreshold: 256000 }],
       retry: {
         maxRetries: 1,
-        policy: (context) =>
-          context.error instanceof TaskYield ||
-          context.error instanceof TaskLeaseLost ||
-          context.error instanceof TaskTimeout ||
-          (context.error instanceof SourceError &&
-            !!continuation &&
-            continuation.budget.shouldYield(
-              context.providerAdvice?.retryAfterMs ??
-                context.normalized.retryAfterMs ??
-                0,
-            )) ||
-          (context.error instanceof SourceError &&
-            (context.error.code !== "model_unavailable" ||
-              !context.error.retryable))
-            ? false
-            : providerRetry(context),
+        policy: async (context) => {
+          const { error } = context;
+          if (error instanceof TaskYield || error instanceof TaskLeaseLost) return false;
+          if (error instanceof SourceError) {
+            if (error.code !== "model_unavailable" || !error.retryable) return false;
+            const delay = context.providerAdvice?.retryAfterMs ?? context.normalized.retryAfterMs ?? 0;
+            if (continuation?.budget.shouldYield(delay)) return false;
+          }
+          const decision = await providerRetry(context);
+          if (decision === true || (typeof decision === "object" && decision.retry)) {
+            continuation?.budget.assertCanStartWork();
+          }
+          return decision;
+        },
       },
     },
   });

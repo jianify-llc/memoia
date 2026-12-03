@@ -1,5 +1,5 @@
 import type { QueryResultRow } from "pg";
-import { HARD_SLICE_MS, type SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
+import { type SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
 import {
   pythonHash,
   pythonJson,
@@ -16,7 +16,7 @@ import {
 } from "./db";
 import { embeddings, getConfig } from "./models";
 import { recordChanges, notifyUser, progress } from "./maintenance";
-import { operationReceiptQuery, projectReceipt, maintenanceRetryPolicy, maintenanceTasks } from "./maintenance-task";
+import { operationReceiptQuery, projectReceipt, maintenanceRetryPolicy, maintenanceTasks, publishTaskResult } from "./maintenance-task";
 import { FACT_EVIDENCE_ID_LIMIT, runFactAgent, type Draft as FactDraft } from "./fact-agent";
 import {
   evidenceTime,
@@ -680,7 +680,7 @@ export async function prepareFactAppend(
     attempts: number;
     generation: number | string | null;
     input_revision: string;
-    reviewed: { input_revision: string; facts: PreparedAppend["facts"] } | null;
+    reviewed: { input_revision: string; facts: PreparedAppend["facts"]; embedding?: { key: string; vectors: number[][] } } | null;
     draft: { input_revision: string; draft: FactDraft; evidenceIds: string[] } | null;
     messages: SourceMessage[] | null;
   }>(
@@ -702,8 +702,8 @@ export async function prepareFactAppend(
   if (!op) return;
   const activeInput = `SELECT 1 FROM memoia.memory_operations o
     JOIN memoia.memory_operations f ON f.id=o.fact_flush_id JOIN memoia.queue_tasks t ON t.id=o.fact_flush_id
-    WHERE t.id=$1 AND o.id=$2 AND t.status='running' AND t.lease_id=$3
-      AND t.lease_expires_at>clock_timestamp() AND coalesce(f.request->>'input_revision','0')=$4
+    WHERE t.id=$1 AND o.id=$2 AND t.lease_id=$3
+      AND coalesce(f.request->>'input_revision','0')=$4
       AND o.status='processing' AND o.input_expires_at>clock_timestamp()`;
   const inputIdentity = [flushId, appendId, owner, op.input_revision];
   const messagesFor = async (filter: MessageSearch) => {
@@ -730,26 +730,22 @@ export async function prepareFactAppend(
       [flushId, ids],
     )).rows.map((r) => r.message);
   };
-  const assertFactInput = async () => budget.assertActive();
   const updateAppend = (assignment: string, values: unknown[]) => {
     budget.assertActive();
-    return runtime.db.query(
+    return publishTaskResult(runtime.db, flushId, owner, (tx) => tx.query(
       `UPDATE memoia.memory_operations o SET ${assignment}
-       FROM memoia.memory_operations f JOIN memoia.queue_tasks t ON t.id=f.id
+       FROM memoia.memory_operations f
        WHERE f.id=$3 AND f.user_id=$2 AND f.project_id=$1
-         AND t.status='running' AND t.lease_id=$4
-         AND o.id=$5 AND o.fact_flush_id=f.id AND o.user_id=$2 AND o.project_id=$1
+         AND o.id=$4 AND o.fact_flush_id=f.id AND o.user_id=$2 AND o.project_id=$1
          AND o.status='processing' AND o.input_expires_at>clock_timestamp()
-         AND coalesce(f.request->>'input_revision','0')=$6
-         AND o.generation IS NOT DISTINCT FROM $${values.length + 7}::bigint
-         AND t.lease_expires_at>clock_timestamp()
-         AND t.started_at+${HARD_SLICE_MS}*interval '1 millisecond'>clock_timestamp()`,
-      [scope.projectId, scope.userId, flushId, owner, appendId, op.input_revision, ...values, op.generation],
-    );
+         AND coalesce(f.request->>'input_revision','0')=$5
+         AND o.generation IS NOT DISTINCT FROM $${values.length + 6}::bigint`,
+      [scope.projectId, scope.userId, flushId, appendId, op.input_revision, ...values, op.generation],
+    ));
   };
   const save = async (key: string, value: object) => {
     const changed = await updateAppend(
-      "request=jsonb_set(o.request,ARRAY[$7::text],$8::jsonb),error=NULL,available_at=NULL",
+      "request=jsonb_set(o.request,ARRAY[$6::text],$7::jsonb),error=NULL,available_at=NULL",
       [key, JSON.stringify({ ...value, input_revision: op.input_revision })],
     );
     if (!changed.rowCount) throw new TaskYield();
@@ -769,7 +765,6 @@ export async function prepareFactAppend(
         budget,
         usableDraft?.draft ?? null,
         (draft, evidenceIds) => save("fact_draft", { draft, evidenceIds }),
-        assertFactInput,
         {
           search: messagesFor,
           previousEvidence: await evidenceById(usableDraft?.evidenceIds ?? []),
@@ -777,25 +772,38 @@ export async function prepareFactAppend(
         },
       );
       const evidence = await evidenceById([...new Set(facts.flatMap((fact) => fact.support_groups.flat()))]);
-      await assertFactInput();
       extracted = validateFacts({ facts }, evidence).map((fact) => ({
         ...fact, id: crypto.randomUUID(), occurred_at: evidenceTime(fact.support_groups, evidence),
       }));
       await save("fact_review_candidate", { facts: extracted });
     }
-    if (budget.shouldYield(30_000)) throw new TaskYield();
     const config = extracted.length ? await readConfig() : null;
     let vectors: (number[] | null)[] = extracted.map(() => null);
     if (config?.enable_event_embedding) {
-      await assertFactInput();
-      vectors = await embeddings(
-        { ...operationRuntime, deadline: budget.softDeadlineAt - 15_000 },
-        scope.projectId,
-        extracted.map((f) => renderSearchFact(f.content, f.fact_time)),
-        "document",
-        scope.userId,
-        config,
-      );
+      const key = JSON.stringify([config.embedding_provider, config.embedding_model, config.embedding_dim]);
+      const prior = stored?.input_revision === op.input_revision && stored.embedding?.key === key
+        && stored.embedding.vectors.length <= extracted.length ? stored.embedding.vectors : [];
+      const generated = [...prior];
+      while (generated.length < extracted.length) {
+        try {
+          budget.assertCanStartWork();
+        } catch (error) {
+          if (error instanceof TaskYield && generated.length > prior.length)
+            await save("fact_review_candidate", { facts: extracted, embedding: { key, vectors: generated } });
+          throw error;
+        }
+        const batch = extracted.slice(generated.length, generated.length + config.embedding_batch_size);
+        generated.push(...await embeddings(
+          operationRuntime,
+          scope.projectId,
+          batch.map((f) => renderSearchFact(f.content, f.fact_time)),
+          "document",
+          scope.userId,
+          config,
+          () => budget.assertCanFinishRound(),
+        ));
+      }
+      vectors = generated;
     }
     if (vectors.length !== extracted.length)
       throw new SourceError("embedding_unavailable", "Embedding count mismatch", 503, true);
@@ -808,13 +816,13 @@ export async function prepareFactAppend(
     const attempts = Number(op.attempts) + 1;
     const retry = error.retryable && attempts < maintenanceRetryPolicy.limit;
     const failed = await updateAppend(
-        `attempts=$7,
-           status=CASE WHEN $8::boolean THEN 'processing' ELSE 'failed' END,
-           available_at=CASE WHEN $8 THEN clock_timestamp()+$9*interval '1 minute' END,
-           error=$10::jsonb,
-           request=CASE WHEN $11 THEN o.request ELSE jsonb_build_object(
+        `attempts=$6,
+           status=CASE WHEN $7::boolean THEN 'processing' ELSE 'failed' END,
+           available_at=CASE WHEN $7 THEN clock_timestamp()+$8*interval '1 minute' END,
+           error=$9::jsonb,
+           request=CASE WHEN $10 THEN o.request ELSE jsonb_build_object(
              'source_id',o.source_id,'idempotency_key',o.idempotency_key) END,
-           input_expires_at=CASE WHEN $11 THEN o.input_expires_at END`,
+           input_expires_at=CASE WHEN $10 THEN o.input_expires_at END`,
         [attempts, retry, retry ? maintenanceRetryPolicy.delays[attempts - 1] : null,
           JSON.stringify({ code: error.code, retryable: error.retryable }), error.retryable],
     );

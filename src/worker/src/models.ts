@@ -469,6 +469,7 @@ export async function embeddings(
   phase: EmbeddingPhase = "document",
   userId?: string,
   config?: ModelConfig,
+  beforeRequest?: () => void,
 ): Promise<number[][]> {
   const usageWrites: Promise<void>[] | undefined =
     phase === "query" && runtime.retrievalUsageWrites ? [] : undefined;
@@ -476,7 +477,7 @@ export async function embeddings(
     runtime.tracing,
     "memoia.model",
     { kind: "embedding", phase, operation_id: runtime.operationId },
-    () => embed(runtime, projectId, texts, phase, userId, usageWrites, config),
+    () => embed(runtime, projectId, texts, phase, userId, usageWrites, config, beforeRequest),
   );
   if (usageWrites) {
     // Register at launch because a parallel search query can already fail before usage arrives.
@@ -496,6 +497,7 @@ async function embed(
   userId?: string,
   usageWrites?: Promise<void>[],
   resolvedConfig?: ModelConfig,
+  beforeRequest?: () => void,
 ): Promise<number[][]> {
   if (!texts.length) return [];
   const config = resolvedConfig ?? (await getConfig(runtime, projectId));
@@ -554,8 +556,11 @@ async function embed(
   };
   const adapter =
     providerName === "openai"
-      ? (slice: string[]) => openAIEmbeddingBatch(runtime, config, key, base, phase, slice, meter)
-      : (slice: string[]) => httpEmbeddingBatch(runtime, config, key, base!, phase, slice, meter);
+      ? (slice: string[]) => openAIEmbeddingBatch(runtime, config, key, base, phase, slice, meter, beforeRequest)
+      : (slice: string[]) => {
+          beforeRequest?.();
+          return httpEmbeddingBatch(runtime, config, key, base!, phase, slice, meter);
+        };
   const vectors: number[][] = [];
   for (let offset = 0; offset < texts.length; offset += config.embedding_batch_size) {
     assertRunning(runtime, 1000);
@@ -592,6 +597,7 @@ async function openAIEmbeddingBatch(
   phase: EmbeddingPhase,
   slice: string[],
   meterFailure: MeterEmbeddingFailure,
+  beforeRequest?: () => void,
 ): Promise<EmbeddingBatch> {
   const client = new UsageOpenAI({
     apiKey: key,
@@ -601,13 +607,13 @@ async function openAIEmbeddingBatch(
     timeout: Math.max(1, Math.min(10_000, runtime.deadline - Date.now())),
   });
   let result: OpenAI.Embeddings.CreateEmbeddingResponse;
-  const remaining = AbortSignal.timeout(
-    Math.max(1, runtime.deadline - Date.now()),
-  );
-  const signal = runtime.signal
-    ? AbortSignal.any([runtime.signal, remaining])
-    : remaining;
+  let signal = runtime.signal;
+  if (Number.isFinite(runtime.deadline)) {
+    const remaining = AbortSignal.timeout(Math.max(1, runtime.deadline - Date.now()));
+    signal = signal ? AbortSignal.any([signal, remaining]) : remaining;
+  }
   for (let attempt = 0; ; attempt++) {
+    beforeRequest?.();
     try {
       result = await client.embeddings.create(
         {
@@ -626,14 +632,15 @@ async function openAIEmbeddingBatch(
       const retry =
         phase === "document" &&
         attempt < 2 &&
-        !signal.aborted &&
+        !signal?.aborted &&
         embeddingRetryDelay(error, attempt);
       if (
         typeof retry === "number" &&
         retry < runtime.deadline - Date.now()
       ) {
+        beforeRequest?.();
         await delay(retry, undefined, { signal }).catch(() => undefined);
-        if (!signal.aborted) continue;
+        if (!signal?.aborted) continue;
       }
       const failure = embeddingError(
         error instanceof OpenAI.APIError ? error.status : undefined,

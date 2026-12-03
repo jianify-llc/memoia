@@ -33,7 +33,8 @@ import { z } from "zod";
 import {
   maintenanceTasks,
   claimTask,
-  factFlushRetryPolicy,
+  taskHeartbeat,
+  publishTaskResult,
   maintenanceRetryPolicy,
   operationReceiptQuery,
   projectOperation,
@@ -42,11 +43,8 @@ import {
 } from "./maintenance-task.js";
 import {
   runSlice,
-  HARD_SLICE_MS,
-  SliceBudget,
   TaskYield,
   TaskLeaseLost,
-  TaskTimeout,
   type TaskRecord,
   type Json,
 } from "@jianify/legato";
@@ -106,14 +104,15 @@ function alreadyPublished(
   return isDeepStrictEqual(fields, memoryFields(change));
 }
 
-// Each write checks the current task lease and Fact revisions in the same statement.
+// Check the business read set before publication; the transaction checks task ownership.
 const publicationFence = `
+  locked_user AS MATERIALIZED (
+    SELECT u.id FROM memoia.users u
+    WHERE u.id=$1 AND u.project_id=$2 FOR KEY SHARE OF u
+  ),
   allowed AS MATERIALIZED (
-    SELECT 1 FROM memoia.queue_tasks t JOIN memoia.projects p
-      ON p.project_id=$2 AND p.profile_config IS NOT DISTINCT FROM $7::text
-    WHERE t.id=$5 AND t.status='running' AND t.lease_id=$6
-      AND t.lease_expires_at>clock_timestamp()
-      AND t.started_at+${HARD_SLICE_MS}*interval '1 millisecond'>clock_timestamp()
+    SELECT 1 FROM locked_user CROSS JOIN memoia.projects p
+    WHERE p.project_id=$2 AND p.profile_config IS NOT DISTINCT FROM $5::text
       AND NOT EXISTS (
         SELECT 1 FROM unnest($3::uuid[],$4::bigint[]) AS seen(id,revision)
         LEFT JOIN memoia.memory_facts f
@@ -123,12 +122,9 @@ const publicationFence = `
   )`;
 // Match user deletion's users -> state lock order before publishing FK-backed rows.
 const publicationState = (versionParam: number) => `
-  locked_user AS MATERIALIZED (
-    SELECT u.id FROM memoia.users u CROSS JOIN allowed
-    WHERE u.id=$1 AND u.project_id=$2 FOR KEY SHARE OF u
-  ), current_facts AS (
+  current_facts AS (
     INSERT INTO memoia.memory_user_states AS state(user_id,project_id,version)
-    SELECT $1,$2,0 FROM locked_user
+    SELECT $1,$2,0 FROM allowed
     WHERE $${versionParam}::bigint=0 OR EXISTS (
       SELECT 1 FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2)
     ON CONFLICT (user_id,project_id) DO UPDATE SET version=state.version
@@ -657,11 +653,8 @@ export async function retryFlush(
   if (!op) fail("operation_not_found", "Operation not found");
   let task = await maintenanceTasks.readInTx(db, id);
   if (!task) throw new Error("Flush execution task is missing");
-  if (task.status === "running") {
-    const expired = await maintenanceTasks.revokeInTx(
-      db, id, { code: "maintenance_lease_expired", retryable: true, manual: true },
-      maintenanceRetryPolicy, task.leaseId ?? undefined,
-    );
+  if (task.status === "running" && task.leaseId) {
+    const expired = await maintenanceTasks.reclaimExpiredInTx(db, id, task.leaseId);
     if (expired) task = expired;
   }
   if (task.status === "failed" || task.status === "manual") {
@@ -771,15 +764,12 @@ function maintenanceEnabled(runtime: Runtime): boolean {
 }
 async function prepareMaintenance(runtime: Runtime) {
   const candidates = await runtime.db.query<{
-    id: string | null;
-    user_id: string;
-    project_id: string;
-    kind: string | null;
-  }>(`WITH expired AS (
-      SELECT o.id,o.user_id,o.project_id,o.kind
+    user_id: string; project_id: string;
+  } & ({ id: string; lease_id: string } | { id: null; lease_id: null })>(`WITH expired AS (
+      SELECT o.id,o.user_id,o.project_id,t.lease_id
       FROM memoia.memory_operations o JOIN memoia.queue_tasks t ON t.id=o.id
       WHERE o.kind IN ('flush','fact_flush') AND t.status='running'
-        AND (t.lease_expires_at<=clock_timestamp() OR t.started_at+${HARD_SLICE_MS}*interval '1 millisecond'<=clock_timestamp())
+        AND t.lease_expires_at<=clock_timestamp()
       LIMIT 100
     ), due AS (
       SELECT user_id,project_id
@@ -789,7 +779,7 @@ async function prepareMaintenance(runtime: Runtime) {
       HAVING least(max(fact_completed_at)+interval '30 seconds',min(fact_completed_at)+interval '120 seconds')<=clock_timestamp()
       LIMIT 100
     )
-    SELECT id,user_id,project_id,kind FROM expired
+    SELECT id,user_id,project_id,lease_id FROM expired
     UNION ALL
     SELECT NULL,user_id,project_id,NULL FROM due
     ORDER BY id NULLS LAST`);
@@ -799,12 +789,7 @@ async function prepareMaintenance(runtime: Runtime) {
       await seal(runtime, scope);
       continue;
     }
-    await maintenanceTasks.revokeInTx(
-      runtime.db,
-      row.id,
-      { code: "maintenance_lease_expired", retryable: true },
-      row.kind === "fact_flush" ? factFlushRetryPolicy : maintenanceRetryPolicy,
-    );
+    await maintenanceTasks.reclaimExpiredInTx(runtime.db, row.id, row.lease_id);
   }
 }
 async function pendingMaintenance(
@@ -883,234 +868,218 @@ export async function consume(runtime: Runtime, message: Wakeup) {
     throw new Error("Claim has no slice timing");
   const { startedAt, leaseExpiresAt } = claimed;
   let saved: Json | null = claimed.executionState;
-  try {
-    await inSpan(runtime.tracing, "memoia.task", { operation_id: c.id }, () =>
+  await inSpan(runtime.tracing, "memoia.task", { operation_id: c.id }, () =>
       runSlice({
         startedAt,
         leaseExpiresAt,
         signal: runtime.signal,
-        renew: () => maintenanceTasks.renewInTx(runtime.db, c.id, c.owner),
-        onTimeout: async () => {
-          await maintenanceTasks.revokeInTx(
-            runtime.db,
-            c.id,
-            { code: "maintenance_timeout", retryable: true },
-            maintenanceRetryPolicy,
-            c.owner,
-          );
-        },
+        ...taskHeartbeat(runtime.db, c.id, c.owner),
         execute: async (budget) => {
-          const sliceRuntime = {
-            ...runtime,
-            operationId: c.id,
-            signal: budget.signal,
-            deadline: budget.hardDeadlineAt + 30_000,
-          };
-          const batches = await sliceRuntime.db.query(
-            "SELECT fact_changes FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND flush_operation_id=$3 AND external_id IS NULL ORDER BY fact_completed_at,id",
-            [...scoped(c), c.id],
-          );
-          budget.assertActive();
-          c.changes = [...batches.rows.flatMap((batch) => batch.fact_changes), ...c.changes];
-          const makeContext = async () => {
-            const result = new MaintenanceContext(sliceRuntime, c, () =>
-              budget.assertActive(),
-            );
-            await result.prepare();
-            return result;
-          };
-          let context = await makeContext();
-          const prompt = await maintenancePromptHash();
-          const contextIdentity = () => digest({
-            version: MAINTENANCE_CHECKPOINT_VERSION,
-            inputProtocolVersion: 3,
-            prompt,
-            config: context.config,
-            ...(context.effortOverride === undefined
-              ? {}
-              : { reasoning_effort: context.effortOverride }),
-            provider: {
-              modelBaseUrl: runtime.env.OPENAI_BASE_URL ?? null,
-              embeddingBaseUrl: runtime.env.EMBEDDING_BASE_URL ?? null,
-              configuration: runtime.env.MEMOIA_CONFIG ?? null,
-            },
-            blobIds: c.blobIds,
-            changes: c.changes,
-          });
-          let identity = await contextIdentity();
-          const parsed = checkpointSchema.safeParse(saved);
-          const timezone = context.config.use_timezone ?? "UTC";
-          const referenceTime = parsed.success
-            ? parsed.data.referenceTime
-            : {
-                current_date: new Intl.DateTimeFormat("en-CA", {
-                  timeZone: timezone,
-                  year: "numeric",
-                  month: "2-digit",
-                  day: "2-digit",
-                }).format(new Date()),
-                time_zone: timezone,
-                time_zone_source: "service_default",
-              };
-          const persist = async (value: Json) => {
-            const next = await maintenanceTasks.saveCheckpointInTx(
-              runtime.db,
-              c.id,
-              c.owner,
-              saved,
-              value,
-            );
-            if (!next) throw new TaskLeaseLost();
-            saved = next.executionState;
-          };
-          let restored =
-            parsed.success &&
-            parsed.data.identity === identity &&
-            parsed.data.phase !== "new" &&
-            !!parsed.data.state &&
-            !!parsed.data.refs;
-          const attemptedRestore = restored;
-          if (restored && parsed.success) {
-            const required = {
-              profiles: new Set(context.required.profiles),
-              events: new Set(context.required.events),
+          try {
+            const sliceRuntime = {
+              ...runtime,
+              operationId: c.id,
+              deadline: Infinity,
             };
-            try {
-              context.restore(parsed.data.state);
-            } catch {
-              restored = false;
-            }
-            if (restored)
-              restored = await context.validateRestored(
-                required,
-                parsed.data.phase === "agent_completed",
+            const batches = await sliceRuntime.db.query(
+              "SELECT fact_changes FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND flush_operation_id=$3 AND external_id IS NULL ORDER BY fact_completed_at,id",
+              [...scoped(c), c.id],
+            );
+            budget.assertActive();
+            c.changes = [...batches.rows.flatMap((batch) => batch.fact_changes), ...c.changes];
+            const makeContext = async () => {
+              const result = new MaintenanceContext(
+                sliceRuntime, c, () => budget.assertActive(),
+                () => budget.assertCanStartWork(), budget.signal, () => budget.assertCanFinishRound(),
               );
-            if (restored) {
-              restored = Object.values(parsed.data.refs!).every(
-                (ids) => new Set(ids).size === ids.length,
-              );
-            }
-          }
-          if (
-            restored &&
-            parsed.success &&
-            parsed.data.phase === "agent_running"
-          ) {
-            restored =
-              !!parsed.data.parentId &&
-              !!parsed.data.callIds?.length &&
-              !!parsed.data.input &&
-              parsed.data.callIds.length === parsed.data.input.length;
-            if (restored) {
-              const callIds = parsed.data.callIds!;
-              const input = parsed.data.input!;
-              const outputIds = input.map((item) =>
-                item &&
-                typeof item === "object" &&
-                "type" in item &&
-                item.type === "function_call_result" &&
-                "callId" in item &&
-                typeof item.callId === "string"
-                  ? item.callId
-                  : null,
-              );
-              restored =
-                new Set(callIds).size === callIds.length &&
-                new Set(outputIds).size === callIds.length &&
-                outputIds.every((id) => id !== null && callIds.includes(id));
-            }
-          }
-          if (!restored) {
-            if (attemptedRestore) {
-              context = await makeContext();
-              identity = await contextIdentity();
-            }
-            await persist({
+              await result.prepare();
+              return result;
+            };
+            let context = await makeContext();
+            const prompt = await maintenancePromptHash();
+            const contextIdentity = () => digest({
               version: MAINTENANCE_CHECKPOINT_VERSION,
-              identity,
-              phase: "new",
-              referenceTime,
+              inputProtocolVersion: 3,
+              prompt,
+              config: context.config,
+              ...(context.effortOverride === undefined
+                ? {}
+                : { reasoning_effort: context.effortOverride }),
+              provider: {
+                modelBaseUrl: runtime.env.OPENAI_BASE_URL ?? null,
+                embeddingBaseUrl: runtime.env.EMBEDDING_BASE_URL ?? null,
+                configuration: runtime.env.MEMOIA_CONFIG ?? null,
+              },
+              blobIds: c.blobIds,
+              changes: c.changes,
             });
-          }
-          const continuation: MaintenanceContinuation = {
-            budget,
-            referenceTime,
-            resume:
+            let identity = await contextIdentity();
+            const parsed = checkpointSchema.safeParse(saved);
+            const timezone = context.config.use_timezone ?? "UTC";
+            const referenceTime = parsed.success
+              ? parsed.data.referenceTime
+              : {
+                  current_date: new Intl.DateTimeFormat("en-CA", {
+                    timeZone: timezone,
+                    year: "numeric",
+                    month: "2-digit",
+                    day: "2-digit",
+                  }).format(new Date()),
+                  time_zone: timezone,
+                  time_zone_source: "service_default",
+                };
+            const persist = async (value: Json) => {
+              const next = await maintenanceTasks.saveCheckpointInTx(
+                runtime.db,
+                c.id,
+                c.owner,
+                saved,
+                value,
+              );
+              if (!next) throw new TaskLeaseLost();
+              saved = next.executionState;
+            };
+            let restored =
+              parsed.success &&
+              parsed.data.identity === identity &&
+              parsed.data.phase !== "new" &&
+              !!parsed.data.state &&
+              !!parsed.data.refs;
+            const attemptedRestore = restored;
+            if (restored && parsed.success) {
+              const required = {
+                profiles: new Set(context.required.profiles),
+                events: new Set(context.required.events),
+              };
+              try {
+                context.restore(parsed.data.state);
+              } catch {
+                restored = false;
+              }
+              if (restored)
+                restored = await context.validateRestored(
+                  required,
+                  parsed.data.phase === "agent_completed",
+                );
+              if (restored) {
+                restored = Object.values(parsed.data.refs!).every(
+                  (ids) => new Set(ids).size === ids.length,
+                );
+              }
+            }
+            if (
               restored &&
               parsed.success &&
               parsed.data.phase === "agent_running"
-                ? {
-                    parentId: parsed.data.parentId!,
-                    callIds: parsed.data.callIds!,
-                    input: parsed.data.input!,
-                    refs: parsed.data.refs!,
-                  }
-                : undefined,
-            save: async (value) =>
-              persist({
-                version: MAINTENANCE_CHECKPOINT_VERSION,
-                identity,
-                ...value,
-              } as Json),
-          };
-          if (
-            !(
-              restored &&
-              parsed.success &&
-              parsed.data.phase === "agent_completed"
-            ) &&
-            c.changes.some((change) => change.kind !== "noop")
-          ) {
-            try {
-              await runMaintenance(context, continuation);
-            } catch (error) {
-              if (
-                !(error instanceof SourceError) ||
-                error.code !== "maintenance_parent_unavailable" ||
-                !continuation.resume
-              )
-                throw error;
-              context = await makeContext();
-              identity = await contextIdentity();
+            ) {
+              restored =
+                !!parsed.data.parentId &&
+                !!parsed.data.callIds?.length &&
+                !!parsed.data.input &&
+                parsed.data.callIds.length === parsed.data.input.length;
+              if (restored) {
+                const callIds = parsed.data.callIds!;
+                const input = parsed.data.input!;
+                const outputIds = input.map((item) =>
+                  item &&
+                  typeof item === "object" &&
+                  "type" in item &&
+                  item.type === "function_call_result" &&
+                  "callId" in item &&
+                  typeof item.callId === "string"
+                    ? item.callId
+                    : null,
+                );
+                restored =
+                  new Set(callIds).size === callIds.length &&
+                  new Set(outputIds).size === callIds.length &&
+                  outputIds.every((id) => id !== null && callIds.includes(id));
+              }
+            }
+            if (!restored) {
+              if (attemptedRestore) {
+                context = await makeContext();
+                identity = await contextIdentity();
+              }
               await persist({
                 version: MAINTENANCE_CHECKPOINT_VERSION,
                 identity,
                 phase: "new",
                 referenceTime,
               });
-              await runMaintenance(context, {
-                ...continuation,
-                resume: undefined,
-              });
             }
-          }
-          if (budget.shouldYield()) throw new TaskYield();
-          await context.commit(
-            restored && parsed.success && parsed.data.phase === "agent_completed",
-          );
-          try {
-            console.info(
-              JSON.stringify({
-                event: "maintenance_commit",
-                operation_id: c.id,
-                status: "succeeded",
-              }),
+            const continuation: MaintenanceContinuation = {
+              budget,
+              referenceTime,
+              resume:
+                restored &&
+                parsed.success &&
+                parsed.data.phase === "agent_running"
+                  ? {
+                      parentId: parsed.data.parentId!,
+                      callIds: parsed.data.callIds!,
+                      input: parsed.data.input!,
+                      refs: parsed.data.refs!,
+                    }
+                  : undefined,
+              save: async (value) =>
+                persist({
+                  version: MAINTENANCE_CHECKPOINT_VERSION,
+                  identity,
+                  ...value,
+                } as Json),
+            };
+            if (
+              !(
+                restored &&
+                parsed.success &&
+                parsed.data.phase === "agent_completed"
+              ) &&
+              c.changes.some((change) => change.kind !== "noop")
+            ) {
+              try {
+                await runMaintenance(context, continuation);
+              } catch (error) {
+                if (
+                  !(error instanceof SourceError) ||
+                  error.code !== "maintenance_parent_unavailable" ||
+                  !continuation.resume
+                )
+                  throw error;
+                context = await makeContext();
+                identity = await contextIdentity();
+                await persist({
+                  version: MAINTENANCE_CHECKPOINT_VERSION,
+                  identity,
+                  phase: "new",
+                  referenceTime,
+                });
+                await runMaintenance(context, {
+                  ...continuation,
+                  resume: undefined,
+                });
+              }
+            }
+            await context.commit(
+              restored && parsed.success && parsed.data.phase === "agent_completed",
             );
-          } catch {}
+            try {
+              console.info(
+                JSON.stringify({
+                  event: "maintenance_commit",
+                  operation_id: c.id,
+                  status: "succeeded",
+                }),
+              );
+            } catch {}
+          } catch (error) {
+            if (runtime.signal?.aborted) throw error;
+            if (error instanceof TaskYield || error instanceof TaskLeaseLost) return;
+            await failClaim(runtime, c, error);
+          }
         },
       }),
     );
-  } catch (error) {
-    if (error instanceof TaskYield) {
-      if (!(await maintenanceTasks.yieldInTx(runtime.db, c.id, c.owner, saved)))
-        throw new TaskLeaseLost();
-    } else if (
-      !(error instanceof TaskLeaseLost) &&
-      !(error instanceof TaskTimeout)
-    ) {
-      await failClaim(runtime, c, error);
-    }
-  }
 }
 
 /** The bounded read set and in-memory proposals belong to one execution only. */
@@ -1147,6 +1116,9 @@ export class MaintenanceContext {
     readonly runtime: Runtime,
     readonly claim: Claim,
     readonly active: () => void,
+    readonly startWork: () => void = active,
+    readonly workSignal: AbortSignal | undefined = runtime.signal,
+    readonly finishRound: () => void = startWork,
   ) {}
   snapshot(): MaintenanceState {
     return {
@@ -1656,6 +1628,7 @@ export class MaintenanceContext {
             "maintenance_target_unread",
             "Read current support before keeping memory",
           );
+        this.finishRound();
         const supports = await supportMap(this.runtime.db, this.claim, kind, [
           id,
         ]);
@@ -1740,7 +1713,6 @@ export class MaintenanceContext {
   }
   async commit(resuming = false) {
     this.active();
-    assertRunning(this.runtime, 1000);
     if (this.unresolved.size)
       fail(
         "maintenance_unresolved_staging",
@@ -1758,7 +1730,6 @@ export class MaintenanceContext {
     const { db } = this.runtime;
     await this.publish(resuming);
     this.active();
-    assertRunning(this.runtime, 1000);
     const ids = (kind: Derived) =>
       [...this.staged[kind]]
         .filter(([, change]) => change.action === "upsert")
@@ -1782,6 +1753,11 @@ export class MaintenanceContext {
       },
     );
     if (!completed) throw new TaskLeaseLost();
+  }
+
+  private async publishStatement(sql: string, values: unknown[]) {
+    return publishTaskResult(this.runtime.db, this.claim.id, this.claim.owner,
+      (tx) => tx.query(sql, values));
   }
 
   private async publish(resuming: boolean) {
@@ -1844,25 +1820,6 @@ export class MaintenanceContext {
     const events = pending("events");
     if (!profiles.length && !events.length) return;
 
-    const vectors = new Map<string, string>();
-    const changedText = new Set<string>();
-    const toEmbed: { id: string; text: string }[] = [];
-    for (const [id, change] of events) {
-      if (change.action !== "upsert") continue;
-      const previous = current.events.get(id);
-      const text = eventIndexText(change);
-      if (!previous || eventIndexText({
-        ...previous.data, content: previous.data.content ?? previous.data.event_tip,
-      }) !== text) changedText.add(id);
-      if (this.config.enable_event_embedding && (changedText.has(id) || !previous?.has_embedding))
-        toEmbed.push({ id, text });
-    }
-    if (toEmbed.length) {
-      const generated = await embeddings(this.runtime, this.claim.projectId,
-        toEmbed.map(({ text }) => text), "document", this.claim.userId, this.config);
-      toEmbed.forEach(({ id }, index) => vectors.set(id, JSON.stringify(generated[index])));
-    }
-
     const supportIds = [
       ...new Set(
         [...profiles, ...events].flatMap(([, change]) => change.fact_ids ?? []),
@@ -1895,71 +1852,90 @@ export class MaintenanceContext {
       ...scope,
       [...this.reads.facts.keys()],
       [...this.reads.facts.values()],
-      this.claim.id,
-      this.claim.owner,
       stored,
     ];
 
     // Publish upserts before removals, so an earlier removal cannot erase provenance needed on resume.
-    for (const [id, change] of events) {
-      if (change.action !== "upsert") continue;
-      this.active();
-      const data = dataFor(change);
-      const blobIds = [
-        ...new Set(
-          (change.fact_ids ?? []).map((fact) => byFact.get(fact)!.blob_id),
-        ),
-      ].sort();
-      // Serialize only publication with the existing Fact version write. Model I/O is already done.
-      const written = await db.query(
-        `WITH ${publicationFence}, ${publicationState(13)}, changed AS (
-           UPDATE memoia.user_events SET event_data=$10::jsonb,
-             embedding=CASE WHEN $14::boolean THEN $11 ELSE embedding END,
-             version=version+1,updated_at=clock_timestamp()
-           FROM current_facts
-           WHERE id=$8 AND user_id=$1 AND project_id=$2 AND version=$9::bigint
-           RETURNING id
-         ), created AS (
-           INSERT INTO memoia.user_events(id,user_id,project_id,event_data,embedding)
-           SELECT $8,$1,$2,$10::jsonb,$11 FROM current_facts
-           WHERE $9::bigint IS NULL AND NOT EXISTS (
-             SELECT 1 FROM memoia.memory_deleted_events WHERE user_id=$1 AND project_id=$2 AND id=$8)
-           ON CONFLICT DO NOTHING
-           RETURNING id
-         ), saved AS (
-           SELECT id FROM changed UNION ALL SELECT id FROM created
-         ), removed AS (
-           DELETE FROM memoia.memory_event_facts ef USING saved
-           WHERE ef.user_id=$1 AND ef.project_id=$2 AND ef.event_id=saved.id
-             AND NOT (ef.fact_id=ANY($12::uuid[]))
-         ), added AS (
-           INSERT INTO memoia.memory_event_facts(event_id,fact_id,user_id,project_id)
-           SELECT saved.id,fact_id,$1,$2 FROM saved CROSS JOIN unnest($12::uuid[]) AS facts(fact_id)
-           ON CONFLICT DO NOTHING
-         ) SELECT id FROM saved`,
-        [
-          ...fence,
-          id,
-          this.reads.events.get(id) ?? null,
-          JSON.stringify({
-            ...data,
-            event_tip: change.content,
-            blob_ids: blobIds,
-            source_id: data.source_ids.length === 1 ? data.source_ids[0] : null,
-            blob_id: blobIds.length === 1 ? blobIds[0] : null,
-          }),
-          vectors.get(id) ?? null,
-          change.fact_ids,
-          factVersion,
-          changedText.has(id) || vectors.has(id),
-        ],
-      );
-      if (!written.rowCount)
-        fail(
-          "maintenance_read_conflict",
-          "Event changed before publication",
-          true,
+    const upserts = events.filter(([, change]) => change.action === "upsert").map(([id, change]) => {
+      const previous = current.events.get(id);
+      const text = eventIndexText(change);
+      const changed = !previous || eventIndexText({
+        ...previous.data, content: previous.data.content ?? previous.data.event_tip,
+      }) !== text;
+      return { id, change, text, changed, needsEmbedding: this.config.enable_event_embedding && (changed || !previous?.has_embedding) };
+    });
+    const needsEmbedding = upserts.filter((item) => item.needsEmbedding);
+    const batches = [upserts.filter((item) => !item.needsEmbedding)];
+    for (let offset = 0; offset < needsEmbedding.length; offset += this.config.embedding_batch_size)
+      batches.push(needsEmbedding.slice(offset, offset + this.config.embedding_batch_size));
+    for (const batch of batches) {
+      if (!batch.length) continue;
+      const vectors = new Map<string, string>();
+      if (batch[0].needsEmbedding) {
+        this.startWork();
+        const generated = await embeddings({ ...this.runtime, signal: this.workSignal }, this.claim.projectId,
+          batch.map(({ text }) => text), "document", this.claim.userId, this.config, this.finishRound);
+        batch.forEach(({ id }, index) => vectors.set(id, JSON.stringify(generated[index])));
+      }
+      for (const { id, change, changed } of batch) {
+        this.active();
+        const data = dataFor(change);
+        const blobIds = [
+          ...new Set(
+            (change.fact_ids ?? []).map((fact) => byFact.get(fact)!.blob_id),
+          ),
+        ].sort();
+        // Serialize only publication with the existing Fact version write. Model I/O is already done.
+        const written = await this.publishStatement(
+          `WITH ${publicationFence}, ${publicationState(11)}, changed AS (
+             UPDATE memoia.user_events SET event_data=$8::jsonb,
+               embedding=CASE WHEN $12::boolean THEN $9 ELSE embedding END,
+               version=version+1,updated_at=clock_timestamp()
+             FROM current_facts
+             WHERE id=$6 AND user_id=$1 AND project_id=$2 AND version=$7::bigint
+             RETURNING id
+           ), created AS (
+             INSERT INTO memoia.user_events(id,user_id,project_id,event_data,embedding)
+             SELECT $6,$1,$2,$8::jsonb,$9 FROM current_facts
+             WHERE $7::bigint IS NULL AND NOT EXISTS (
+               SELECT 1 FROM memoia.memory_deleted_events WHERE user_id=$1 AND project_id=$2 AND id=$6)
+             ON CONFLICT DO NOTHING
+             RETURNING id
+           ), saved AS (
+             SELECT id FROM changed UNION ALL SELECT id FROM created
+           ), removed AS (
+             DELETE FROM memoia.memory_event_facts ef USING saved
+             WHERE ef.user_id=$1 AND ef.project_id=$2 AND ef.event_id=saved.id
+               AND NOT (ef.fact_id=ANY($10::uuid[]))
+           ), added AS (
+             INSERT INTO memoia.memory_event_facts(event_id,fact_id,user_id,project_id)
+             SELECT saved.id,fact_id,$1,$2 FROM saved CROSS JOIN unnest($10::uuid[]) AS facts(fact_id)
+             ON CONFLICT DO NOTHING
+           ) SELECT id FROM saved`,
+          [
+            ...fence,
+            id,
+            this.reads.events.get(id) ?? null,
+            JSON.stringify({
+              ...data,
+              event_tip: change.content,
+              blob_ids: blobIds,
+              source_id: data.source_ids.length === 1 ? data.source_ids[0] : null,
+              blob_id: blobIds.length === 1 ? blobIds[0] : null,
+            }),
+            vectors.get(id) ?? null,
+            change.fact_ids,
+            factVersion,
+            changed || vectors.has(id),
+          ],
         );
+        if (!written.rowCount)
+          fail(
+            "maintenance_read_conflict",
+            "Event changed before publication",
+            true,
+          );
+      }
     }
     if (profiles.length)
       await this.publishProfiles(
@@ -1984,10 +1960,10 @@ export class MaintenanceContext {
     for (const [id, change] of events) {
       if (change.action !== "remove") continue;
       this.active();
-      const removed = await db.query(
+      const removed = await this.publishStatement(
         `WITH ${publicationFence}
          DELETE FROM memoia.user_events USING allowed
-         WHERE user_id=$1 AND project_id=$2 AND id=$8 AND version=$9`,
+         WHERE user_id=$1 AND project_id=$2 AND id=$6 AND version=$7`,
         [...fence, id, this.reads.events.get(id) ?? null],
       );
       if (!removed.rowCount)
@@ -2060,9 +2036,9 @@ export class MaintenanceContext {
       return isDeepStrictEqual(previous, proposed) ? [] : [{ id, previous, proposed }];
     });
     this.active();
-    const written = await db.query(
-      `WITH ${publicationFence}, ${publicationState(12)}, input AS MATERIALIZED (
-         SELECT p.* FROM jsonb_to_recordset($8::jsonb) AS p(id uuid,version bigint,content text,data jsonb)
+    const written = await this.publishStatement(
+      `WITH ${publicationFence}, ${publicationState(10)}, input AS MATERIALIZED (
+         SELECT p.* FROM jsonb_to_recordset($6::jsonb) AS p(id uuid,version bigint,content text,data jsonb)
          CROSS JOIN current_facts
        ), removed AS (
          DELETE FROM memoia.user_profiles existing USING input
@@ -2095,19 +2071,19 @@ export class MaintenanceContext {
            '_fact_revisions',COALESCE(attributes->'_fact_revisions','{}'::jsonb)
          ) AS profile
          FROM snapshot_rows WHERE attributes->'memoia_v2'='true'::jsonb AND (
-           cardinality($11::text[])=0 OR (
+           cardinality($9::text[])=0 OR (
              jsonb_typeof(attributes->'_impact_fact_ids')='array'
-             AND NOT (attributes->'_impact_fact_ids' ?| $11::text[])
-             AND NOT (COALESCE(attributes->'fact_ids','[]'::jsonb) ?| $11::text[])
+             AND NOT (attributes->'_impact_fact_ids' ?| $9::text[])
+             AND NOT (COALESCE(attributes->'fact_ids','[]'::jsonb) ?| $9::text[])
            )
          )
        ), delta AS (
-         SELECT h.* FROM jsonb_to_recordset($10::jsonb) AS h(id uuid,previous jsonb,proposed jsonb)
+         SELECT h.* FROM jsonb_to_recordset($8::jsonb) AS h(id uuid,previous jsonb,proposed jsonb)
          JOIN applied a USING (id)
        ), recorded AS (
          INSERT INTO memoia.memory_profile_revisions AS prior
            (id,user_id,project_id,operation_id,profiles,added,removed)
-         SELECT $9,$1,$2,$5,
+         SELECT $7,$1,$2,$11,
            COALESCE((SELECT jsonb_agg(profile ORDER BY id) FROM snapshot),'[]'::jsonb),
            COALESCE((SELECT jsonb_agg(proposed ORDER BY id) FROM delta WHERE proposed IS NOT NULL),'[]'::jsonb),
            COALESCE((SELECT jsonb_agg(previous ORDER BY id) FROM delta WHERE previous IS NOT NULL),'[]'::jsonb)
@@ -2130,7 +2106,7 @@ export class MaintenanceContext {
          )
        )
        SELECT id FROM applied`,
-      [...fence, JSON.stringify(changes), crypto.randomUUID(), JSON.stringify(history), [...futureIds], factVersion],
+      [...fence, JSON.stringify(changes), crypto.randomUUID(), JSON.stringify(history), [...futureIds], factVersion, this.claim.id],
     );
     if (written.rowCount !== changes.length)
       fail(

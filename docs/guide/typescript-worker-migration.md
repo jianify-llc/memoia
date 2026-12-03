@@ -10,7 +10,7 @@ Luvel appends messages through the SDK and Service Binding. The Session ID ident
 
 Fact extraction and unified Profile/Event maintenance share the `luvel-memoia-maintenance-test` queue. Queue messages carry a wakeup or original flush identity. Legato owns execution in `memoia.queue_tasks`; Operations and Blobs retain domain receipts and batch membership. Delayed maintenance wakes preserve the 30-second quiet and 120-second maximum sealing rules, with a one-minute reconciliation fallback. The model wait runs outside SQL transactions.
 
-A task slice yields at a safe boundary after twelve minutes and must settle before fourteen. The checkpoint retains completed work and the native response ID used for continuation. Resumption checks the fixed range and current evidence. Profile/Event writes commit independently with version checks, and successful writes are retained when a later step fails. Legato confirms final task ownership. Fact publication commits its facts, index and receipt together.
+A task slice yields at a safe boundary after twelve minutes. The heartbeat covers the final checkpoint or result write. After an unfinished attempt exits, the scanner reclaims its expired lease and reschedules the same task. The checkpoint retains completed work and the native response ID used for continuation. Resumption checks the fixed range and current evidence. Profile/Event writes commit independently with version checks, and successful writes are retained when a later step fails. Legato confirms final task ownership. Fact publication commits its facts, index and receipt together.
 
 ## Configuration and readiness
 
@@ -99,7 +99,7 @@ Use a separately authorized dedicated Test account with current memory entitleme
 5. **Correction/deletion:** if included in the approved sample, correct one Fact in Inspector and delete one original Luvel message through normal APIs. Confirm original receipts, immediate Fact/evidence effects and subsequent flush updates; independently supported and unrelated content remains. Do not inject invalid IDs, alter tool results or manufacture failures in shared Test.
 6. **Cleanup:** the account owner performs normal sample/account deletion; confirm Memoia forgetting/tombstones and no remaining runnable writes for that identity. Preserve minimal audit evidence; do not directly clear tables or another account's memories.
 
-Short normal samples do not prove a real twelve-minute yield, fourteen-minute timeout, Flex fallback, cache hit or 256K compaction. Report only observed cases; retain local deterministic recovery evidence separately. No repeated paid runs to obtain a passing result, and no full backfill of unrelated users.
+Short normal samples do not prove a real twelve-minute yield, lease takeover, Flex fallback, cache hit or 256K compaction. Report only observed cases; retain local deterministic recovery evidence separately. No repeated paid runs to obtain a passing result, and no full backfill of unrelated users.
 
 ## Recovery
 
