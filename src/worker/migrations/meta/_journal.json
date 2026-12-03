@@ -78,6 +78,13 @@
       "when": 1795600253093,
       "tag": "0010_qualify_memory_checks",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796283845136,
+      "tag": "0011_remove_inline_tasks",
+      "breakpoints": true
     }
   ]
 }

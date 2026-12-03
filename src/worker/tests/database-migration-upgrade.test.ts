@@ -1,11 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import pg from "pg";
 
 const run = promisify(execFile);
+const journal = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8"));
 test(
   "upgrade validates the Drizzle prefix and applies pending migrations atomically",
   { skip: !process.env.MEMOIA_TEST_ADMIN_DATABASE_URL, timeout: 30000 },
@@ -38,9 +40,12 @@ test(
       try {
         const projectId = "version-upgrade", userId = randomUUID();
         const profileId = randomUUID(), eventId = randomUUID();
+        const inlineTaskId = randomUUID(), queueTaskId = randomUUID();
         // Reconstruct the actual prefix after migration 0002.
         await db.query(`BEGIN;
         DROP TABLE memoia.usage_events;
+        ALTER TABLE memoia.queue_tasks ADD COLUMN execution_mode varchar(8) NOT NULL DEFAULT 'queue';
+        ALTER TABLE memoia.queue_tasks ADD CONSTRAINT queue_task_mode CHECK (execution_mode IN ('queue','inline'));
         ALTER TABLE memoia.user_profiles RENAME COLUMN version TO revision;
         ALTER TABLE memoia.user_events RENAME COLUMN version TO revision;
         DROP INDEX memoia.uq_memoia_running_task_scope, memoia.uq_memoia_active_fact_blob;
@@ -71,6 +76,32 @@ test(
         await db.query(
           "INSERT INTO memoia.user_events(id,user_id,project_id,event_data,revision) VALUES($1,$2,$3,'{}',29)",
           [eventId, userId, projectId],
+        );
+        await db.query(
+          `INSERT INTO memoia.memory_operations(id,user_id,project_id,idempotency_key,kind,request_hash,request,status)
+           VALUES ($1,$3,$4,'old-inline','flush',repeat('a',64),'{}','processing'),
+                  ($2,$3,$4,'new-queue','flush',repeat('b',64),'{}','processing')`,
+          [inlineTaskId, queueTaskId, userId, projectId],
+        );
+        await db.query(
+          `INSERT INTO memoia.queue_tasks(id,request_key,business_key,type,execution_mode,biz_params,retry_of_task_id,status,finished_at)
+           VALUES ($1,'old-inline','old-inline','maintenance_flush','inline','{}',NULL,'succeeded',now()),
+                  ($2,'new-queue','new-queue','maintenance_flush','queue','{}',$1,'pending',NULL)`,
+          [inlineTaskId, queueTaskId],
+        );
+        await db.query(
+          "INSERT INTO memoia.memory_sources (user_id,project_id,source_id) VALUES ($1,$2,'dialog')",
+          [userId, projectId],
+        );
+        await db.query(
+          `INSERT INTO memoia.memory_messages (user_id,project_id,source_id,message_id,content_hash,role,occurred_at)
+           VALUES ($1,$2,'dialog','old-message',repeat('a',64),'user',now())`,
+          [userId, projectId],
+        );
+        await db.query(
+          `INSERT INTO memoia.memory_blobs (id,user_id,project_id,source_id,message_ids,status,fact_changes,fact_completed_at,flush_operation_id)
+           VALUES(gen_random_uuid(),$1,$2,'dialog','["old-message"]','active','[{}]',now(),$3)`,
+          [userId, projectId, inlineTaskId],
         );
         const before = (
           await db.query(
@@ -124,7 +155,24 @@ test(
             "SELECT hash,created_at FROM memoia.__drizzle_migrations ORDER BY id",
           )
         ).rows;
-        assert.equal(after.length, 11);
+        assert.equal(after.length, journal.entries.length);
+        assert.deepEqual(
+          (await db.query("SELECT id, retry_of_task_id FROM memoia.queue_tasks")).rows,
+          [{ id: queueTaskId, retry_of_task_id: null }],
+        );
+        assert.deepEqual(
+          (await db.query("SELECT id FROM memoia.memory_operations")).rows,
+          [{ id: queueTaskId }],
+        );
+        assert.deepEqual(
+          (await db.query("SELECT source_id, flush_operation_id, fact_completed_at, fact_changes FROM memoia.memory_blobs")).rows,
+          [{ source_id: "dialog", flush_operation_id: null, fact_completed_at: null, fact_changes: [] }],
+        );
+        assert.equal(
+          (await db.query(`SELECT column_name FROM information_schema.columns
+            WHERE table_schema='memoia' AND table_name='queue_tasks' AND column_name='execution_mode'`)).rowCount,
+          0,
+        );
         assert.equal((await db.query("SELECT to_regclass('memoia.usage_events') AS name")).rows[0].name, "memoia.usage_events");
         assert.equal((await db.query("SELECT version FROM memoia.user_profiles WHERE id=$1", [profileId])).rows[0].version, "17");
         assert.equal((await db.query("SELECT version FROM memoia.user_events WHERE id=$1", [eventId])).rows[0].version, "29");
