@@ -120,11 +120,27 @@ test("idle pool error is observed and does not log connection details", async ()
     messages.push(...args);
   };
   try {
-    pool.emit("error", new Error("secret connection details"));
-    assert.deepEqual(messages, ['{"event":"database_idle_connection_error"}']);
+    pool.emit("error", Object.assign(new Error("secret connection details"), { code: "ECONNRESET" }));
+    pool.emit("error", Object.assign(new Error("secret connection details"), { code: "secret token" }));
+    pool.emit("error", Object.assign(new pg.DatabaseError("secret", 1, "error"), { code: "57P05" }));
+    pool.emit("error", new Error("Connection terminated unexpectedly"));
+    pool.emit("error", new Error("Network connection lost."));
+    pool.emit("error", new Error("Network connection lost. secret token"));
+    const closing = db.close();
+    pool.emit("error", Object.assign(new Error("secret connection details"), { code: "ECONNRESET" }));
+    await closing;
+    assert.deepEqual(messages.map((message) => JSON.parse(String(message))), [
+      { event: "database_idle_connection_error", closing: false, errorType: "error", code: "ECONNRESET" },
+      { event: "database_idle_connection_error", closing: false, errorType: "error" },
+      { event: "database_idle_connection_error", closing: false, errorType: "postgres", code: "57P05" },
+      { event: "database_idle_connection_error", closing: false, errorType: "error", reason: "connection_terminated_unexpectedly" },
+      { event: "database_idle_connection_error", closing: false, errorType: "error", reason: "network_connection_lost" },
+      { event: "database_idle_connection_error", closing: false, errorType: "error" },
+      { event: "database_idle_connection_error", closing: true, errorType: "error", code: "ECONNRESET" },
+    ]);
   } finally {
     console.warn = originalWarn;
-    await db.close();
+    if (!(pool as pg.Pool).ending) await db.close();
   }
 });
 

@@ -91,10 +91,26 @@ export class Database {
       query_timeout: 32_000,
       lock_timeout: 5_000,
     });
-    this.pool.on("error", () => {
+    this.pool.on("error", (error: Error & { code?: string }) => {
       try {
+        const codes = [
+          "ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "ECONNABORTED",
+          "ENETUNREACH", "EHOSTUNREACH",
+        ];
+        const postgres = error instanceof pg.DatabaseError;
         console.warn(
-          JSON.stringify({ event: "database_idle_connection_error" }),
+          JSON.stringify({
+            event: "database_idle_connection_error",
+            closing: this.pool.ending,
+            errorType: postgres ? "postgres" : error instanceof Error ? "error" : "other",
+            code: typeof error?.code === "string" &&
+              (postgres ? /^[0-9A-Z]{5}$/.test(error.code) : codes.includes(error.code))
+              ? error.code : undefined,
+            reason: error?.message === "Connection terminated unexpectedly"
+              ? "connection_terminated_unexpectedly"
+              : error?.message === "Network connection lost."
+                ? "network_connection_lost" : undefined,
+          }),
         );
       } catch {
         // Diagnostics must not turn a handled pool error into an uncaught error.
