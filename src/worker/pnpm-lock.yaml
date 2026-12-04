@@ -7,6 +7,11 @@ settings:
 overrides:
   '@esbuild-kit/core-utils>esbuild': 0.25.11
 
+patchedDependencies:
+  pg-cloudflare@1.4.1:
+    hash: 1514140998752c517bc589aecc1e6c6ad747d91e8276487cdc1bcc88b64319d3
+    path: patches/pg-cloudflare@1.4.1.patch
+
 importers:
 
   .:
@@ -1666,7 +1671,7 @@ snapshots:
 
   pathe@2.0.3: {}
 
-  pg-cloudflare@1.4.1:
+  pg-cloudflare@1.4.1(patch_hash=1514140998752c517bc589aecc1e6c6ad747d91e8276487cdc1bcc88b64319d3):
     optional: true
 
   pg-connection-string@2.14.1: {}
@@ -1695,7 +1700,7 @@ snapshots:
       pg-types: 2.2.0
       pgpass: 1.0.5
     optionalDependencies:
-      pg-cloudflare: 1.4.1
+      pg-cloudflare: 1.4.1(patch_hash=1514140998752c517bc589aecc1e6c6ad747d91e8276487cdc1bcc88b64319d3)
 
   pgpass@1.0.5:
     dependencies:

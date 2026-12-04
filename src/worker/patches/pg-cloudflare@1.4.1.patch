@@ -1,0 +1,134 @@
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -16,6 +16,7 @@
+         this._cfSocket = null;
+         this._cfWriter = null;
+         this._cfReader = null;
++        this._closingReader = null;
+     }
+     setNoDelay() {
+         return this;
+@@ -58,10 +59,20 @@
+         }
+     }
+     async _listen() {
++        const reader = this._cfReader;
+         // eslint-disable-next-line no-constant-condition
+         while (true) {
+             log('awaiting receive from CF socket');
+-            const { done, value } = await this._cfReader.read();
++            let result;
++            try {
++                result = await reader.read();
++            }
++            catch (error) {
++                if (this._isClosingRead(reader, error))
++                    return;
++                throw error;
++            }
++            const { done, value } = result;
+             log('CF socket received:', done, value);
+             if (done) {
+                 log('done');
+@@ -70,9 +81,24 @@
+             this.emit('data', Buffer.from(value));
+         }
+     }
++    _isClosingRead(reader, error) {
++        return reader === this._closingReader &&
++            error instanceof TypeError &&
++            error.message === 'This socket has been closed.';
++    }
+     async _listenOnce() {
+         log('awaiting first receive from CF socket');
+-        const { done, value } = await this._cfReader.read();
++        const reader = this._cfReader;
++        let result;
++        try {
++            result = await reader.read();
++        }
++        catch (error) {
++            if (this._isClosingRead(reader, error))
++                return;
++            throw error;
++        }
++        const { done, value } = result;
+         log('First CF socket received:', done, value);
+         this.emit('data', Buffer.from(value));
+     }
+@@ -98,6 +124,9 @@
+         log('ending CF socket');
+         this.write(data, encoding, (err) => {
+             const socket = this._cfSocket;
++            // workerd cancels the pending read when this socket is locally closed.
++            if (socket)
++                this._closingReader = this._cfReader;
+             const closePromise = socket?.close();
+             closePromise
+                 ?.then(() => {
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -13,6 +13,7 @@
+   private _cfSocket: Socket | null = null
+   private _cfWriter: WritableStreamDefaultWriter | null = null
+   private _cfReader: ReadableStreamDefaultReader | null = null
++  private _closingReader: ReadableStreamDefaultReader | null = null
+
+   constructor(readonly ssl: boolean) {
+     super()
+@@ -62,10 +63,18 @@
+   }
+
+   async _listen() {
++    const reader = this._cfReader!
+     // eslint-disable-next-line no-constant-condition
+     while (true) {
+       log('awaiting receive from CF socket')
+-      const { done, value } = await this._cfReader!.read()
++      let result: ReadableStreamReadResult<Uint8Array>
++      try {
++        result = await reader.read()
++      } catch (error) {
++        if (this._isClosingRead(reader, error)) return
++        throw error
++      }
++      const { done, value } = result
+       log('CF socket received:', done, value)
+       if (done) {
+         log('done')
+@@ -75,9 +84,23 @@
+     }
+   }
+
++  private _isClosingRead(reader: ReadableStreamDefaultReader, error: unknown) {
++    return reader === this._closingReader &&
++      error instanceof TypeError &&
++      error.message === 'This socket has been closed.'
++  }
++
+   async _listenOnce() {
+     log('awaiting first receive from CF socket')
+-    const { done, value } = await this._cfReader!.read()
++    const reader = this._cfReader!
++    let result: ReadableStreamReadResult<Uint8Array>
++    try {
++      result = await reader.read()
++    } catch (error) {
++      if (this._isClosingRead(reader, error)) return
++      throw error
++    }
++    const { done, value } = result
+     log('First CF socket received:', done, value)
+     this.emit('data', Buffer.from(value))
+   }
+@@ -112,6 +135,8 @@
+     log('ending CF socket')
+     this.write(data, encoding, (err) => {
+       const socket = this._cfSocket
++      // workerd cancels the pending read when this socket is locally closed.
++      if (socket) this._closingReader = this._cfReader
+       const closePromise = socket?.close()
+       closePromise
+         ?.then(() => {

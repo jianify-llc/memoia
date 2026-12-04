@@ -43,6 +43,9 @@
     "wrangler": "4.155.0"
   },
   "pnpm": {
+    "patchedDependencies": {
+      "pg-cloudflare@1.4.1": "patches/pg-cloudflare@1.4.1.patch"
+    },
     "overrides": {
       "@esbuild-kit/core-utils>esbuild": "0.25.11"
     }

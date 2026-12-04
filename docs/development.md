@@ -51,6 +51,8 @@ The rules below define the target for implementation and review. Verify each aff
 
 ## Database trace boundaries
 
+The pinned `pg-cloudflare` patch handles the read cancelled when the Worker closes its own Hyperdrive socket. Other connection errors still reach the existing diagnostics. Remove the patch once the locked upstream release passes the same local-close and peer-disconnect checks. [Upstream issue](https://github.com/brianc/node-postgres/issues/3805)
+
 `memoia.db.acquire` measures the Worker-side pg checkout. Hyperdrive can still open an origin connection while submitting `BEGIN`. `memoia.db.query` distinguishes BEGIN, statements, COMMIT and ROLLBACK, and preserves a valid PostgreSQL SQLSTATE before error translation. `memoia.db.deadline` records that the local database timer fired. Health checks and expired input cleanup have fixed operation names. These spans contain no SQL, parameter values, connection strings or database error text.
 
 For a scoped Test investigation, set `MEMOIA_HEALTHCHECK_DB_TRACE=true` on the Test Worker when deploying. The value defaults to off. The health endpoint normally sends one `SELECT 1`. With diagnostics enabled, it instead sends one statement that reads its PostgreSQL backend PID and start time, and records them only in the internal HTTP Span. The health response still exposes only status. An origin connection rejection (`53300`) at checkout, BEGIN, or a standalone statement yields a retryable `503 database_unavailable`. Requests with earlier committed steps continue through the original Operation receipt. The HTTP Span marks returned 5xx responses as errors.
