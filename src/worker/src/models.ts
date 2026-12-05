@@ -96,8 +96,8 @@ export async function getConfigSnapshot(
     llm_model: config.llm_model ?? base.best_llm_model ?? "gpt-6-luna",
     reasoning_effort:
       config.reasoning_effort ?? base.llm_reasoning_effort ?? "high",
-    fact_llm_model: config.fact_llm_model,
-    fact_reasoning_effort: config.fact_reasoning_effort,
+    fact_llm_model: config.fact_llm_model ?? "gpt-6.1-terra",
+    fact_reasoning_effort: config.fact_reasoning_effort ?? "medium",
     fact_temperature: config.fact_temperature,
     language,
     use_timezone: base.use_timezone ?? "UTC",

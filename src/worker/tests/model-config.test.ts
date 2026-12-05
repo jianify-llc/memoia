@@ -172,3 +172,29 @@ test("shared SDK HTTP applies configured default headers and query", async () =>
     globalThis.fetch = prior;
   }
 });
+
+test("Fact extraction defaults to gpt-6.1-terra/medium independently of maintenance defaults", async () => {
+  const defaults = await getConfig(runtime(), "p");
+  assert.equal(defaults.llm_model, "gpt-6-luna");
+  assert.equal(defaults.reasoning_effort, "high");
+  assert.equal(defaults.fact_llm_model, "gpt-6.1-terra");
+  assert.equal(defaults.fact_reasoning_effort, "medium");
+
+  const withServiceBase = await getConfig(
+    runtime({ best_llm_model: "gpt-6-luna", llm_reasoning_effort: "high" }),
+    "p",
+  );
+  assert.equal(withServiceBase.llm_model, "gpt-6-luna");
+  assert.equal(withServiceBase.fact_llm_model, "gpt-6.1-terra");
+  assert.equal(withServiceBase.fact_reasoning_effort, "medium");
+
+  const overridden = await getConfig(
+    runtime(
+      {},
+      { fact_llm_model: "gpt-6-luna", fact_reasoning_effort: "high" },
+    ),
+    "p",
+  );
+  assert.equal(overridden.fact_llm_model, "gpt-6-luna");
+  assert.equal(overridden.fact_reasoning_effort, "high");
+});

@@ -87,11 +87,10 @@ Operation（`kind=flush`）是公开身份，保存固定范围；同 ID 的 `qu
 
 Loop 工具用本轮短引用：Fact 为 f1/f2，Profile 为 p1/p2，Event 为 e1/e2。首次返回条目或关联时编号，后续搜索、分页、精确读取和暂存复用，新增条目继续追加；已删除引用不回收、不重新分配。引用只进入工具身份／关联字段，面向用户的正文、标题、摘要等不附内部引用；证据保存在 fact_ids。只有维护工具边界转换类型化引用，不改写自然文本；读集、并发锁、提交、数据库和公开 API 始终使用真实 UUID。全新 Loop 独立建立映射；安全检查点续跑恢复原映射与原生响应续接，检查点失效需重建时才按新 Loop 处理，不跨用户或任务共享；服务端压缩不改变映射。新建派生条目传 id=null，工具返回短引用；关联引用不代表正文已读或 Fact 仍有效。查询名字用 query/search，不猜引用或模糊匹配 UUID。
 
-一个 OpenAI TypeScript Agents SDK Agent 同时查询并暂存 Profile/Event，模型自行安排处理顺序；不能修改 Fact。使用 Agent、Runner、函数工具和 Zod 参数校验，不使用 handoff、持久线程、MCP、Shell/文件工具。禁用外部 tracing/正文 debug，transport maxRetries=0；SDK 模型重试按下面的档位与预算规则执行。项目 llm_model/reasoning_effort 默认继承 gpt-6-luna/high，运行固定配置、最终再次校验；不静默切模型或降低等级。
+一个 OpenAI TypeScript Agents SDK Agent 同时查询并暂存 Profile/Event，模型自行安排处理顺序；不能修改 Fact。使用 Agent、Runner、函数工具和 Zod 参数校验，不使用 handoff、持久线程、MCP、Shell/文件工具。禁用外部 tracing/正文 debug，transport maxRetries=0；SDK 模型重试按下面的档位与预算规则执行。项目维护 Loop 的 `llm_model`/`reasoning_effort` 默认继承 `gpt-6-luna`/`high`，运行固定配置、最终再次校验；不静默切模型或降低等级。
 
-项目可用 `fact_llm_model`、`fact_reasoning_effort`、`fact_temperature` 单独配置抽取，
-不改变上述维护配置；省略模型／effort 时分别沿用共享设置。温度仅在实际 effort 为 `none`
-时发送，省略则使用供应商默认值。已有候选／原操作恢复仍复用保存的结果，不因选模变化重新抽取。
+Fact 抽取默认使用 `gpt-6.1-terra`/`medium`，项目可用 `fact_llm_model`、`fact_reasoning_effort`、`fact_temperature` 单独覆盖，
+不改变上述维护配置。温度仅在实际 effort 为 `none` 时发送，省略则使用供应商默认值。已有候选／原操作恢复仍复用保存的结果，不因选模变化重新抽取。
 
 Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和支撑完整性要求独立。Fact 和维护 Loop 每次模型调用先 Flex，临时供应商失败/超时后仅本次调用降级 Standard，下次调用重新先 Flex。同一次调用的 SDK 重试保留当前服务等级，只有通过校验的成功响应才复位。只重试未执行工具的模型请求，Flex fallback 延续原分片预算、parent/input 和缓存组装，不重启会话或重置限制；跨等级缓存收益须实际观测。鉴权、输入、拒绝/过滤、失锁和预算错误不能借 fallback 绕过。单次生成最多 32768 tokens；维护和 Fact 任务在开始执行 12 分钟后，于下一个安全点收尾。已发出的请求沿用自身超时。任务处理完当前结果。若已有记录足以续跑，就直接退出，否则先保存尚在内存里的进度。退出后停止续租。尚未完成的任务保留原租约；最后一次续租满 3 分钟后，扫描器可以回收租约。原执行者只要仍持有同一租约，就能续租或提交结果。扫描器成功清除该租约后才重新调度原任务，不增加失败次数。单次维护模型调用最多 10 分钟；不再使用旧的 Loop 整体 900 秒上限，不设模型请求次数或累计 64K 上限，用量仍记录。Responses 使用 store=true、previous_response_id 增量续接，原生 context_management.compact_threshold=256000（十进制）；不增加摘要模型调用，数据库读集和暂存修改不压缩。模型/入口真实兼容性单独验收。
 

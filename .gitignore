@@ -19,6 +19,8 @@ coverage/
 /deploy/docker.env
 # Retired local environment files are private, outside the TS source tree.
 /src/server/
+# Local Chinese prompt reference mirrors (never bundled or committed)
+src/worker/prompts/reference-zh/
 # The fixed Legato dependency is source-controlled.
 *.tgz
 !src/worker/vendor/jianify-legato-*.tgz

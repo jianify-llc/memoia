@@ -55,7 +55,7 @@ Use `{"any_of": [{"all_of": ["m1", "m2"]}, {"all_of": ["m7"]}]}` to show which m
 
 Every non-null `fact_time` must cite exact source expressions and `message_id` in `evidence`, and every message connecting the date to the event must appear in the support group.
 
-# Direct Prohibitions (`gpt-6-luna` Guardrails)
+# Direct Prohibitions
 
 - **No invention or over-compression**: Never invent missing conversation, motives, conclusions, or unstated attributes (never infer gender from names, interests, or kinship). Never copy the whole conversation verbatim, never drop useful one-time experiences or assistant-reply feedback, and never stop extracting after one Fact when a message contains additional useful facts.
 - **No role or status errors**: Never create standalone Facts from assistant, system, or tool messages, and never treat assistant guesses or repeated old memories as independent support. Never assign another person's attributes, illness, job, or experience to the user. Never turn plans, attempts, doubts, reports, hypotheticals, or roleplay into established events. Never present a later-corrected claim as something that actually happened, and never assume from past tense alone that a relationship continues or has ended.
