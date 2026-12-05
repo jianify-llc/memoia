@@ -1445,6 +1445,7 @@ export class MaintenanceContext {
           "interpretation",
           "event_time",
           "location",
+          "event_tags",
         ])
           delete item[field];
         item.review_required = true;
