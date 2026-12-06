@@ -118,7 +118,11 @@ test(
                   payload.service_tier,
                   relayCalls === 3 ? "default" : "flex",
                 );
-                assert.ok(payload.instructions.includes("Record useful facts"));
+                assert.ok(
+                  payload.instructions.includes(
+                    "Extract clear, self-contained Facts",
+                  ),
+                );
                 assert.deepEqual(payload.prompt_cache_options, {
                   mode: "implicit",
                   ttl: "30m",
