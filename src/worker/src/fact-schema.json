@@ -2,20 +2,24 @@
   "$defs": {
     "DatedFactTime": {
       "additionalProperties": false,
+      "description": "Use ONLY when the source pins down a specific occurrence or unambiguous calendar span (day, full month, full year, or resolved range such as Monday-Sunday for a relative week). Never use local_recorded_date or placeholder years (e.g. 2020-01-01) as a fallback.",
       "properties": {
+        "precision": {
+          "description": "Calendar granularity of the resolved interval.",
+          "enum": ["year", "month", "day", "range"],
+          "title": "Precision",
+          "type": "string"
+        },
         "start": {
+          "description": "Inclusive start date (YYYY-MM-DD, year 1800-2150).",
           "format": "date",
           "title": "Start",
           "type": "string"
         },
         "end": {
+          "description": "Inclusive end date (YYYY-MM-DD, year 1800-2150; equal to start when precision is day).",
           "format": "date",
           "title": "End",
-          "type": "string"
-        },
-        "precision": {
-          "enum": ["year", "month", "day", "range"],
-          "title": "Precision",
           "type": "string"
         },
         "evidence": {
@@ -28,7 +32,7 @@
           "type": "array"
         }
       },
-      "required": ["start", "end", "precision", "evidence"],
+      "required": ["precision", "start", "end", "evidence"],
       "title": "DatedFactTime",
       "type": "object"
     },
@@ -77,15 +81,16 @@
         "fact_time": {
           "anyOf": [
             {
-              "$ref": "#/$defs/DatedFactTime"
+              "$ref": "#/$defs/UnresolvedFactTime"
             },
             {
-              "$ref": "#/$defs/UnresolvedFactTime"
+              "$ref": "#/$defs/DatedFactTime"
             },
             {
               "type": "null"
             }
           ],
+          "description": "When the Fact's event or state occurred (or is planned/might occur)—never when it was mentioned. Use UnresolvedFactTime for recurring routines, ongoing states, vague seasons, or uncertain bounds; DatedFactTime ONLY for a specific resolved occurrence or unambiguous calendar span; null when no occurrence time expression is supported.",
           "title": "Fact Time"
         },
         "any_of": {
@@ -151,7 +156,14 @@
     },
     "UnresolvedFactTime": {
       "additionalProperties": false,
+      "description": "Use for recurring routines (e.g. on Sundays, on weekdays, 每周三, 下班后), ongoing/life-stage states, vague seasons (e.g. next spring), before/after phrases, or uncertain calendar bounds. Both start and end must be null.",
       "properties": {
+        "precision": {
+          "const": "unknown",
+          "description": "Marks a supported but non-calendar, recurring, seasonal, or unresolved time expression.",
+          "title": "Precision",
+          "type": "string"
+        },
         "start": {
           "title": "Start",
           "type": "null"
@@ -159,11 +171,6 @@
         "end": {
           "title": "End",
           "type": "null"
-        },
-        "precision": {
-          "const": "unknown",
-          "title": "Precision",
-          "type": "string"
         },
         "evidence": {
           "items": {
@@ -175,7 +182,7 @@
           "type": "array"
         }
       },
-      "required": ["start", "end", "precision", "evidence"],
+      "required": ["precision", "start", "end", "evidence"],
       "title": "UnresolvedFactTime",
       "type": "object"
     }

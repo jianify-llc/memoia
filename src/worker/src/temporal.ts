@@ -131,7 +131,8 @@ const invalid = (message: string): never => {
 function validDate(value: unknown): value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value))
     return false;
-  if (value.startsWith("0000-")) return false;
+  const year = Number(value.slice(0, 4));
+  if (year < 1800 || year > 2150) return false;
   const d = new Date(`${value}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
 }
