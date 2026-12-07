@@ -56,3 +56,21 @@ The pinned `pg-cloudflare` patch handles the read cancelled when the Worker clos
 `memoia.db.acquire` measures the Worker-side pg checkout. Hyperdrive can still open an origin connection while submitting `BEGIN`. `memoia.db.query` distinguishes BEGIN, statements, COMMIT and ROLLBACK, and preserves a valid PostgreSQL SQLSTATE before error translation. `memoia.db.deadline` records that the local database timer fired. Health checks and expired input cleanup have fixed operation names. These spans contain no SQL, parameter values, connection strings or database error text.
 
 For a scoped Test investigation, set `MEMOIA_HEALTHCHECK_DB_TRACE=true` on the Test Worker when deploying. The value defaults to off. The health endpoint normally sends one `SELECT 1`. With diagnostics enabled, it instead sends one statement that reads its PostgreSQL backend PID and start time, and records them only in the internal HTTP Span. The health response still exposes only status. An origin connection rejection (`53300`) at checkout, BEGIN, or a standalone statement yields a retryable `503 database_unavailable`. Requests with earlier committed steps continue through the original Operation receipt. The HTTP Span marks returned 5xx responses as errors.
+
+## Cloudflare Observability
+
+The top-level `wrangler.jsonc` configuration defaults `redact_query_string` to `true`, and Online deployments require it. `env.test` supplies a complete `observability` block with `redact_query_string` set to `false`. Use Test only with test or synthetic data and restricted internal access to the Cloudflare account. Wrangler replaces the entire block for an environment. Keep the file valid for `JSON.parse`, since the artifact and release scripts both read it directly.
+
+`deploy/release.ts` validates the effective configuration before deploying and reads back `/script-settings` after verifying the active Worker version. Cloudflare stores `script-settings` outside Worker versions. A version rollback leaves those settings in place. If the readback fails or differs, explicitly repair the script settings and read them back again.
+
+Use these filters in the corresponding Cloudflare Observability dataset. Scope Logs by `$workers.scriptVersion.id` and Spans by `cloudflare.script_version.id` when comparing deployments. Retain `sampleInterval` in aggregate query results so sampled counts can be interpreted correctly.
+
+| Investigation | Filters |
+| --- | --- |
+| Follow an HTTP request | Filter Spans by `memoia.request_id = <X-Request-Id>` and Logs by `request_id = <X-Request-Id>`. Join on `trace_id` where available. |
+| Follow an asynchronous operation | Filter Logs and task Spans by `operation_id = <UUID>`. Use `memoia.operation_id = <UUID>` on HTTP Spans to find the initiating request. |
+| Reassemble a provider call | Filter Logs by `provider_call_id = <ID>`, then order by `part_index` and merge the fragments in order. |
+| Find HTTP failures and delivery retries | Query Logs for `event = http_request_error` or `event = queue_message_retry`. Filter HTTP Spans by `http.response.status_code >= 500` to investigate server failures. |
+| Find incomplete model output | Filter provider Spans or `event = model_usage` Logs where `incomplete_reason` exists. Use `provider_call_id` to inspect the full call. |
+
+Query redaction leaves URL paths visible in native Cloudflare telemetry. The `0.12.0` SDK compatibility window includes aliases under `/api/users/:user_id` such as `/operations/by-key/:key`, `/blobs/:blob_id`, `/blobs/:blob_id/flush`, `/sources/:source_id`, and `/sources/:source_id/messages`. These aliases can include caller-supplied identifiers in the path. Migrate first-party callers to the corresponding query routes in a follow-up.

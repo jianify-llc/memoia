@@ -2,12 +2,32 @@ import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { mkdtemp, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
+const worker=resolve(import.meta.dirname,'../../src/worker');
+test('locked Wrangler reads the complete JSON observability block for default and Test', async () => {
+  const config=resolve(worker,'wrangler.jsonc');
+  const raw=JSON.parse(await readFile(config,'utf8'));
+  const require=createRequire(resolve(worker,'package.json'));
+  const {unstable_readConfig}=require('wrangler');
+  assert.equal(require('wrangler/package.json').version,'4.155.0');
+  const observability={
+    enabled:true, head_sampling_rate:1, redact_query_string:true,
+    issues:{enabled:true},
+    logs:{enabled:true,head_sampling_rate:1,persist:true,invocation_logs:true},
+    traces:{enabled:true,head_sampling_rate:1,persist:true},
+  };
+  assert.deepEqual(raw.observability,observability);
+  assert.deepEqual(unstable_readConfig({config}).observability,observability);
+  const testObservability={...observability,redact_query_string:false};
+  assert.deepEqual(raw.env.test.observability,testObservability);
+  assert.deepEqual(unstable_readConfig({config,env:'test'}).observability,testObservability);
+});
+
 test('locked Wrangler version upload uses the loopback API and does not update consumers or schedules', {timeout:60000}, async () => {
-  const worker=resolve(import.meta.dirname,'../../src/worker');
   const directory=await mkdtemp(resolve(tmpdir(),'memoia-wrangler-test-'));
   const requests:string[]=[]; let upload=false; let metadata:any; let uploadBody=Buffer.alloc(0);
   const server=createServer(async (req,res)=>{

@@ -95,7 +95,7 @@ test("Node environment requires credentials without exposing their values", asyn
   }
 });
 
-test("Node adapter serves the existing API and keeps authentication", async () => {
+test("Node adapter serves the shared API with the same correlation and error logs", async (t) => {
   const { createApp } = await import("../src/http.js");
   const { createRuntime } = await import("../src/runtime.js");
   const { createNodeDatabase, readNodeEnv } = await import(
@@ -107,6 +107,13 @@ test("Node adapter serves the existing API and keeps authentication", async () =
     OPENAI_API_KEY: "test-key",
   });
   const database = createNodeDatabase(env);
+  const { DatabaseError } = await import("pg").then(({ default: pg }) => pg);
+  const dbError = new DatabaseError("node-pg-message-canary", 0, "error");
+  Object.assign(dbError, { code: "XX000", detail: "node-pg-detail-canary", hint: "node-pg-hint-canary" });
+  t.mock.method(database, "query", async () => { throw dbError; });
+  const logs: Array<{ level: string; raw: string }> = [];
+  for (const level of ["info", "warn", "error"] as const)
+    t.mock.method(console, level, (raw: string) => logs.push({ level, raw }));
   const app = createApp((bindings, signal) =>
     createRuntime(bindings, signal, database),
   );
@@ -115,13 +122,32 @@ test("Node adapter serves the existing API and keeps authentication", async () =
     await once(api.server, "listening");
     const address = api.server.address();
     assert.ok(address && typeof address !== "string");
-    const url = `http://127.0.0.1:${address.port}/api/project/identity`;
-    assert.equal((await fetch(url)).status, 401);
-    const response = await fetch(url, {
-      headers: { Authorization: "Bearer test-token" },
-    });
+    const base = `http://127.0.0.1:${address.port}`;
+    const url = `${base}/api/project/identity`;
+    const denied = await fetch(url, { headers: { "X-Request-Id": "anonymous-canary" } });
+    assert.equal(denied.status, 401);
+    assert.match(denied.headers.get("X-Request-Id") ?? "", /^[0-9a-f-]{36}$/);
+    const headers = { Authorization: "Bearer test-token", "X-Request-Id": "node:123" };
+    const response = await fetch(url, { headers });
     assert.equal(response.status, 200);
+    assert.equal(response.headers.get("X-Request-Id"), "node:123");
     assert.deepEqual(await response.json(), { project_id: "__root__" });
+    assert.equal(logs.length, 0);
+    const failed = await fetch(`${base}/api/users?search=node-query-canary`, { headers });
+    assert.equal(failed.status, 500);
+    assert.equal(failed.headers.get("X-Request-Id"), "node:123");
+    assert.deepEqual(await failed.json(), { detail: { code: "internal_error", message: "Service unavailable", retryable: true } });
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0]?.level, "error");
+    assert.doesNotMatch(logs[0]!.raw, /canary|test-token/);
+    const { duration_ms: duration, ...event } = JSON.parse(logs[0]!.raw);
+    assert.ok(Number.isInteger(duration) && duration >= 0);
+    assert.deepEqual(event, {
+      event: "http_request_error", request_id: "node:123", trace_id: null, span_id: null,
+      method: "GET", route: "/api/users", http_status: 500, outcome: "http_error", error_code: "internal_error",
+      error_name: "DatabaseError", sqlstate: "XX000", project_id: "__root__",
+      has_search: true, order_by: "updated_at", order_desc: true,
+    });
   } finally {
     assert.equal(await api.stop(1000), true);
     await database.close();

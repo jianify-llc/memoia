@@ -1,13 +1,19 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { matchedRoutes } from "hono/route";
+import pg from "pg";
 import type { Runtime, RuntimeEnv } from "./runtime";
 import { closeRuntime } from "./runtime";
 import { ExpiredAppendInputs, SourceError } from "./errors";
-import { InactiveUserError, LeaseLostError } from "./db";
+import { databaseErrorSqlstate, InactiveUserError, LeaseLostError } from "./db";
 import { authenticate, allows, requiredScope, type Principal } from "./auth";
 import * as management from "./management";
 import * as retrieval from "./retrieval";
 import { parseImportMetadata } from "./canonical";
 import { listUsageEvents } from "./usage";
+import {
+  diagnose, emitStructuredLog, observedHttpMethod, safeProjectId, safeUsageValue, safeUuid,
+  type SpanAttributes, type SpanHandle,
+} from "./telemetry";
 // Generated from the checked-in OpenAPI contract, shared with the SDK.
 // @ts-ignore standalone generated JavaScript
 import * as generated from "../../../sdks/typescript/src/generated/validators.js";
@@ -16,8 +22,20 @@ const factApi = () => import("./facts");
 const maintenanceApi = () => import("./maintenance");
 
 type Env = {
-  Bindings: RuntimeEnv;
-  Variables: { runtime: Runtime; principal: Principal; requestBody: string };
+  Bindings: RuntimeEnv & { httpSpan?: SpanHandle };
+  Variables: {
+    runtime: Runtime;
+    principal: Principal;
+    requestBody: string;
+    requestObservation: {
+      serverId: string;
+      upstreamId?: string;
+      query: SpanAttributes;
+      userId?: string;
+      operationId?: string;
+      errorCode?: string;
+    };
+  };
 };
 type C = any;
 type Validator = (value: unknown) => boolean;
@@ -35,11 +53,12 @@ function check(name: string, value: unknown): any {
   if (!validator || !validator(value)) invalid();
   return value;
 }
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function pathUuid(c: C, name: string): string {
-  const value = c.req.param(name);
-  if (!uuid.test(value)) invalid();
-  return value.toLowerCase();
+  const value = safeUuid(c.req.param(name)) ?? invalid();
+  const observation = c.get("requestObservation");
+  if (name === "user_id") observation.userId = value;
+  if (name === "operation_id") observation.operationId = value;
+  return value;
 }
 function scope(c: C) {
   return {
@@ -136,67 +155,130 @@ function page(c: C, defaults: Record<string, number>): Record<string, number> {
     )
       invalid();
     out[key] = n;
+    if (raw !== undefined) c.get("requestObservation").query[key] = safeUsageValue(n);
   }
   return out;
 }
+function queryIdentifier(c: C, key: "blob_id" | "source_id" | "idempotency_key", value: string) {
+  const query = c.get("requestObservation").query;
+  const id = safeUuid(value);
+  if (id) query[key] = id;
+  else query[`has_${key}`] = true;
+  return value;
+}
 function receipt(c: C, result: any) {
+  const id = diagnose(() => safeUuid(result.operation_id ?? result.id));
+  if (id) c.get("requestObservation").operationId = id;
   return c.json(
     result,
     ["processing", "staged"].includes(result.status) ? 202 : 200,
   );
 }
 
+function errorResponse(error: Error, c: Context<Env>) {
+  let detail: { code: string; message: string; retryable: boolean; append_operation_ids?: string[] };
+  let status: number;
+  if (error instanceof SourceError) {
+    detail = {
+      code: error.code,
+      message: error.message,
+      retryable: error.retryable,
+      ...(error instanceof ExpiredAppendInputs && {
+        append_operation_ids: error.appendOperationIds,
+      }),
+    };
+    status = error.status;
+  } else if (error instanceof LeaseLostError) {
+    detail = { code: "lease_lost", message: "User memory is being modified", retryable: true };
+    status = 409;
+  } else if (error instanceof InactiveUserError) {
+    detail = { code: "user_not_found", message: "User not found", retryable: false };
+    status = 404;
+  } else {
+    detail = { code: "internal_error", message: "Service unavailable", retryable: true };
+    status = 500;
+  }
+  c.get("requestObservation").errorCode = detail.code;
+  return c.json({ detail }, status as any);
+}
+
+function responseRequestId(c: Context<Env>, route: string): string {
+  const { serverId, upstreamId } = c.get("requestObservation");
+  const status = c.res.status;
+  if (c.get("principal") && c.req.method !== "OPTIONS" && route !== "unknown" && status !== 401 && status !== 403)
+    return upstreamId ?? serverId;
+  return serverId;
+}
+
+function observeResponse(c: Context<Env>, route: string, requestId: string, startedAt: number | undefined) {
+  const observation = c.get("requestObservation");
+  const status = c.res.status;
+  const outcome = status >= 500 ? "http_error" : status >= 400 ? "rejected" : "ok";
+  const errorCode = observation.errorCode ??
+    (status === 404 ? "not_found" : status >= 400 ? `http_${status}` : undefined);
+  const projectId = safeProjectId(c.get("principal")?.projectId);
+  const span = c.env?.httpSpan;
+  diagnose(() => span?.setAttributes({
+    "http.route": route,
+    "http.response.status_code": status,
+    "memoia.request_id": requestId,
+    "memoia.project_id": projectId,
+    "memoia.user_id": observation.userId,
+    "memoia.operation_id": observation.operationId,
+    "error.code": errorCode,
+    outcome,
+    ...observation.query,
+  }));
+
+  const error = c.error;
+  const conflict = status === 409 && (error instanceof SourceError || error instanceof LeaseLostError);
+  if (status < 500 && status !== 408 && status !== 429 && !conflict) return;
+  const errorName = error instanceof pg.DatabaseError ? "DatabaseError"
+    : error instanceof SourceError ? "SourceError"
+    : error instanceof LeaseLostError ? "LeaseLostError"
+    : error instanceof TypeError ? "TypeError"
+    : error ? "Error" : null;
+  emitStructuredLog({
+    event: "http_request_error",
+    request_id: requestId,
+    trace_id: span?.ids.trace_id ?? null,
+    span_id: span?.ids.span_id ?? null,
+    method: observedHttpMethod(c.req.method),
+    route,
+    http_status: status,
+    outcome,
+    error_code: errorCode,
+    error_name: errorName,
+    sqlstate: databaseErrorSqlstate(error),
+    duration_ms: startedAt === undefined ? null : Math.max(0, Math.round(performance.now() - startedAt)),
+    project_id: projectId,
+    user_id: observation.userId,
+    operation_id: observation.operationId,
+    ...observation.query,
+  }, status >= 500 ? "error" : "warn");
+}
+
 export function createApp(
   createRuntime: (env: RuntimeEnv, signal?: AbortSignal) => Runtime,
 ) {
   const app = new Hono<Env>();
-  app.onError((error, c) => {
-    if (error instanceof SourceError)
-      return c.json(
-        {
-          detail: {
-            code: error.code,
-            message: error.message,
-            retryable: error.retryable,
-            ...(error instanceof ExpiredAppendInputs && {
-              append_operation_ids: error.appendOperationIds,
-            }),
-          },
-        },
-        error.status as any,
-      );
-    if (error instanceof LeaseLostError)
-      return c.json(
-        {
-          detail: {
-            code: "lease_lost",
-            message: "User memory is being modified",
-            retryable: true,
-          },
-        },
-        409,
-      );
-    if (error instanceof InactiveUserError)
-      return c.json(
-        {
-          detail: {
-            code: "user_not_found",
-            message: "User not found",
-            retryable: false,
-          },
-        },
-        404,
-      );
-    return c.json(
-      {
-        detail: {
-          code: "internal_error",
-          message: "Service unavailable",
-          retryable: true,
-        },
-      },
-      500,
-    );
+  app.onError(errorResponse);
+  app.use(async (c, next) => {
+    const startedAt = diagnose(() => performance.now());
+    c.set("requestObservation", { serverId: crypto.randomUUID(), query: {} });
+    try {
+      await next();
+    } catch (error) {
+      // Hono sends Error instances to onError and rethrows other thrown values.
+      c.error = error instanceof Error ? error : new Error();
+      c.res = errorResponse(c.error, c);
+    }
+    const route = diagnose(() => matchedRoutes(c).find(
+      ({ method, path }) => method !== "ALL" && !path.includes("*"),
+    )?.path) ?? "unknown";
+    const requestId = responseRequestId(c, route);
+    c.header("X-Request-Id", requestId);
+    diagnose(() => observeResponse(c, route, requestId, startedAt));
   });
   app.use("/api/*", async (c, next) => {
     const runtime = createRuntime(c.env, c.req.raw.signal);
@@ -223,6 +305,11 @@ export function createApp(
         );
         if (!principal)
           throw new SourceError("unauthorized", "Unauthorized", 401, false);
+        c.set("principal", principal);
+        c.get("requestObservation").upstreamId = diagnose(() => {
+          const id = c.req.header("X-Request-Id");
+          return id && /^[A-Za-z0-9._:-]{1,64}$/.test(id) ? id : undefined;
+        });
         if (!allows(principal, requiredScope(c.req.method, c.req.path)))
           throw new SourceError(
             "scope_required",
@@ -240,7 +327,6 @@ export function createApp(
             503,
             true,
           );
-        c.set("principal", principal);
       }
       if (
         ["POST", "PUT", "PATCH", "DELETE"].includes(c.req.method) &&
@@ -381,18 +467,22 @@ export function createApp(
   );
   app.get("/api/users", async (c) => {
     const p = page(c, { limit: 10, offset: 0 });
-    const search = c.req.query("search") ?? "";
+    const search = c.req.query("search");
     const orderBy = c.req.query("order_by") ?? "updated_at";
     const desc = c.req.query("order_desc") ?? "true";
+    const query = c.get("requestObservation").query;
+    query.has_search = search !== undefined;
     if (
-      search.length > 256 ||
+      (search?.length ?? 0) > 256 ||
       !["updated_at", "profile_count", "event_count"].includes(orderBy) ||
       !["true", "false"].includes(desc)
     )
       invalid();
+    query.order_by = orderBy;
+    query.order_desc = desc === "true";
     return c.json(
       await management.listUsers(runtime(c).db, principal(c).projectId, {
-        search,
+        search: search ?? "",
         orderBy: orderBy as any,
         descending: desc === "true",
         limit: p.limit,
@@ -419,7 +509,7 @@ export function createApp(
       runtime(c), scope(c), blobId, body(c, "FactFlushInput"),
     ));
   app.post("/api/users/:user_id/blobs/flush", (c) =>
-    flushFactBlob(c, check("FactFlushQuery", c.req.query()).blob_id),
+    flushFactBlob(c, queryIdentifier(c, "blob_id", check("FactFlushQuery", c.req.query()).blob_id)),
   );
   app.post("/api/users/:user_id/blobs/:blob_id/flush", (c) =>
     flushFactBlob(c, c.req.param("blob_id")),
@@ -432,10 +522,14 @@ export function createApp(
       ).listOperations(runtime(c), scope(c), p.limit, p.offset),
     });
   });
-  const operationByKey = async (c: C, key: string) =>
-    c.json(await (await factApi()).getOperation(runtime(c), scope(c), { key }));
+  const operationByKey = async (c: C, key: string) => {
+    const result = await (await factApi()).getOperation(runtime(c), scope(c), { key });
+    const id = safeUuid(result.operation_id);
+    if (id) c.get("requestObservation").operationId = id;
+    return c.json(result);
+  };
   app.get("/api/users/:user_id/operations/by-key", (c) =>
-    operationByKey(c, check("OperationKeyQuery", c.req.query()).idempotency_key),
+    operationByKey(c, queryIdentifier(c, "idempotency_key", check("OperationKeyQuery", c.req.query()).idempotency_key)),
   );
   app.get("/api/users/:user_id/operations/by-key/:key", (c) =>
     operationByKey(c, c.req.param("key")),
@@ -494,7 +588,8 @@ export function createApp(
       evidenceOffset: p.evidence_offset,
     }));
   };
-  const sourceQueryId = (c: C) => check("SourceIdQuery", { source_id: c.req.query("source_id") }).source_id;
+  const sourceQueryId = (c: C) => queryIdentifier(c, "source_id",
+    check("SourceIdQuery", { source_id: c.req.query("source_id") }).source_id);
   app.get("/api/users/:user_id/sources/detail/by-id", (c) => sourceDetail(c, sourceQueryId(c)));
   app.get("/api/users/:user_id/sources/:source_id", (c) => sourceDetail(c, c.req.param("source_id")));
   const removeMessages = async (c: C, sourceId: string) =>
@@ -504,7 +599,7 @@ export function createApp(
   const blobDetail = async (c: C, blobId: string) =>
     c.json(await (await factApi()).getBlob(runtime(c), scope(c), blobId));
   app.get("/api/users/:user_id/blobs/detail/by-id", (c) =>
-    blobDetail(c, check("BlobIdQuery", c.req.query()).blob_id));
+    blobDetail(c, queryIdentifier(c, "blob_id", check("BlobIdQuery", c.req.query()).blob_id)));
   app.get("/api/users/:user_id/blobs/:blob_id", (c) => blobDetail(c, c.req.param("blob_id")));
   app.put("/api/users/:user_id/facts/:fact_id", async (c) =>
     receipt(
@@ -669,6 +764,8 @@ export function createApp(
     const date = c.req.query("date");
     const userId = c.req.query("user_id");
     const cursor = c.req.query("cursor");
+    const query = c.get("requestObservation").query;
+    query.has_cursor = cursor !== undefined;
     check("UsageEventsQuery", { date, limit, user_id: userId, cursor });
     const [time, id, extra] = cursor?.split("/") ?? [];
     if (
@@ -676,12 +773,14 @@ export function createApp(
       (!time ||
         !id ||
         extra !== undefined ||
-        !uuid.test(id) ||
+        !safeUuid(id) ||
         !Number.isFinite(Date.parse(time)) ||
         new Date(time).toISOString() !== time ||
         !time.startsWith(`${date}T`))
     )
       invalid();
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(date)) query.date = date;
+    query.query_user_id = safeUuid(userId);
     return c.json(
       await listUsageEvents(
         runtime(c),

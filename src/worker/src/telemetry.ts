@@ -97,6 +97,20 @@ export const safeUsageValue = (value: unknown) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 export const safeHttpStatus = (value: unknown) =>
   typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599 ? value : null;
+export const observedHttpMethod = (method: string) =>
+  ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"].includes(method) ? method : "other";
+export const safeUuid = (value: unknown) =>
+  typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase() : null;
+export function safeProjectId(value: unknown) {
+  if (typeof value !== "string" || value.length > 64) return null;
+  const slug = cleanSingleLine(value, 64);
+  return slug && /^(?:__root__|[a-zA-Z0-9][a-zA-Z0-9_-]*)$/.test(slug) ? slug : null;
+}
+export function postgresSqlstate(error: unknown) {
+  const code = error instanceof pg.DatabaseError ? error.code : undefined;
+  return typeof code === "string" && /^[0-9A-Z]{5}$/.test(code) ? code : null;
+}
 
 function parseContentLength(
   header: string | null | undefined,
@@ -199,7 +213,12 @@ const SPAN_PATHS: Record<string, string> = {
   input_tokens_details: "usage.input_tokens_details",
   output_tokens_details: "usage.output_tokens_details",
   usage_extra: "usage",
+  "http.route": "http.route",
   "http.response.status_code": "http.response.status_code",
+  "memoia.request_id": "memoia.request_id",
+  "memoia.project_id": "memoia.project_id",
+  "memoia.user_id": "memoia.user_id",
+  "memoia.operation_id": "memoia.operation_id",
   "db.response.status_code": "db.response.status_code",
   "error.code": "error.code",
 };
@@ -402,6 +421,8 @@ export async function inSpan<T>(
           if (value.status >= 500) {
             handle.setStatus({ code: "error" });
             snapshot.outcome ??= "http_error";
+          } else if (value.status >= 400) {
+            snapshot.outcome ??= "rejected";
           }
         }
         snapshot.outcome ??= "ok";
@@ -419,9 +440,8 @@ export async function inSpan<T>(
               retry_after_ms: parseRetryAfterMs(error.headers),
             });
           }
-          if ((name === "memoia.db.acquire" || name === "memoia.db.query") &&
-            error instanceof pg.DatabaseError && error.code && /^[0-9A-Z]{5}$/.test(error.code)) {
-            snapshot["db.response.status_code"] = error.code;
+          if (name === "memoia.db.acquire" || name === "memoia.db.query") {
+            snapshot["db.response.status_code"] = postgresSqlstate(error);
           }
         });
         snapshot.outcome ??= error instanceof APIError ? "http_error" : "error";

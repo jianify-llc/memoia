@@ -6,6 +6,33 @@ import { verifyArtifact } from './artifact.js';
 
 const worker = resolve(import.meta.dirname, '../src/worker');
 const wrangler = resolve(worker, 'node_modules/.bin/wrangler');
+function observabilityFields(observability: any) {
+  return {
+    enabled: observability?.enabled,
+    head_sampling_rate: observability?.head_sampling_rate,
+    redact_query_string: observability?.redact_query_string,
+    'issues.enabled': observability?.issues?.enabled,
+    'logs.enabled': observability?.logs?.enabled,
+    'logs.head_sampling_rate': observability?.logs?.head_sampling_rate,
+    'logs.persist': observability?.logs?.persist,
+    'logs.invocation_logs': observability?.logs?.invocation_logs,
+    'traces.enabled': observability?.traces?.enabled,
+    'traces.head_sampling_rate': observability?.traces?.head_sampling_rate,
+    'traces.persist': observability?.traces?.persist,
+  };
+}
+function expectedObservability(config: any, selected: any, stage: string) {
+  // Wrangler replaces the block as a whole when the environment defines it.
+  const fields = observabilityFields(selected.observability ?? config.observability);
+  for (const [field, value] of Object.entries(fields)) {
+    const valid = field === 'enabled' ? value === true
+      : field.endsWith('head_sampling_rate') ? Number.isFinite(value)
+      : typeof value === 'boolean';
+    if (!valid) throw new Error(`Missing or invalid observability.${field} in ${stage} configuration`);
+  }
+  if (stage === 'online' && fields.redact_query_string !== true) throw new Error('Online requires observability.redact_query_string=true');
+  return fields;
+}
 function consumerOwner(consumer: {script?: unknown, script_name?: unknown}): string {
   if (consumer.script !== undefined && consumer.script_name !== undefined && consumer.script !== consumer.script_name) throw new Error('Queue consumer owner fields conflict');
   const owner = consumer.script ?? consumer.script_name;
@@ -33,6 +60,7 @@ export async function release(options: {args?: string[], configPath?: string, ap
   const selected = config.env?.[stage];
   const expected = stage === 'test' ? 'luvel-memoia-test' : 'memoia-online';
   if (selected?.name !== expected) throw new Error('Missing or incorrect environment Worker identity');
+  const observability = action === 'deploy' ? expectedObservability(config, selected, stage) : undefined;
   const checkTestRouting = action === 'deploy' && stage === 'test';
   const relay = selected.vpc_services?.[0];
   if (checkTestRouting && (
@@ -174,10 +202,45 @@ export async function release(options: {args?: string[], configPath?: string, ap
   }
   else await checkVersionBindings(expectedVersion);
   const args = action === 'deploy' ? ['versions','deploy',`${expectedVersion}@100`,'--env',stage,'--yes'] : ['rollback',expectedVersion,'--env',stage,'--yes'];
-  await run([...args,...(options.configPath ? ['--config',options.configPath] : [])],env);
-  const deployments = await get(`${workerPath}/deployments`);
+  let deploymentError: unknown;
+  try {
+    await run([...args,...(options.configPath ? ['--config',options.configPath] : [])],env);
+  } catch (error) {
+    if (!observability) throw error;
+    // Wrangler can activate traffic before it fails to synchronize script settings.
+    deploymentError = error;
+  }
+  let deployments;
+  try {
+    deployments = await get(`${workerPath}/deployments`);
+  } catch (error) {
+    if (!observability) throw error;
+    const cause = deploymentError === undefined ? error : new AggregateError([deploymentError, error]);
+    throw new Error(
+      `Could not read back deployments. Candidate Worker version ${expectedVersion}. Active Worker version is unverified. ` +
+      `Check the active version with GET ${workerPath}/deployments first. Then GET ${workerPath}/script-settings, ` +
+      `compare the non-versioned observability settings with the intended configuration for that active version, ` +
+      `and restore settings if needed and read them back.`,
+      {cause},
+    );
+  }
   const versions = deployments.deployments?.[0]?.versions;
-  if (!Array.isArray(versions) || versions.length !== 1 || versions[0].version_id !== expectedVersion || versions[0].percentage !== 100) throw new Error('Active version differs or is unknown; inspect remote state');
+  if (!Array.isArray(versions) || versions.length !== 1 || versions[0].version_id !== expectedVersion || versions[0].percentage !== 100) throw new Error('Active version differs or is unknown; inspect remote state', {cause:deploymentError});
+  if (observability) {
+    const context = `Active Worker version ${expectedVersion}. Cloudflare script-settings are non-versioned. Rolling back the Worker version alone will not restore script-settings. Explicitly repair the script settings and read them back again.`;
+    let settings;
+    try {
+      settings = await get(`${workerPath}/script-settings`);
+    } catch (error) {
+      throw new Error(`Could not read back script-settings observability (expected ${JSON.stringify(observability)}, actual unavailable). ${context}`, {cause:error});
+    }
+    const actual = observabilityFields(settings.observability);
+    const differences = (Object.keys(observability) as (keyof typeof observability)[])
+      .filter(field => actual[field] !== observability[field])
+      .map(field => `observability.${field} (expected ${observability[field]}, actual ${JSON.stringify(actual[field]) ?? 'missing'})`);
+    if (differences.length) throw new Error(`script-settings readback mismatch: ${differences.join(', ')}. ${context}`);
+  }
+  if (deploymentError) throw new Error(`Wrangler failed after activating Worker version ${expectedVersion}; script-settings readback matched. Inspect remote state.`, {cause:deploymentError});
   await checkVersionBindings(expectedVersion);
   const after = await get(`${workerPath}/subdomain`);
   if (after.enabled !== false || after.previews_enabled !== false) throw new Error('Public entry protection changed or could not be verified; inspect remote state');

@@ -5,6 +5,11 @@ import { createApp } from "../src/http.js";
 import { MemoiaClient } from "../../../sdks/typescript/src/client.js";
 import { serve } from "@hono/node-server";
 import type { Runtime } from "../src/runtime.js";
+import worker from "../src/index.js";
+import pg from "pg";
+import { Database, DatabaseUnavailableError, InactiveUserError, LeaseLostError } from "../src/db.js";
+import { SourceError } from "../src/errors.js";
+import { pythonHash } from "../src/canonical.js";
 
 const user = "12345678-1234-1234-1234-123456789abc";
 const append = "abcdefab-cdef-abcd-efab-cdefabcdefab";
@@ -134,4 +139,268 @@ test("query identifiers reach the scoped handlers intact through Node HTTP", asy
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+});
+
+const traceId = "0123456789abcdef0123456789abcdef";
+const spanId = "1234567890abcdef";
+const rootToken = "synthetic-root-bearer-canary";
+const projectToken = "sk-project_slug-secret";
+const env = {
+  ACCESS_TOKEN: rootToken,
+  OPENAI_API_KEY: "unused",
+  MAINTENANCE_ENABLED: "true",
+  HYPERDRIVE: { connectionString: "postgres://unused" },
+};
+
+function captureTracing() {
+  const spans: Array<{ name: string; attributes: Record<string, unknown> }> = [];
+  const tracing = {
+    enterSpan<T>(name: string, work: (span: unknown) => T): T {
+      const attributes = {};
+      spans.push({ name, attributes });
+      return work({ spanContext: () => ({ traceId, spanId }), setAttributes: (fields: object) => Object.assign(attributes, fields), setStatus() {} });
+    },
+  };
+  return { spans, ctx: { tracing } as unknown as ExecutionContext };
+}
+
+test("Worker HTTP correlates safe fields, preserves responses and isolates telemetry failures", async (t) => {
+  const logs: Array<{ level: string; raw: string }> = [];
+  for (const level of ["info", "warn", "error"] as const)
+    t.mock.method(console, level, (raw: string) => logs.push({ level, raw }));
+  const { spans, ctx } = captureTracing();
+  const pgError = new pg.DatabaseError("pg-message-canary", 0, "error");
+  Object.assign(pgError, { code: "XX123", detail: "pg-detail-canary", hint: "pg-hint-canary", stack: "pg-stack-canary" });
+  const appendInput = {
+    idempotency_key: "stage-canary", source_id: "fixture-source", metadata: {},
+    messages: [{ message_id: "m1", role: "user", content: "synthetic", occurred_at: "2026-01-01T12:00:00Z" }],
+  };
+  const requestHash = await pythonHash({ kind: "append", request: appendInput });
+  const readToken = "mka_123456781234123412341234567890ab_read-fixture";
+  const tokenHash = Array.from(new Uint8Array(await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(readToken),
+  )), (n) => n.toString(16).padStart(2, "0")).join("");
+  let failure: Error | undefined;
+  let queries = 0;
+  t.mock.method(Database.prototype, "query", async (sql: string, params?: unknown[]) => {
+    queries++;
+    if (sql.includes("SELECT project_id,project_secret"))
+      return { rows: [{ project_id: "project_slug", project_secret: projectToken }] };
+    if (sql.includes("project_api_keys"))
+      return { rows: [{ project_id: "project_slug", scopes: ["read"], token_hash: tokenHash }] };
+    if (sql.includes("request_hash FROM memoia.memory_operations"))
+      return { rows: [{ id: append, kind: "append", status: "staged", request_hash: requestHash }] };
+    if (sql.includes("o.idempotency_key=$3") && params?.[2] === appendInput.idempotency_key)
+      return { rows: [{ id: append, kind: "append", status: "staged", source_id: appendInput.source_id, external_id: "fixture-blob", result: null, error: null }] };
+    if (failure) throw failure;
+    return { rows: [], rowCount: 0 };
+  });
+  const upstreamId = "Luvel:123_abc.0";
+  const serverId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const observedResponse = (response: Response) => {
+    const attrs = spans.at(-1)?.attributes;
+    assert.ok(attrs);
+    assert.equal(spans.at(-1)?.name, "memoia.http");
+    assert.equal(attrs["memoia.request_id"], response.headers.get("X-Request-Id"));
+    assert.equal(attrs["http.response.status_code"], response.status);
+    return { response, attrs };
+  };
+  const request = async (path: string, token?: string, id = upstreamId, method = "GET", body?: string) => {
+    const response = await worker.fetch(new Request(`https://fixture.example${path}`, {
+      method, body, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), "X-Request-Id": id },
+    }), env, ctx);
+    return observedResponse(response);
+  };
+  const root = await request("/api/project/identity", rootToken);
+  assert.equal(root.response.status, 200);
+  assert.deepEqual(await root.response.json(), { project_id: "__root__" });
+  assert.equal(root.attrs["memoia.project_id"], "__root__");
+  assert.equal(root.attrs["memoia.request_id"], upstreamId);
+  assert.equal(root.attrs.outcome, "ok");
+  const project = await request("/api/project/identity", projectToken);
+  assert.equal(project.attrs["memoia.project_id"], "project_slug");
+  const brokenHeader = new Request("https://fixture.example/api/project/identity", {
+    headers: { Authorization: `Bearer ${rootToken}`, "X-Request-Id": upstreamId },
+  });
+  const readHeader = brokenHeader.headers.get.bind(brokenHeader.headers);
+  t.mock.method(brokenHeader.headers, "get", (name: string) => {
+    if (name.toLowerCase() === "x-request-id") throw new Error("request ID header unavailable");
+    return readHeader(name);
+  });
+  const fallback = observedResponse(await worker.fetch(brokenHeader, env, ctx));
+  assert.equal(fallback.response.status, 200);
+  assert.deepEqual(await fallback.response.json(), { project_id: "__root__" });
+  assert.match(String(fallback.attrs["memoia.request_id"]), serverId);
+  for (const id of ["upstream value", "a".repeat(65)]) {
+    const invalid = await request("/api/project/identity", projectToken, id);
+    assert.match(String(invalid.attrs["memoia.request_id"]), serverId);
+  }
+  const health = await request("/api/healthcheck", projectToken);
+  assert.equal(health.response.status, 200);
+  assert.match(String(health.attrs["memoia.request_id"]), serverId);
+  const head = await request("/api/project/identity", projectToken, upstreamId, "HEAD");
+  assert.equal(head.response.status, 200);
+  assert.equal(head.attrs.method, "HEAD");
+  assert.equal(head.attrs["http.route"], "/api/project/identity");
+  const userPath = `/api/users/${user}`;
+  const staged = await request(`${userPath}/blobs`, projectToken, upstreamId, "POST", JSON.stringify(appendInput));
+  assert.equal(staged.response.status, 202);
+  assert.equal(staged.attrs["memoia.operation_id"], append);
+  assert.equal((await staged.response.json() as any).operation_id, append);
+  for (const path of [
+    `${userPath}/operations/by-key?idempotency_key=${appendInput.idempotency_key}`,
+    `${userPath}/operations/by-key/${appendInput.idempotency_key}`,
+  ]) {
+    const { response, attrs } = await request(path, projectToken);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      operation_id: append, kind: "append", status: "staged", source_id: appendInput.source_id,
+      blob_id: "fixture-blob", result: null, error: null, flush: null,
+    });
+    assert.equal(attrs["memoia.operation_id"], append);
+  }
+  for (const [path, token, method, status, code, route] of [
+    [userPath, "unauthorized-bearer-canary", "GET", 401, "unauthorized", "/api/users/:user_id"],
+    ["/api/users", readToken, "POST", 403, "scope_required", "/api/users"],
+    ["/api/projects/other_project/keys", projectToken, "GET", 403, "forbidden", "/api/projects/:project_id/keys"],
+    ["/api/project/identity", undefined, "OPTIONS", 401, "unauthorized", "unknown"],
+    ["/outside/path-canary", undefined, "GET", 404, "not_found", "unknown"],
+    ["/api/unmatched", projectToken, "GET", 404, "not_found", "unknown"],
+    ["/api/users/bad-user-canary", rootToken, "GET", 422, "invalid_request", "/api/users/:user_id"],
+  ] as const) {
+    const id = status === 401 || !token ? "anonymous-header-canary" : upstreamId;
+    const { response, attrs } = await request(path, token, id, method);
+    assert.equal(response.status, status);
+    assert.equal(attrs["http.route"], route);
+    assert.equal(attrs.outcome, "rejected");
+    assert.equal(attrs["error.code"], code);
+    assert.equal(attrs["memoia.user_id"], undefined);
+    if (status === 422) assert.equal(attrs["memoia.request_id"], upstreamId);
+    else assert.match(String(attrs["memoia.request_id"]), serverId);
+  }
+  assert.equal(logs.length, 0);
+
+  failure = pgError;
+  const search = await request("/api/users?search=email-canary%40example.com&limit=7&offset=0&order_by=event_count&order_desc=false&unknown=unknown-query-canary", projectToken);
+  assert.equal(search.response.status, 500);
+  assert.deepEqual(await search.response.json(), { detail: { code: "internal_error", message: "Service unavailable", retryable: true } });
+  assert.equal(search.attrs["error.code"], "internal_error");
+  assert.equal(search.attrs.outcome, "http_error");
+  assert.equal(search.attrs["memoia.request_id"], upstreamId);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0]?.level, "error");
+  assert.deepEqual({ ...JSON.parse(logs[0]!.raw), duration_ms: 0 }, {
+    event: "http_request_error", request_id: upstreamId, trace_id: traceId, span_id: spanId,
+    method: "GET", route: "/api/users", http_status: 500, outcome: "http_error", error_code: "internal_error",
+    error_name: "DatabaseError", sqlstate: "XX123", duration_ms: 0, project_id: "project_slug",
+    limit: 7, offset: 0, has_search: true, order_by: "event_count", order_desc: false,
+  });
+  for (const [path, key, route] of [
+    [`${userPath}/operations/by-key?idempotency_key=key-canary`, "has_idempotency_key", "/api/users/:user_id/operations/by-key"],
+    [`${userPath}/sources/detail/by-id?source_id=source-canary&message_offset=3&blob_offset=0&evidence_offset=2`, "has_source_id", "/api/users/:user_id/sources/detail/by-id"],
+    [`${userPath}/blobs/detail/by-id?blob_id=blob-canary`, "has_blob_id", "/api/users/:user_id/blobs/detail/by-id"],
+    [`/api/project/usage/events?date=2026-01-01&user_id=${user}&cursor=2026-01-01T00%3A00%3A00.000Z%2F${append}`, "has_cursor", "/api/project/usage/events"],
+  ] as const) {
+    const { response, attrs } = await request(path, projectToken);
+    assert.equal(response.status, 500);
+    assert.equal(attrs[key], true);
+    assert.equal(attrs["http.route"], route);
+    const log = JSON.parse(logs.at(-1)!.raw);
+    assert.equal(log[key], true);
+    if (key === "has_source_id") {
+      assert.equal(attrs.message_offset, 3);
+      assert.equal(attrs.blob_offset, 0);
+      assert.equal(attrs.evidence_offset, 2);
+    }
+    if (key === "has_cursor") {
+      assert.equal(log.date, "2026-01-01");
+      assert.equal(log.query_user_id, user);
+      assert.equal(log.cursor, undefined);
+    }
+  }
+  const op = await request(`${userPath}/operations/${append}`, projectToken);
+  assert.equal(op.attrs["memoia.operation_id"], append);
+  assert.equal(op.attrs["memoia.user_id"], user);
+  const blob = await request(`${userPath}/blobs/detail/by-id?blob_id=${append}`, projectToken);
+  assert.equal(blob.attrs.blob_id, append);
+  assert.equal(blob.attrs.has_blob_id, undefined);
+  const legacy = await request(`${userPath}/operations/by-key/legacy-path-canary`, projectToken);
+  assert.equal(legacy.attrs["http.route"], "/api/users/:user_id/operations/by-key/:key");
+  assert.doesNotMatch(JSON.stringify({ logs, spans }), /pg-(?:message|detail|hint|stack)-canary|email-canary|unknown-query-canary|(?:blob|source|key|path|bad-user)-canary|legacy-path-canary|bearer-canary|anonymous-header-canary|project_slug-secret|2026-01-01T00/);
+
+  failure = new DatabaseUnavailableError(Object.assign(pgError, { code: "53300" }));
+  assert.equal((await request(userPath, rootToken)).response.status, 503);
+  assert.equal(JSON.parse(logs.at(-1)!.raw).sqlstate, "53300");
+  for (const [err, code, status] of [
+    [new LeaseLostError(), "lease_lost", 409],
+    [new SourceError("write_conflict", "conflict", 409), "write_conflict", 409],
+    [new SourceError("rate_limited", "limited", 429), "rate_limited", 429],
+    [new SourceError("request_timeout", "timeout", 408), "request_timeout", 408],
+  ] as const) {
+    failure = err;
+    const before: number = logs.length;
+    const { response, attrs } = await request(userPath, rootToken);
+    assert.equal(response.status, status);
+    assert.equal(attrs.outcome, "rejected");
+    assert.equal(attrs["error.code"], code);
+    assert.equal(attrs["memoia.request_id"], upstreamId);
+    assert.equal(logs.length, before + 1);
+    assert.equal(logs.at(-1)?.level, "warn");
+    const log = JSON.parse(logs.at(-1)!.raw);
+    assert.equal(log.error_code, code);
+    assert.equal(log.request_id, attrs["memoia.request_id"]);
+  }
+
+  t.mock.method(console, "warn", () => { throw new Error("log annotation broken"); });
+  const brokenContext = { tracing: { enterSpan(_name: string, work: (span: unknown) => unknown) {
+    return work({ spanContext() { throw new Error("context unavailable"); }, setAttributes() { throw new Error("span annotation broken"); } });
+  } } } as unknown as ExecutionContext;
+  const before = queries;
+  const response = await worker.fetch(new Request(`https://fixture.example${userPath}`, {
+    headers: { Authorization: `Bearer ${rootToken}`, "X-Request-Id": upstreamId },
+  }), env, brokenContext);
+  assert.equal(response.status, 408);
+  assert.equal(response.headers.get("X-Request-Id"), upstreamId);
+  assert.equal((await response.json() as any).detail.code, "request_timeout");
+  assert.equal(queries, before + 1);
+});
+
+test("Worker Queue warns immediately before retry and skips forgotten ACK", async (t) => {
+  const warnings: string[] = [];
+  const seen: string[] = [];
+  t.mock.method(console, "warn", (raw: string) => { warnings.push(raw); seen.push("warn"); });
+  t.mock.method(console, "info", () => {});
+  const { ctx } = captureTracing();
+  const pgError = new pg.DatabaseError("pg-queue-canary", 0, "error");
+  Object.assign(pgError, { code: "40001", detail: "pg-detail-canary" });
+  let failure: Error = pgError;
+  t.mock.method(Database.prototype, "query", async (sql: string) => {
+    if (sql.includes("FROM memoia.memory_user_tombstones")) return { rows: [{}], rowCount: 1 };
+    throw failure;
+  });
+  const run = (body: object, attempts: number) => worker.queue({ messages: [{
+    body, attempts, ack() { seen.push("ack"); },
+    retry(options: unknown) { assert.deepEqual(options, { delaySeconds: 60 }); seen.push("retry"); },
+  }] } as unknown as Parameters<typeof worker.queue>[0], env, ctx);
+  const wakeup = { kind: "user", user_id: user, project_id: "project_slug" };
+  await run(wakeup, 3);
+  assert.deepEqual(seen.splice(0), ["warn", "retry"]);
+  assert.deepEqual(JSON.parse(warnings[0]!), {
+    event: "queue_message_retry", outcome: "retry", kind: "user", attempt: 3,
+    project_id: "project_slug", user_id: user, operation_id: null, error_code: "internal_error",
+    sqlstate: "40001", trace_id: traceId, span_id: spanId,
+  });
+  failure = new SourceError("database_unavailable", "queue-source-canary", 503);
+  await run({ ...wakeup, kind: "flush", operation_id: append }, 0);
+  assert.deepEqual(seen.splice(0), ["warn", "retry"]);
+  const log = JSON.parse(warnings[1]!);
+  assert.equal(log.operation_id, append);
+  assert.equal(log.attempt, null);
+  assert.equal(log.error_code, "database_unavailable");
+  assert.doesNotMatch(warnings.join("\n"), /canary/);
+
+  failure = new InactiveUserError();
+  await run(wakeup, 4);
+  assert.deepEqual(seen, ["ack"]);
+  assert.equal(warnings.length, 2);
 });

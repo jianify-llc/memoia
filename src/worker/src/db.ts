@@ -2,6 +2,7 @@ import pg from "pg";
 import type { QueryResult, QueryResultRow } from "pg";
 import { SourceError } from "./errors.js";
 import { inSpan } from "./observability.js";
+import { diagnose, postgresSqlstate } from "./telemetry.js";
 
 export function isDatabaseTransportError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
@@ -42,14 +43,21 @@ function isConnectionLimit(error: unknown): boolean {
 }
 
 export class DatabaseUnavailableError extends SourceError {
-  constructor() {
+  readonly sqlstate: string | null;
+
+  constructor(error?: unknown) {
     super(
       "database_unavailable",
       "Database temporarily unavailable",
       503,
       true,
     );
+    this.sqlstate = diagnose(() => postgresSqlstate(error)) ?? null;
   }
+}
+
+export function databaseErrorSqlstate(error: unknown) {
+  return error instanceof DatabaseUnavailableError ? error.sqlstate : postgresSqlstate(error);
 }
 
 export interface Sql {
@@ -164,7 +172,7 @@ export class Database {
       );
     } catch (error) {
       if (isConnectionLimit(error) || isDatabaseTransportError(error))
-        throw new DatabaseUnavailableError();
+        throw new DatabaseUnavailableError(error);
       throw error;
     }
     let released = false;
@@ -204,7 +212,7 @@ export class Database {
           isDatabaseTransportError(error)
         ) {
           destroy();
-          throw new DatabaseUnavailableError();
+          throw new DatabaseUnavailableError(error);
         }
         throw error;
       }

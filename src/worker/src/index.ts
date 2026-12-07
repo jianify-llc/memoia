@@ -8,25 +8,24 @@ import {
 import { consume, reconcile } from "./maintenance.js";
 import { purgeExpiredInputs } from "./facts.js";
 import { inSpan } from "./observability.js";
-import { withInvocationLogBudget } from "./telemetry.js";
-import { InactiveUserError, purgeExpiredUsage } from "./db.js";
+import {
+  diagnose, emitStructuredLog, observedHttpMethod, read, safeProjectId, safeUsageValue, safeUuid,
+  withInvocationLogBudget, type SpanHandle,
+} from "./telemetry.js";
+import { databaseErrorSqlstate, InactiveUserError, purgeExpiredUsage } from "./db.js";
+import { SourceError } from "./errors.js";
 
 const app = createApp(createCloudflareRuntime);
 export default {
   fetch: withInvocationLogBudget((request: Request, env: CloudflareRuntimeEnv, ctx: ExecutionContext) => {
-    const scopedEnv = Object.assign(Object.create(env), {
-      tracing: ctx.tracing,
-      waitUntil: (work: Promise<void>) => ctx.waitUntil(work),
-    });
-    const method = ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(
-      request.method,
-    )
-      ? request.method
-      : "other";
-    return inSpan(ctx.tracing, "memoia.http", { method }, async () => {
-      const response = await app.fetch(request, scopedEnv, ctx);
-      return response;
-    });
+    const tracing = diagnose(() => ctx.tracing);
+    return inSpan(tracing, "memoia.http", { method: observedHttpMethod(request.method) }, async (httpSpan) =>
+      app.fetch(request, Object.assign(Object.create(env), {
+        tracing,
+        waitUntil: (work: Promise<void>) => ctx.waitUntil(work),
+        httpSpan,
+      }), ctx),
+    );
   }),
   queue: withInvocationLogBudget(async (
     batch: MessageBatch<Wakeup>,
@@ -36,18 +35,21 @@ export default {
     for (const message of batch.messages) {
       const runtime = createCloudflareRuntime(
         Object.assign(Object.create(env), {
-          tracing: ctx?.tracing,
+          tracing: diagnose(() => ctx?.tracing),
           waitUntil: ctx ? (work: Promise<void>) => ctx.waitUntil(work) : undefined,
         }),
       );
+      let kind = "unknown";
+      let spanIds: SpanHandle["ids"] | undefined;
       try {
-        const kind =
+        kind =
           ["user", "flush", "fact_flush"].includes(message.body.kind)
             ? message.body.kind
             : "unknown";
-        await inSpan(runtime.tracing, "memoia.queue", { kind }, () =>
-          consume(runtime, message.body),
-        );
+        await inSpan(runtime.tracing, "memoia.queue", { kind }, (span) => {
+          spanIds = span?.ids;
+          return consume(runtime, message.body);
+        });
         message.ack();
       } catch (error) {
         let forgotten = false;
@@ -75,6 +77,22 @@ export default {
           message.ack();
           continue;
         }
+        diagnose(() => {
+          const attempt = safeUsageValue(message.attempts);
+          emitStructuredLog({
+            event: "queue_message_retry",
+            outcome: "retry",
+            kind,
+            attempt: attempt || null,
+            project_id: safeProjectId(message.body?.project_id),
+            user_id: safeUuid(message.body?.user_id),
+            operation_id: safeUuid(read(message.body, "operation_id")),
+            error_code: error instanceof SourceError ? error.code : "internal_error",
+            sqlstate: databaseErrorSqlstate(error),
+            trace_id: spanIds?.trace_id ?? null,
+            span_id: spanIds?.span_id ?? null,
+          }, "warn");
+        });
         message.retry({ delaySeconds: 60 });
       } finally {
         await closeRuntime(runtime);

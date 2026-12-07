@@ -2,9 +2,52 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import pg from "pg";
+
+function workerModules(directory: string) {
+  return [
+    { type: "ESModule" as const, path: path.join(directory, "index.js") },
+    ...readdirSync(directory)
+      .filter((f) => f.endsWith(".md") && f !== "README.md")
+      .map((f) => ({ type: "Text" as const, path: path.join(directory, f) })),
+  ];
+}
+
+test("built Worker sets request IDs without contacting a database", async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "memoia-worker-http-"));
+  let worker: Miniflare | undefined;
+  try {
+    execFileSync(path.resolve("node_modules/.bin/tsx"), ["scripts/build.ts", "--env", "test", "--outdir", directory], { stdio: "pipe" });
+    worker = new Miniflare(convertV4MiniflareOptions({
+      workers: [{
+        name: "memoia",
+        modules: workerModules(directory),
+        modulesRoot: directory,
+        compatibilityDate: "2026-10-30",
+        compatibilityFlags: ["nodejs_compat"],
+        hyperdrives: { HYPERDRIVE: "postgres://fixture:fixture@127.0.0.1:1/fixture" },
+        bindings: { OPENAI_API_KEY: "unused", ACCESS_TOKEN: "runtime-root" },
+      }],
+    }));
+    const url = "http://memoia.example/api/project/identity";
+    const requestId = "runtime:request-1";
+    const denied = await worker.dispatchFetch(url, { headers: { "X-Request-Id": requestId } });
+    assert.equal(denied.status, 401);
+    assert.match(denied.headers.get("X-Request-Id") ?? "", /^[0-9a-f-]{36}$/);
+    const accepted = await worker.dispatchFetch(url, {
+      headers: { Authorization: "Bearer runtime-root", "X-Request-Id": requestId },
+    });
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.headers.get("X-Request-Id"), requestId);
+    assert.deepEqual(await accepted.json(), { project_id: "__root__" });
+  } finally {
+    await worker?.dispose();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test(
   "built Worker serves the same API through a real service binding and local Hyperdrive",
@@ -20,12 +63,7 @@ test(
       new URL("../prompts/fact_extraction.md", import.meta.url),
       "utf8",
     ).trim();
-    const modules = [
-      { type: "ESModule" as const, path: path.join(directory, "index.js") },
-      ...readdirSync(directory)
-        .filter((f) => f.endsWith(".md") && f !== "README.md")
-        .map((f) => ({ type: "Text" as const, path: path.join(directory, f) })),
-    ];
+    const modules = workerModules(directory);
     const db = new pg.Client({
       connectionString: process.env.MEMOIA_TEST_DATABASE_URL,
     });
