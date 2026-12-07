@@ -552,7 +552,9 @@ test(
     const tracing = {
       enterSpan(_name: string, callback: (span: unknown) => unknown) {
         return callback({
-          setAttributes() {},
+          setAttributes(values: object) {
+            Object.assign(attributes, values);
+          },
           setStatus() {},
           setAttribute(key: string, value: unknown) {
             attributes[key] = value;
