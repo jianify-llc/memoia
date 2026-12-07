@@ -138,19 +138,53 @@ test("shared maintenance SDK client and OpenAI embedding expose only numeric err
   }
 });
 test("incomplete, inconsistent and invalid counts never become known or billed", async () => {
-  for (const usage of [
-    { input_tokens: 17, output_tokens: 3 },
-    { input_tokens: 17, output_tokens: 3, total_tokens: 21 },
-    { input_tokens: -1, output_tokens: 3, total_tokens: 2 },
-    { input_tokens: 17, output_tokens: 3, total_tokens: "20" },
-  ]) {
-    const { runtime, calls } = fixture();
-    await recordUsage(runtime, "p", usage, "test");
-    assert.deepEqual(counters(calls), [["llm_usage_unknown", 1]]);
-    assert.equal(
-      calls.some((c) => c.sql.includes("UPDATE memoia.billings")),
-      false,
-    );
+  const oldInfo = console.info;
+  const cases = [
+    {
+      usage: { input_tokens: 17, output_tokens: 3 },
+      reported: [17, 3, null],
+    },
+    {
+      usage: { input_tokens: 17, output_tokens: 3, total_tokens: 21 },
+      reported: [17, 3, 21],
+    },
+    {
+      usage: { input_tokens: -1, output_tokens: 3, total_tokens: 2 },
+      reported: [null, 3, 2],
+    },
+    {
+      usage: { input_tokens: 17, output_tokens: 3, total_tokens: "20" },
+      reported: [17, 3, null],
+    },
+  ];
+  try {
+    for (const { usage, reported } of cases) {
+      const { runtime, calls } = fixture();
+      const logs: Array<Record<string, unknown>> = [];
+      console.info = (raw?: unknown) => logs.push(JSON.parse(String(raw)));
+      await recordUsage(runtime, "p", usage, "test");
+      assert.deepEqual(counters(calls), [["llm_usage_unknown", 1]]);
+      assert.equal(
+        calls.some((c) => c.sql.includes("UPDATE memoia.billings")),
+        false,
+      );
+      const entry = logs[0];
+      assert.equal(entry.usage_known, true);
+      assert.equal(entry.usage_complete, false);
+      assert.equal(entry.input_tokens, null);
+      assert.equal(entry.output_tokens, null);
+      assert.equal(entry.total_tokens, null);
+      assert.deepEqual(
+        [
+          entry.reported_input_tokens,
+          entry.reported_output_tokens,
+          entry.reported_total_tokens,
+        ],
+        reported,
+      );
+    }
+  } finally {
+    console.info = oldInfo;
   }
 });
 
@@ -167,21 +201,47 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
       "invalid-json",
     ] as const) {
       const { runtime, calls } = fixture();
+      const spans: Array<{
+        name: string;
+        attributes: Record<string, unknown>;
+        status?: unknown;
+      }> = [];
+      runtime.tracing = {
+        enterSpan<T>(name: string, work: (span: unknown) => T): T {
+          const entry: (typeof spans)[number] = { name, attributes: {} };
+          spans.push(entry);
+          return work({
+            setAttributes: (values: object) =>
+              Object.assign(entry.attributes, values),
+            setAttribute: (k: string, v: unknown) => {
+              entry.attributes[k] = v;
+            },
+            setStatus: (s: unknown) => {
+              entry.status = s;
+            },
+          });
+        },
+      } as unknown as Tracing;
       runtime.env.ADMIN_URL = "https://billing.invalid";
       runtime.env.ADMIN_TOKEN = "synthetic-local-token";
       let billingCalls = 0,
-        authCorrect = false;
+        authCorrect = false,
+        sentRequestId = "";
       const warnings: string[] = [];
+      const infos: Array<Record<string, unknown>> = [];
       console.warn = (value?: unknown) => {
         warnings.push(String(value));
       };
-      console.info = () => {};
+      console.info = (value?: unknown) => {
+        infos.push(JSON.parse(String(value)));
+      };
       globalThis.fetch = async (input, init) => {
         const req = input instanceof Request ? input : new Request(input, init);
         if (new URL(req.url).host === "billing.invalid") {
           billingCalls++;
           authCorrect =
             req.headers.get("authorization") === "Bearer synthetic-local-token";
+          sentRequestId = req.headers.get("x-request-id") ?? "";
           assert.equal(req.method, "PUT");
           assert.deepEqual(await req.json(), { usage: 20 });
           if (mode === "business-error")
@@ -211,8 +271,50 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
         false,
       );
       assert.equal(warnings.length, mode === "ok" ? 0 : 1);
-      assert.equal(warnings.join("").includes("synthetic-local-token"), false);
-      assert.equal(warnings.join("").includes("private admin response"), false);
+      assert.equal(spans.length, 1);
+      const span = spans[0];
+      const billingLog = infos.find((e) => e.event === "external_billing")!;
+      assert.equal(span.name, "memoia.billing");
+      assert.equal(span.attributes.provider, "admin_billing");
+      assert.equal(span.attributes.operation, "billing_debit");
+      assert.equal(span.attributes.http_method, "PUT");
+      assert.equal(
+        span.attributes.route_template,
+        "/api/v1/billing/project/:project_id",
+      );
+      assert.equal(typeof span.attributes.duration_ms, "number");
+      assert.equal(
+        billingLog.provider_call_id,
+        span.attributes.provider_call_id,
+      );
+      const expectedStatus =
+        mode === "http-error" ? 503 : mode === "wrong-status" ? 201 : 200;
+      const expectedOutcome =
+        mode === "ok"
+          ? "ok"
+          : mode === "business-error"
+            ? "business_error"
+            : mode === "invalid-json"
+              ? "parse_error"
+              : "http_error";
+      assert.equal(span.attributes.http_status, expectedStatus);
+      assert.equal(billingLog.http_status, expectedStatus);
+      assert.equal(span.attributes.outcome, expectedOutcome);
+      assert.equal(billingLog.outcome, expectedOutcome);
+      if (mode === "ok") {
+        assert.equal(span.attributes.errno, 0);
+        assert.equal(span.status, undefined);
+      } else {
+        assert.deepEqual(span.status, { code: "error" });
+        if (mode === "business-error") assert.equal(span.attributes.errno, 17);
+        else assert.equal(billingLog.errno, null);
+      }
+      const leaked = JSON.stringify({ warnings, infos, spans });
+      assert.equal(leaked.includes("synthetic-local-token"), false);
+      assert.equal(leaked.includes("private admin response"), false);
+      assert.equal(leaked.includes("billing.invalid"), false);
+      assert.equal(sentRequestId.length > 0 && leaked.includes(sentRequestId), false);
+      assert.equal(leaked.includes('"usage":20'), false);
     }
   } finally {
     globalThis.fetch = oldFetch;
@@ -223,28 +325,73 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
 
 test("document embedding meters a failed physical response before retrying", async () => {
   const { runtime, calls } = fixture();
+  const oldInfo = console.info;
+  const logs: Array<Record<string, unknown>> = [];
+  const spans: Array<Record<string, unknown>> = [];
+  console.info = (raw?: unknown) => logs.push(JSON.parse(String(raw)));
+  runtime.tracing = {
+    enterSpan<T>(_name: string, work: (span: unknown) => T): T {
+      const attrs: Record<string, unknown> = {};
+      spans.push(attrs);
+      return work({
+        setAttributes: (values: object) => Object.assign(attrs, values),
+        setAttribute: (k: string, v: unknown) => {
+          attrs[k] = v;
+        },
+        setStatus() {},
+      });
+    },
+  } as unknown as Tracing;
   let requests = 0;
   runtime.modelFetch = async () =>
     ++requests === 1
       ? Response.json(
           { error: { code: "temporary" }, usage: { prompt_tokens: 7 } },
-          { status: 503, headers: { "retry-after-ms": "1" } },
+          {
+            status: 503,
+            headers: { "retry-after-ms": "1", "x-request-id": "req_Embed503" },
+          },
         )
       : Response.json({
           data: [{ index: 0, embedding: Array(1536).fill(0.1) }],
           model: "text-embedding-3-large",
-          usage: { prompt_tokens: 9 },
+          usage: { prompt_tokens: 9, total_tokens: 9 },
         });
-  await embeddings(runtime, "p", ["document"], "document", crypto.randomUUID());
-  assert.equal(requests, 2);
-  const events = calls.filter((c) =>
-    c.sql.includes("INSERT INTO memoia.usage_events"),
-  );
-  assert.deepEqual(
-    events.map((c) => JSON.parse(String(c.values[3])).input_tokens),
-    [7, 9],
-  );
-  assert.notEqual(events[0].values[4], events[1].values[4]);
+  try {
+    await embeddings(runtime, "p", ["document"], "document", crypto.randomUUID());
+    assert.equal(requests, 2);
+    const events = calls.filter((c) =>
+      c.sql.includes("INSERT INTO memoia.usage_events"),
+    );
+    assert.deepEqual(
+      events.map((c) => JSON.parse(String(c.values[3])).input_tokens),
+      [7, 9],
+    );
+    assert.notEqual(events[0].values[4], events[1].values[4]);
+    const usageLogs = logs.filter((l) => l.event === "model_usage");
+    assert.equal(usageLogs.length, 2);
+    assert.equal(usageLogs[0].project_id, "p");
+    assert.equal(usageLogs[0].batch_index, 0);
+    assert.equal(usageLogs[0].batch_count, 1);
+    assert.equal(usageLogs[0].attempt, 1);
+    assert.equal(usageLogs[0].http_status, 503);
+    assert.equal(usageLogs[0].outcome, "http_error");
+    assert.equal(usageLogs[0].prompt_tokens, 7);
+    assert.equal(usageLogs[0].input_tokens, 7);
+    assert.equal(usageLogs[0].usage_known, true);
+    assert.equal(usageLogs[0].upstream_request_id, "req_Embed503");
+    assert.equal(spans[0].prompt_tokens, 7);
+    assert.equal(spans[0].input_tokens, 7);
+    assert.equal(usageLogs[1].batch_index, 0);
+    assert.equal(usageLogs[1].attempt, 2);
+    assert.equal(usageLogs[1].http_status, 200);
+    assert.equal(usageLogs[1].outcome, "ok");
+    assert.equal(usageLogs[1].prompt_tokens, 9);
+    assert.equal(usageLogs[1].total_tokens, 9);
+    assert.notEqual(usageLogs[0].provider_call_id, usageLogs[1].provider_call_id);
+  } finally {
+    console.info = oldInfo;
+  }
 });
 
 test("query embeddings return while known usage waits for the database", async () => {

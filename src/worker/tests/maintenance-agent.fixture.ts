@@ -87,9 +87,15 @@ test("native continuation requires exactly one result for every tool call", asyn
   );
 });
 
-test("final HTTP keeps instructions, caches one public prefix, and continues native results after tier fallback", async () => {
+test("final HTTP keeps instructions, caches one public prefix, and continues native results after tier fallback", async (t) => {
   const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
   db.transaction = async () => undefined as never;
+  const spans: Array<Record<string, unknown>> = [];
+  const usageLogs: Array<Record<string, unknown>> = [];
+  t.mock.method(console, "info", (raw: string) => {
+    const log = JSON.parse(raw);
+    if (log.event === "model_usage") usageLogs.push(log);
+  });
   const runtime = {
     db,
     env: {
@@ -98,6 +104,15 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
       MEMOIA_CONFIG: '{"llm_prompt_cache_options":true}',
     },
     deadline: Date.now() + 60000,
+    tracing: {
+      enterSpan<T>(name: string, work: (span: unknown) => T): T {
+        const attributes: Record<string, unknown> = { name };
+        spans.push(attributes);
+        return work({
+          setAttributes: (values: object) => Object.assign(attributes, values),
+        });
+      },
+    } as unknown as Tracing,
   };
   const claim = {
     userId: crypto.randomUUID(),
@@ -281,6 +296,67 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
     assert.equal(requests[0].input[2].role, "user");
     assert.ok(requests[0].tools.some((t: any) => t.name === "stage_profile"));
     assert.ok(requests[0].tools.some((t: any) => t.name === "stage_event"));
+    assert.equal(spans.length, 3);
+    assert.ok(
+      spans.every(
+        (span) =>
+          span.name === "memoia.model" && span.operation_id === claim.id,
+      ),
+    );
+    assert.deepEqual(
+      spans.map((span) => span.request_number),
+      [1, 2, 1],
+    );
+    assert.equal(
+      new Set(spans.map((span) => span.provider_call_id)).size,
+      3,
+      "provider_call_id stays unique across checkpoint resume even when request_number resets",
+    );
+    assert.deepEqual(
+      spans.map((span) => span.has_previous_response_id),
+      [false, false, true],
+    );
+    assert.equal(spans[1].response_id, "resp_tool");
+    assert.equal(spans[2].previous_response_id, "resp_tool");
+    assert.equal(spans[2].has_comparison_response_id, true);
+    assert.equal(spans[2].comparison_response_id, "resp_tool");
+    assert.equal(spans[0].prompt_cache_breakpoint_count, 1);
+    assert.equal(spans[0].requested_compact_threshold, 256000);
+    assert.equal(spans[2].prompt_cache_breakpoint_count, 0);
+    assert.equal(spans[2].input_item_count, 4);
+    assert.equal(spans[1].function_call_count, 4);
+    assert.equal(spans[1].function_call_names, "read_changes");
+    assert.equal(spans[1].compaction_item_count, 1);
+    assert.equal(
+      spans[1].compaction_encrypted_bytes,
+      Buffer.byteLength("synthetic_compaction"),
+    );
+    assert.equal(spans[1].other_output_item_count, 0);
+    assert.ok(!("function_call_names" in spans[2]));
+    assert.equal(usageLogs.length, 3);
+    assert.deepEqual(usageLogs[1].function_call_names, ["read_changes"]);
+    assert.deepEqual(usageLogs[2].function_call_names, []);
+    assert.equal(usageLogs[2].has_previous_response_id, true);
+    assert.equal(usageLogs[2].previous_response_id, "resp_tool");
+    assert.equal(usageLogs[2].comparison_response_id, "resp_tool");
+    assert.deepEqual(usageLogs[0].prompt_cache_breakpoints_by_ttl, { "12h": 1 });
+    assert.equal(usageLogs[0].requested_truncation, "disabled");
+    assert.equal(usageLogs[0].requested_stream, false);
+    assert.equal(usageLogs[0].requested_parallel_tool_calls, true);
+    assert.equal(usageLogs[0].requested_text_verbosity, "low");
+    assert.equal(usageLogs[0].requested_prompt_cache_mode, "implicit");
+    assert.equal(usageLogs[0].requested_prompt_cache_ttl, "30m");
+    assert.deepEqual(usageLogs[0].requested_context_management_types, [
+      "compaction",
+    ]);
+    assert.equal(usageLogs[0].requested_compact_threshold, 256000);
+    const diagnostics = JSON.stringify({ spans, usageLogs });
+    for (const value of [
+      "call_local_0",
+      "synthetic_compaction",
+      "fact-original",
+    ])
+      assert.ok(!diagnostics.includes(value));
   } finally {
     globalThis.fetch = original;
     await db.close();
@@ -808,7 +884,7 @@ test("a permanent provider error stays permanent if its usage write reaches the 
   }
 });
 
-test("cache diagnostics are allowlisted and cannot fail or replay a successful request", async () => {
+test("cache diagnostics preserve non-content fields verbatim, strip forbidden prompts, and cannot fail a request", async () => {
   const original = globalThis.fetch,
     info = console.info;
   const logs: any[] = [];
@@ -825,14 +901,14 @@ test("cache diagnostics are allowlisted and cannot fail or replay a successful r
     },
     {
       type: "cache_miss",
-      reason: "private-reason",
+      reason: "future_cache_reason",
       comparison_reusable_tokens: -1,
       cache_missed_tokens: 0.5,
     },
     { type: "cache_hit" },
     { type: "comparison_response_not_found" },
     { type: "unavailable" },
-    { type: "unsupported", raw_prompt: "private-body" },
+    { type: "future_diag_type", raw_prompt: "private-body" },
     null,
   ];
   try {
@@ -847,14 +923,25 @@ test("cache diagnostics are allowlisted and cannot fail or replay a successful r
       }
     }
     const safe = logs.filter((v) => v.event === "llm_cache_diagnostic");
-    assert.equal(safe.length, 5);
+    const usages = logs.filter((v) => v.event === "model_usage");
+    assert.equal(safe.length, 6);
     assert.equal(safe[0].reason, "context_compacted");
     assert.equal(safe[0].comparison_reusable_tokens, 0);
     assert.equal(safe[0].cache_missed_tokens, 42);
-    assert.equal(safe[1].reason, "unknown");
+    assert.equal(safe[0].provider_call_id, usages[0].provider_call_id);
+    assert.deepEqual(usages[0].prompt_cache_diagnostics, {
+      type: "cache_miss",
+      reason: "context_compacted",
+      comparison_reusable_tokens: 0,
+      cache_missed_tokens: 42,
+      extra: null,
+    });
+    assert.equal(safe[1].reason, "future_cache_reason");
     assert.equal(safe[1].comparison_reusable_tokens, null);
     assert.equal(safe[1].cache_missed_tokens, null);
-    assert.equal(JSON.stringify(logs).includes("private-"), false);
+    assert.equal(safe[5].type, "future_diag_type");
+    assert.equal(usages[6].prompt_cache_diagnostics, null);
+    assert.equal(JSON.stringify(logs).includes("private-body"), false);
     const ctx = localContext();
     let requests = 0;
     console.info = (raw: unknown) => {

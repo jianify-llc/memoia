@@ -673,7 +673,7 @@ export async function prepareFactAppend(
   appendId: string,
   budget: SliceBudget,
   readConfig: () => ReturnType<typeof getConfig>,
-): Promise<void> {
+): Promise<boolean> {
   // Load the checkpoint and its primary input together. A reviewed revision
   // only needs its candidate, and a prepared revision needs no input at all.
   const { rows: [op] } = await runtime.db.query<{
@@ -699,7 +699,7 @@ export async function prepareFactAppend(
      FROM append WHERE prepared_revision IS DISTINCT FROM to_jsonb(input_revision)`,
     [flushId, appendId, scope.userId, scope.projectId],
   );
-  if (!op) return;
+  if (!op) return false;
   const activeInput = `SELECT 1 FROM memoia.memory_operations o
     JOIN memoia.memory_operations f ON f.id=o.fact_flush_id JOIN memoia.queue_tasks t ON t.id=o.fact_flush_id
     WHERE t.id=$1 AND o.id=$2 AND t.lease_id=$3
@@ -811,10 +811,12 @@ export async function prepareFactAppend(
   } catch (error) {
     if (!(error instanceof SourceError) ||
         !["input_too_long", "invalid_model_output", "fact_model_input_rejected",
-          "fact_model_unavailable", "fact_no_progress", "embedding_input_too_long",
+          "fact_model_unavailable", "fact_no_progress", "fact_output_limit", "embedding_input_too_long",
           "embedding_unavailable"].includes(error.code)) throw error;
     const attempts = Number(op.attempts) + 1;
-    const retry = error.retryable && attempts < maintenanceRetryPolicy.limit;
+    // An output-limited append keeps its recovery input without scheduling another model call.
+    const retry = error.code !== "fact_output_limit" &&
+      error.retryable && attempts < maintenanceRetryPolicy.limit;
     const failed = await updateAppend(
         `attempts=$6,
            status=CASE WHEN $7::boolean THEN 'processing' ELSE 'failed' END,
@@ -827,7 +829,9 @@ export async function prepareFactAppend(
           JSON.stringify({ code: error.code, retryable: error.retryable }), error.retryable],
     );
     if (!failed.rowCount) throw new TaskYield();
+    return error.code === "fact_output_limit";
   }
+  return false;
 }
 
 export async function commitFactFlush(

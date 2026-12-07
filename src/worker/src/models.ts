@@ -1,5 +1,5 @@
 /** Provider requests share fixed prompts and numerical usage; no model text enters logs. */
-import OpenAI from "openai";
+import OpenAI, { type APIError } from "openai";
 import { setTimeout as delay } from "node:timers/promises";
 import { addUsage, debitBilling, type Sql, type UserScope } from "./db.js";
 import defaultTopics from "./default-topics.json";
@@ -7,7 +7,16 @@ import { encode } from "gpt-tokenizer/encoding/o200k_base";
 import { parse } from "yaml";
 import { assertRunning, usesOpenAIBaseUrl, type Runtime } from "./runtime.js";
 import { SourceError } from "./errors.js";
-import { inSpan } from "./observability.js";
+import {
+  classifyCallError, classifyResponsesOutcome, diagnose, emitStructuredLog,
+  inSpan, markSent, modelLabel, observeModelCall, responseHeaders,
+  safeFiniteNumber, safeUsageValue, transportResult,
+  summarizeCacheUsage, summarizeEmbeddingRequest, summarizeEmbeddingResponse, summarizeRequestQuery,
+  summarizeModelMetadata, summarizeResponsesCall, summarizeResponsesRequest, summarizeUsage,
+  type CallOutcome, type EmbeddingPhase, type ModelTransport, type TransportCapture,
+  type ResponsesKind, type TimeoutKind,
+} from "./observability.js";
+import { isRecord, read } from "./telemetry.js";
 import {
   EMBEDDING_DIMENSIONS,
   JINA_EMBEDDING_MODEL,
@@ -160,10 +169,79 @@ function resolveTopics(
     }),
   );
 }
-const capturedErrorUsage = new WeakMap<object, unknown>();
+const capturedErrorUsage = new WeakMap<object, Record<string, unknown>>();
 
-/** The SDK otherwise discards top-level usage when it constructs APIError. */
+
+const bodyCaptures = new WeakMap<object, TransportCapture>();
+const initCaptures = new WeakMap<RequestInit, TransportCapture>();
+const clientCaptures = new WeakMap<OpenAI, TransportCapture>();
+
+export function resolveOpenAITransport(
+  runtime: Runtime,
+  baseUrl: string | undefined = runtime.env.OPENAI_BASE_URL,
+): "cloudflare_relay" | "openai_direct" | "openai_compatible" {
+  if (!usesOpenAIBaseUrl(baseUrl)) return "openai_compatible";
+  const transport = (runtime.env as { OPENAI_TRANSPORT?: unknown })
+    .OPENAI_TRANSPORT;
+  if (transport === "vpc" && runtime.modelFetch) return "cloudflare_relay";
+  return "openai_direct";
+}
+
+function resolveEmbeddingTransport(
+  runtime: Runtime,
+  providerName: ModelConfig["embedding_provider"],
+  baseUrl: string | undefined,
+): ModelTransport {
+  if (providerName === "openai") return resolveOpenAITransport(runtime, baseUrl);
+  if (providerName === "ollama") return "ollama_http";
+  if (!baseUrl) return "jina_direct";
+  try {
+    const href = new URL(baseUrl).href;
+    return href === "https://api.jina.ai/v1" ||
+      href === "https://api.jina.ai/v1/"
+      ? "jina_direct"
+      : "jina_compatible";
+  } catch {
+    return "jina_compatible";
+  }
+}
+
+/** Captures error-body numeric usage and transport metadata on the existing SDK path. */
 class UsageOpenAI extends OpenAI {
+  protected override async prepareRequest(
+    request: RequestInit,
+    context: { url: string; options: { body?: unknown } },
+  ): Promise<void> {
+    await super.prepareRequest(request, context as never);
+    diagnose(() => {
+      const body = context.options.body;
+      const capture =
+        (body && typeof body === "object"
+          ? bodyCaptures.get(body)
+          : undefined) ?? clientCaptures.get(this);
+      if (capture) {
+        initCaptures.set(request, capture);
+        Object.assign(capture, summarizeRequestQuery(context.url));
+      }
+    });
+  }
+
+  override async fetchWithTimeout(
+    url: RequestInfo,
+    init: RequestInit | undefined,
+    ms: number,
+    controller: AbortController,
+  ): Promise<Response> {
+    const capture = diagnose(
+      () =>
+        (init ? initCaptures.get(init) : undefined) ?? clientCaptures.get(this),
+    );
+    if (capture) markSent(capture, init?.body);
+    const response = await super.fetchWithTimeout(url, init, ms, controller);
+    if (capture) Object.assign(capture, responseHeaders(response.status, response.headers));
+    return response;
+  }
+
   protected override makeStatusError(
     status: number,
     error: object,
@@ -171,8 +249,8 @@ class UsageOpenAI extends OpenAI {
     headers: Headers,
   ) {
     const result = super.makeStatusError(status, error, message, headers);
-    const usage = numericUsageFromError(error);
-    if (usage !== null) capturedErrorUsage.set(result, usage);
+    const usage = diagnose(() => rawErrorUsage(error));
+    if (usage) capturedErrorUsage.set(result, usage);
     return result;
   }
 }
@@ -230,6 +308,166 @@ export function supportsPromptCache(runtime: Runtime, model: string): boolean {
     return false;
   }
 }
+
+type ModelMetadata = Parameters<typeof summarizeModelMetadata>[0];
+
+export type ResponsesDiagnostics = {
+  kind: ResponsesKind;
+  provider_call_id?: string;
+  transport?: ModelTransport;
+  project_id?: string;
+  operation_id?: string;
+  request_number?: number;
+  attempt?: number;
+  request_message_count?: number;
+  timeout_ms?: number;
+  timeout_kind?: TimeoutKind;
+  requestTimedOut?: () => boolean;
+  signal?: AbortSignal;
+  response?: ReturnType<typeof summarizeResponsesCall>;
+  snapshot?: Record<string, unknown> & { outcome: CallOutcome };
+  logged?: boolean;
+};
+
+const requestObservers = new WeakMap<object, (body: object) => void>();
+export function observeResponsesRequest(request: object, body: object) {
+  diagnose(() => requestObservers.get(request)?.(body));
+}
+
+function responsesContext(diagnostics: ResponsesDiagnostics) {
+  const { kind, provider_call_id, transport, project_id, operation_id, request_number,
+    attempt, request_message_count, timeout_ms, timeout_kind } = diagnostics;
+  return {
+    event: "model_usage", provider: "openai", operation: "responses.create",
+    http_method: "POST", route_template: "/v1/responses", kind, provider_call_id,
+    transport: transport ?? "openai_direct", project_id: project_id ?? null, operation_id: operation_id ?? null,
+    request_number: request_number ?? null, attempt: attempt ?? null,
+    ...(kind === "fact_extraction" ? { request_message_count: request_message_count ?? null } : {}),
+    timeout_ms: safeUsageValue(Math.round(timeout_ms ?? NaN)), timeout_kind: timeout_kind ?? null,
+  };
+}
+
+export async function observeResponsesCall(
+  tracing: Tracing | undefined,
+  request: object,
+  diagnostics: ResponsesDiagnostics,
+  work: () => Promise<OpenAI.Responses.Response>,
+) {
+  diagnostics.provider_call_id = crypto.randomUUID();
+  const capture: TransportCapture = {};
+  let observedBody: object | undefined;
+  let requestSummary: ReturnType<typeof summarizeResponsesRequest> | undefined;
+  requestObservers.set(request, (body) => {
+    observedBody = body;
+    bodyCaptures.set(body, capture);
+    requestSummary = summarizeResponsesRequest(body);
+  });
+  try {
+    return await observeModelCall(tracing, capture, work, (result, span) => {
+      const { value, apiError, transport } = result;
+      const response = summarizeResponsesCall(value, {
+        kind: diagnostics.kind, apiError, errorUsage: rawErrorUsage(apiError),
+      });
+      const outcome = result.outcome !== "ok" ? result.outcome : classifyResponsesOutcome(
+        response.response_status,
+        Boolean(diagnose(() => value?.error)),
+        Boolean(diagnose(() => value?.incomplete_details)),
+      );
+      diagnostics.response = response;
+      diagnostics.snapshot = {
+        ...responsesContext(diagnostics), ...transport, ...requestSummary, ...response, outcome,
+        trace_id: span?.ids.trace_id ?? null, span_id: span?.ids.span_id ?? null,
+        upstream_request_id: transport.upstream_request_id ?? response.upstream_request_id,
+        byte_scan_truncated: Boolean(transport.byte_scan_truncated || transport.request_query_scan_truncated ||
+          requestSummary?.request_byte_scan_truncated || response.byte_scan_truncated),
+      };
+      if (outcome !== "ok") span?.setStatus({ code: "error" });
+      span?.setAttributes(diagnostics.snapshot);
+    }, diagnostics.requestTimedOut, diagnostics.signal);
+  } finally {
+    requestObservers.delete(request);
+    if (observedBody) bodyCaptures.delete(observedBody);
+  }
+}
+
+export function emitResponsesObservationLog(
+  runtime: Runtime,
+  projectId: string,
+  diagnostics: ResponsesDiagnostics,
+  metadata?: ModelMetadata,
+): void {
+  diagnose(() => {
+    if (diagnostics.logged) return;
+    diagnostics.logged = true;
+    const fields = diagnostics.snapshot ?? {
+      ...responsesContext(diagnostics), outcome: "unknown", request_sent: false, ...summarizeUsage(null),
+      trace_id: null, span_id: null,
+    };
+    const fallback = summarizeModelMetadata(metadata);
+    const missing = Object.fromEntries(Object.entries(fallback).filter(([key]) => fields[key] == null));
+    emitStructuredLog({
+      ...fields, ...missing,
+      project_id: fields.project_id ?? projectId,
+      operation_id: fields.operation_id ?? runtime.operationId ?? null,
+    });
+  });
+}
+
+async function emitExternalBillingDebit(runtime: Runtime, projectId: string, totalUsage: number, operationId: string | null) {
+  const timeout = 10_000;
+  const attrs = {
+    provider_call_id: crypto.randomUUID(), provider: "admin_billing",
+    operation: "billing_debit", transport: "admin_http", http_method: "PUT",
+    route_template: "/api/v1/billing/project/:project_id", project_id: projectId,
+    operation_id: operationId, timeout_ms: timeout, timeout_kind: "client_abort_signal",
+  };
+  try {
+    await inSpan(runtime.tracing, "memoia.billing", attrs, async (span) => {
+      const capture: TransportCapture = {};
+      const started = performance.now();
+      let signal: AbortSignal | undefined;
+      let errno: number | null = null;
+      let outcome: CallOutcome = "error";
+      try {
+        const endpoint = new URL(`/api/v1/billing/project/${encodeURIComponent(projectId)}`, runtime.env.ADMIN_URL);
+        signal = AbortSignal.timeout(timeout);
+        const body = JSON.stringify({ usage: totalUsage });
+        markSent(capture, body);
+        const response = await fetch(endpoint, {
+          method: "PUT", signal, body,
+          headers: {
+            Authorization: `Bearer ${runtime.env.ADMIN_TOKEN ?? ""}`,
+            "Content-Type": "application/json",
+            "X-Request-ID": crypto.randomUUID(),
+          },
+        });
+        Object.assign(capture, responseHeaders(response.status, response.headers));
+        outcome = "http_error";
+        if (response.status === 200) {
+          outcome = "error";
+          const result = await response.json() as { errno?: unknown } | null;
+          errno = safeFiniteNumber(result?.errno);
+          outcome = errno === 0 ? "ok" : "business_error";
+        }
+        if (outcome !== "ok") throw new Error("External billing failed");
+      } catch (error) {
+        if (outcome === "error") outcome = classifyCallError(error, {
+          requestSent: capture.sentAt !== undefined, httpStatus: capture.http_status, requestTimedOut: signal?.aborted,
+        });
+        throw error;
+      } finally {
+        const snapshot = { event: "external_billing", ...attrs, ...transportResult(capture, started, false), errno, outcome,
+          trace_id: span?.ids.trace_id ?? null, span_id: span?.ids.span_id ?? null };
+        if (outcome !== "ok") span?.setStatus({ code: "error" });
+        span?.setAttributes(snapshot);
+        emitStructuredLog(snapshot);
+      }
+    });
+  } catch {
+    emitStructuredLog({ event: "billing_debit_failed", project_id: projectId, outcome: "error" }, "warn");
+  }
+}
+
 export async function recordUsage(
   runtime: Runtime,
   projectId: string,
@@ -244,6 +482,7 @@ export async function recordUsage(
     userId?: string;
     requestedModel?: string;
   },
+  diagnostics?: ResponsesDiagnostics,
 ): Promise<void> {
   const occurredAt = new Date();
   const data = usage as Record<string, unknown> | null;
@@ -264,47 +503,23 @@ export async function recordUsage(
     Number(output) >= 0 &&
     Number(total) >= 0 &&
     Number(total) === Number(input) + Number(output);
-  const details = {
-    cached_tokens: safeUsageValue(
-      (data?.input_tokens_details as Record<string, unknown> | null)
-        ?.cached_tokens,
-    ),
-    cache_write_tokens: safeUsageValue(
-      (data?.input_tokens_details as Record<string, unknown> | null)
-        ?.cache_write_tokens,
-    ),
-    cache_write_30m_tokens: safeUsageValue(
-      (
-        (data?.input_tokens_details as Record<string, unknown> | null)
-          ?.cache_write_tokens_details as Record<string, unknown> | null
-      )?.ttl_30m_tokens,
-    ),
-    cache_write_12h_tokens: safeUsageValue(
-      (
-        (data?.input_tokens_details as Record<string, unknown> | null)
-          ?.cache_write_tokens_details as Record<string, unknown> | null
-      )?.ttl_12h_tokens,
-    ),
-  };
-  console.info(
-    JSON.stringify({
+  const details = summarizeCacheUsage(usage);
+  if (diagnostics) {
+    emitResponsesObservationLog(runtime, projectId, diagnostics, providerMetadata);
+  } else {
+    diagnose(() => emitStructuredLog({
       event: "model_usage",
       kind,
       project_id: projectId,
       operation_id: runtime.operationId ?? null,
-      usage_complete: complete,
-      input_tokens: complete ? input : null,
-      output_tokens: complete ? output : null,
-      total_tokens: complete ? total : null,
-      ...details,
-      model: providerMetadata?.model ?? null,
-      service_tier: providerMetadata?.service_tier ?? null,
-      requested_service_tier: providerMetadata?.requested_service_tier ?? null,
-      reasoning_effort: providerMetadata?.reasoning_effort ?? null,
-      requested_reasoning_effort:
-        providerMetadata?.requested_reasoning_effort ?? null,
-    }),
-  );
+      outcome: "unknown",
+      ...(kind === "agent_loop" ? { request_number: null } : {}),
+      ...(kind === "fact_extraction" ? { request_message_count: null } : {}),
+      ...summarizeModelMetadata(providerMetadata),
+      ...summarizeUsage(usage),
+      trace_id: null, span_id: null,
+    }));
+  }
   const userId = providerMetadata?.userId;
   if (userId && (kind === "fact_extraction" || kind === "agent_loop")) {
     try {
@@ -321,13 +536,7 @@ export async function recordUsage(
       });
     } catch {
       // Per-user export and the established project billing have independent write paths.
-      console.warn(
-        JSON.stringify({
-          event: "model_usage_event_failed",
-          kind,
-          project_id: projectId,
-        }),
-      );
+      emitStructuredLog({ event: "model_usage_event_failed", kind, project_id: projectId, outcome: "error" }, "warn");
     }
   }
   try {
@@ -342,59 +551,20 @@ export async function recordUsage(
         try {
           await debitBilling(runtime.db, projectId, Number(input), Number(output));
         } catch {
-          console.warn(
-            JSON.stringify({
-              event: "billing_debit_failed",
-              project_id: projectId,
-            }),
-          );
+          emitStructuredLog({ event: "billing_debit_failed", project_id: projectId, outcome: "error" }, "warn");
         }
       }
       if (runtime.env.ADMIN_URL) {
-        try {
-          const response = await fetch(
-            new URL(
-              `/api/v1/billing/project/${encodeURIComponent(projectId)}`,
-              runtime.env.ADMIN_URL,
-            ),
-            {
-              method: "PUT",
-              headers: {
-                Authorization: `Bearer ${runtime.env.ADMIN_TOKEN ?? ""}`,
-                "Content-Type": "application/json",
-                "X-Request-ID": crypto.randomUUID(),
-              },
-              body: JSON.stringify({ usage: Number(input) + Number(output) }),
-              signal: AbortSignal.timeout(10000),
-            },
-          );
-          if (response.status !== 200)
-            throw new Error("External billing failed");
-          const result: unknown = await response.json();
-          if (
-            !result ||
-            typeof result !== "object" ||
-            (result as { errno?: unknown }).errno !== 0
-          )
-            throw new Error("External billing failed");
-        } catch {
-          console.warn(
-            JSON.stringify({
-              event: "billing_debit_failed",
-              project_id: projectId,
-            }),
-          );
-        }
+        await emitExternalBillingDebit(
+          runtime,
+          projectId,
+          Number(input) + Number(output),
+          diagnostics?.operation_id ?? runtime.operationId ?? null,
+        );
       }
     }
   } catch {
-    console.error(
-      JSON.stringify({
-        event: "usage_record_failed",
-        kind,
-        project_id: projectId,
-      }),
-    );
+    emitStructuredLog({ event: "usage_record_failed", kind, project_id: projectId, outcome: "error" }, "error");
   }
   if (malformed)
     throw new SourceError(
@@ -409,7 +579,41 @@ export async function recordUsage(
       502,
     );
 }
-type EmbeddingPhase = "query" | "document";
+function vectorValidationReason(
+  rows: unknown,
+  count: number,
+  dimensions: number,
+  indexed: boolean,
+): string {
+  if (!Array.isArray(rows)) return "rows_not_array";
+  if (rows.length !== count) return "count_mismatch";
+  let vectors: unknown[];
+  if (indexed) {
+    const ordered: unknown[] = Array(count);
+    const indices = new Set<number>();
+    for (const item of rows) {
+      if (!item || typeof item !== "object") return "invalid_row_item";
+      const row = item as { index?: unknown; embedding?: unknown };
+      if (
+        !Number.isSafeInteger(row.index) ||
+        Number(row.index) < 0 ||
+        Number(row.index) >= count
+      )
+        return "invalid_index";
+      if (indices.has(Number(row.index))) return "duplicate_index";
+      indices.add(Number(row.index));
+      ordered[Number(row.index)] = row.embedding;
+    }
+    vectors = ordered;
+  } else vectors = rows;
+  for (const v of vectors) {
+    if (!Array.isArray(v)) return "vector_not_array";
+    if (v.length !== dimensions) return "dimension_mismatch";
+    if (v.some((x) => typeof x !== "number" || !Number.isFinite(x)))
+      return "non_finite_value";
+  }
+  return "invalid_response";
+}
 function embeddingError(status?: number): SourceError {
   const rejected =
     status !== undefined && [400, 401, 403, 404, 422].includes(status);
@@ -478,11 +682,15 @@ export async function embeddings(
 ): Promise<number[][]> {
   const usageWrites: Promise<void>[] | undefined =
     phase === "query" && runtime.retrievalUsageWrites ? [] : undefined;
-  const vectors = inSpan(
-    runtime.tracing,
-    "memoia.model",
-    { kind: "embedding", phase, operation_id: runtime.operationId },
-    () => embed(runtime, projectId, texts, phase, userId, usageWrites, config, beforeRequest),
+  const vectors = embed(
+    runtime,
+    projectId,
+    texts,
+    phase,
+    userId,
+    usageWrites,
+    config,
+    beforeRequest,
   );
   if (usageWrites) {
     // Register at launch because a parallel search query can already fail before usage arrives.
@@ -559,80 +767,209 @@ async function embed(
     }
     return write;
   };
-  const adapter =
-    providerName === "openai"
-      ? (slice: string[]) => openAIEmbeddingBatch(runtime, config, key, base, phase, slice, meter, beforeRequest)
-      : (slice: string[]) => {
-          beforeRequest?.();
-          return httpEmbeddingBatch(runtime, config, key, base!, phase, slice, meter);
-        };
+  const transport = resolveEmbeddingTransport(runtime, providerName, base);
+  const batchCount = Math.ceil(texts.length / config.embedding_batch_size);
   const vectors: number[][] = [];
-  for (let offset = 0; offset < texts.length; offset += config.embedding_batch_size) {
+  for (
+    let offset = 0, batchIndex = 0;
+    offset < texts.length;
+    offset += config.embedding_batch_size, batchIndex++
+  ) {
     assertRunning(runtime, 1000);
     const slice = texts.slice(offset, offset + config.embedding_batch_size);
-    const result = await adapter(slice);
+    const batch = { runtime, projectId, config, provider: providerName, transport,
+      phase, batchIndex, batchCount, input: slice, key, base };
+    let result: EmbeddingBatch;
+    if (providerName === "openai") {
+      result = await openAIEmbeddingBatch(batch, meter, beforeRequest);
+    } else {
+      beforeRequest?.();
+      try {
+        result = await httpEmbeddingBatch(batch, base!);
+      } catch (error) {
+        // Failure accounting stays outside the provider span.
+        await meter(null);
+        throw error;
+      }
+    }
     await meter(result.tokens, result.model);
-    vectors.push(...validatedVectors(
-      result.rows, slice.length, config.embedding_dim, providerName !== "ollama",
-    ));
+    try {
+      vectors.push(
+        ...validatedVectors(
+          result.rows,
+          slice.length,
+          config.embedding_dim,
+          providerName !== "ollama",
+        ),
+      );
+    } catch (error) {
+      diagnose(() => {
+        const snapshot = result.snapshot;
+        emitStructuredLog({
+          event: "embedding_validation_failed",
+          provider_call_id: result.providerCallId,
+          kind: "embedding",
+          provider: providerName,
+          transport,
+          phase,
+          project_id: projectId,
+          operation_id: runtime.operationId ?? null,
+          batch_index: batchIndex,
+          batch_count: batchCount,
+          attempt: snapshot?.attempt ?? 1,
+          requested_model: modelLabel(config.embedding_model),
+          model: snapshot?.model ?? modelLabel(result.model),
+          http_status: snapshot?.http_status ?? null,
+          outcome: "validation_error",
+          trace_id: snapshot?.trace_id ?? null,
+          span_id: snapshot?.span_id ?? null,
+          validation_reason: vectorValidationReason(
+            result.rows,
+            slice.length,
+            config.embedding_dim,
+            providerName !== "ollama",
+          ),
+          error_code:
+            error instanceof SourceError
+              ? error.code
+              : "embedding_configuration_rejected",
+          input_count: slice.length,
+          requested_dimensions: safeUsageValue(config.embedding_dim),
+          output_vector_count: snapshot?.output_vector_count ?? null,
+          output_dimensions: snapshot?.output_dimensions ?? null,
+        });
+      });
+      throw error;
+    }
   }
   try {
     await addUsage(runtime.db, projectId, {
       embedding_tokens: countTokens(texts.join("\n")),
     });
   } catch {
-    console.warn(
-      JSON.stringify({
-        event: "embedding_usage_record_failed",
-        project_id: projectId,
-      }),
-    );
+    emitStructuredLog({ event: "embedding_usage_record_failed", project_id: projectId, outcome: "error" }, "warn");
   }
   return vectors;
 }
 
-type EmbeddingBatch = { rows: unknown; tokens: unknown; model?: string };
+
+type EmbeddingAttempt = ReturnType<typeof summarizeEmbeddingResponse> & Record<string, unknown> & {
+  provider_call_id: string;
+  http_status: number | null;
+  attempt: number;
+};
+type EmbeddingBatch = {
+  rows: unknown;
+  tokens: unknown;
+  model?: string;
+  providerCallId: string;
+  snapshot?: EmbeddingAttempt;
+};
 type MeterEmbeddingFailure = (tokens: unknown) => Promise<void> | undefined;
 
+type EmbeddingBatchContext = {
+  runtime: Runtime;
+  projectId: string;
+  config: ModelConfig;
+  provider: ModelConfig["embedding_provider"];
+  transport: ModelTransport;
+  phase: EmbeddingPhase;
+  batchIndex: number;
+  batchCount: number;
+  input: string[];
+  key: string;
+  base: string | undefined;
+};
+
+type EmbeddingCallContext = EmbeddingBatchContext & {
+  routeTemplate: "/v1/embeddings" | "/api/embed";
+  attempt: number;
+  timeoutMs: number;
+  timeoutKind: TimeoutKind;
+  payload: object;
+  capture: TransportCapture;
+  requestTimedOut?: () => boolean;
+  signal?: AbortSignal;
+};
+
+async function observeEmbeddingCall<T>(
+  ctx: EmbeddingCallContext,
+  work: () => Promise<T>,
+) {
+  const providerCallId = crypto.randomUUID();
+  const request = diagnose(() => summarizeEmbeddingRequest(ctx.provider, ctx.payload, ctx.input));
+  let snapshot: EmbeddingAttempt | undefined;
+  const value = await observeModelCall(ctx.runtime.tracing, ctx.capture, work, (result, span) => {
+    const response = summarizeEmbeddingResponse(ctx.provider, result.value, {
+      errorUsage: rawErrorUsage(result.apiError),
+      apiError: result.apiError,
+    });
+    const { outcome, transport } = result;
+    snapshot = {
+      ...request, ...response, ...transport, provider_call_id: providerCallId,
+      event: "model_usage", provider: ctx.provider, kind: "embedding", operation: "embeddings.create",
+      transport: ctx.transport, http_method: "POST", route_template: ctx.routeTemplate,
+      phase: ctx.phase, project_id: ctx.projectId, operation_id: ctx.runtime.operationId ?? null,
+      batch_index: ctx.batchIndex, batch_count: ctx.batchCount, attempt: ctx.attempt,
+      timeout_ms: safeUsageValue(Math.round(ctx.timeoutMs)), timeout_kind: ctx.timeoutKind, outcome,
+      trace_id: span?.ids.trace_id ?? null, span_id: span?.ids.span_id ?? null,
+      upstream_request_id: transport.upstream_request_id ?? response.upstream_request_id,
+      byte_scan_truncated: Boolean(transport.byte_scan_truncated || transport.request_query_scan_truncated ||
+        request?.request_byte_scan_truncated || response.byte_scan_truncated),
+    };
+    if (outcome !== "ok") span?.setStatus({ code: "error" });
+    span?.setAttributes(snapshot);
+    emitStructuredLog(snapshot);
+  }, ctx.requestTimedOut, ctx.signal);
+  return { value, providerCallId, snapshot };
+}
+
 async function openAIEmbeddingBatch(
-  runtime: Runtime,
-  config: ModelConfig,
-  key: string,
-  base: string | undefined,
-  phase: EmbeddingPhase,
-  slice: string[],
+  batch: EmbeddingBatchContext,
   meterFailure: MeterEmbeddingFailure,
   beforeRequest?: () => void,
 ): Promise<EmbeddingBatch> {
+  const { runtime, config, key, base, phase, input } = batch;
+  const timeoutMs = Math.max(1, Math.min(10_000, runtime.deadline - Date.now()));
   const client = new UsageOpenAI({
     apiKey: key,
     baseURL: base,
     fetch: usesOpenAIBaseUrl(base) ? runtime.modelFetch : undefined,
     maxRetries: 0,
-    timeout: Math.max(1, Math.min(10_000, runtime.deadline - Date.now())),
+    timeout: timeoutMs,
   });
-  let result: OpenAI.Embeddings.CreateEmbeddingResponse;
+  let deadlineSignal: AbortSignal | undefined;
   let signal = runtime.signal;
   if (Number.isFinite(runtime.deadline)) {
-    const remaining = AbortSignal.timeout(Math.max(1, runtime.deadline - Date.now()));
-    signal = signal ? AbortSignal.any([signal, remaining]) : remaining;
+    deadlineSignal = AbortSignal.timeout(
+      Math.max(1, runtime.deadline - Date.now()),
+    );
+    signal = signal ? AbortSignal.any([signal, deadlineSignal]) : deadlineSignal;
   }
   for (let attempt = 0; ; attempt++) {
     beforeRequest?.();
+    const payload: OpenAI.Embeddings.EmbeddingCreateParams = {
+      model: config.embedding_model,
+      input,
+      encoding_format: "float",
+      dimensions: config.embedding_dim,
+    };
+    const capture: TransportCapture = {};
+    clientCaptures.set(client, capture);
     try {
-      result = await client.embeddings.create(
-        {
-          model: config.embedding_model,
-          input: slice,
-          encoding_format: "float",
-          dimensions: config.embedding_dim,
-        },
-        { signal },
-      );
-      break;
+      const { value, providerCallId, snapshot } = await observeEmbeddingCall({
+        ...batch, routeTemplate: "/v1/embeddings", attempt: attempt + 1,
+        timeoutMs, timeoutKind: deadlineSignal ? "client_abort_signal" : "sdk_client_timeout",
+        payload, capture, signal, requestTimedOut: () => deadlineSignal?.aborted === true,
+      }, () => client.embeddings.create(payload, { signal }));
+      return {
+        rows: value?.data,
+        tokens: value?.usage?.prompt_tokens ?? value?.usage?.total_tokens,
+        model: value?.model, providerCallId, snapshot,
+      };
     } catch (error) {
       const usage = errorUsage(error);
-      await meterFailure((usage as { input_tokens?: unknown } | null)?.input_tokens);
+      await meterFailure(usage?.input_tokens);
       if (error instanceof SyntaxError) embeddingConfigError();
       const retry =
         phase === "document" &&
@@ -650,32 +987,23 @@ async function openAIEmbeddingBatch(
       const failure = embeddingError(
         error instanceof OpenAI.APIError ? error.status : undefined,
       );
-      if (usage !== null) capturedErrorUsage.set(failure, usage);
+      const raw = rawErrorUsage(error);
+      if (raw) capturedErrorUsage.set(failure, raw);
       throw failure;
+    } finally {
+      clientCaptures.delete(client);
     }
   }
-  return {
-    rows: result?.data,
-    tokens: result?.usage?.prompt_tokens ?? result?.usage?.total_tokens,
-    model: result?.model,
-  };
 }
 
-async function httpEmbeddingBatch(
-  runtime: Runtime,
-  config: ModelConfig,
-  key: string,
-  base: string,
-  phase: EmbeddingPhase,
-  slice: string[],
-  meterFailure: MeterEmbeddingFailure,
-): Promise<EmbeddingBatch> {
-  const providerName = config.embedding_provider;
+async function httpEmbeddingBatch(batch: EmbeddingBatchContext, base: string): Promise<EmbeddingBatch> {
+  const { runtime, provider: providerName, config, phase, input, key } = batch;
   const path = providerName === "jina" ? "embeddings" : "api/embed";
-  const endpoint = new URL(path, `${base.replace(/\/+$/, "")}/`);
-  const payload = {
+  const routeTemplate: "/v1/embeddings" | "/api/embed" =
+    providerName === "jina" ? "/v1/embeddings" : "/api/embed";
+  const payload: Record<string, unknown> = {
     model: config.embedding_model,
-    input: slice,
+    input,
     truncate: true,
     dimensions: config.embedding_dim,
     ...(providerName === "jina"
@@ -688,37 +1016,51 @@ async function httpEmbeddingBatch(
     1,
     Math.min(10_000, runtime.deadline - Date.now()),
   );
+  const timeoutSignal = AbortSignal.timeout(timeout);
   const signal = runtime.signal
-    ? AbortSignal.any([runtime.signal, AbortSignal.timeout(timeout)])
-    : AbortSignal.timeout(timeout);
-  let response: Response;
+    ? AbortSignal.any([runtime.signal, timeoutSignal])
+    : timeoutSignal;
+  const capture: TransportCapture = {};
+
+  let observed: {
+    value: unknown;
+    providerCallId: string;
+    snapshot?: EmbeddingAttempt;
+  };
   try {
-    response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
+    observed = await observeEmbeddingCall(
+      {
+        ...batch, routeTemplate, attempt: 1,
+        timeoutMs: timeout, timeoutKind: "client_abort_signal", payload, capture,
+        signal, requestTimedOut: () => timeoutSignal.aborted,
       },
-      body: JSON.stringify(payload),
-      signal,
-    });
-  } catch {
-    await meterFailure(null);
-    throw embeddingError();
-  }
-  if (response.status !== 200) {
-    await meterFailure(null);
-    throw embeddingError(response.status);
-  }
-  let body: unknown;
-  try {
-    body = await response.json();
+      async () => {
+        const endpoint = new URL(path, `${base.replace(/\/+$/, "")}/`);
+        const encoded = JSON.stringify(payload);
+        markSent(capture, encoded);
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${key}`,
+            "Content-Type": "application/json",
+          },
+          body: encoded,
+          signal,
+        });
+        Object.assign(capture, responseHeaders(response.status, response.headers));
+        if (response.status !== 200) {
+          throw embeddingError(response.status);
+        }
+        return response.json();
+      },
+    );
   } catch (error) {
-    await meterFailure(null);
+    if (error instanceof SourceError) throw error;
     if (error instanceof SyntaxError) embeddingConfigError();
     throw embeddingError();
   }
-  const output = body as {
+
+  const output = observed.value as {
     data?: unknown;
     embeddings?: unknown;
     usage?: { total_tokens?: unknown };
@@ -727,8 +1069,13 @@ async function httpEmbeddingBatch(
   } | null;
   return {
     rows: providerName === "jina" ? output?.data : output?.embeddings,
-    tokens: providerName === "jina" ? output?.usage?.total_tokens : output?.prompt_eval_count,
+    tokens:
+      providerName === "jina"
+        ? output?.usage?.total_tokens
+        : output?.prompt_eval_count,
     model: typeof output?.model === "string" ? output.model : undefined,
+    providerCallId: observed.providerCallId,
+    snapshot: observed.snapshot,
   };
 }
 
@@ -775,55 +1122,33 @@ async function recordEmbeddingUsage(
       output_tokens: 0,
     });
   } catch {
-    console.warn(
-      JSON.stringify({
-        event: "embedding_usage_event_failed",
-        project_id: scope.projectId,
-      }),
-    );
+    emitStructuredLog({ event: "embedding_usage_event_failed", project_id: scope.projectId, outcome: "error" }, "warn");
   }
 }
 
-function numericUsageFromError(error: unknown): unknown {
+function rawErrorUsage(error: unknown) {
   if (!error || typeof error !== "object") return null;
-  const record = error as Record<string, unknown>;
-  for (const candidate of [record, record.error, record.body]) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const usage = (candidate as Record<string, unknown>).usage;
-    if (!usage || typeof usage !== "object") continue;
-    const raw = usage as Record<string, unknown>;
-    const details = raw.input_tokens_details as Record<string, unknown> | null;
-    const writes = details?.cache_write_tokens_details as Record<
-      string,
-      unknown
-    > | null;
-    return {
-      invalid_token_usage: invalidTokenUsage(raw),
-      invalid_cache_usage: invalidCacheUsage(raw),
-      input_tokens: safeUsageValue(raw.input_tokens ?? raw.prompt_tokens),
-      output_tokens: safeUsageValue(raw.output_tokens),
-      total_tokens: safeUsageValue(raw.total_tokens),
-      input_tokens_details: {
-        cached_tokens: safeUsageValue(details?.cached_tokens),
-        cache_write_tokens: safeUsageValue(details?.cache_write_tokens),
-        cache_write_tokens_details: {
-          ttl_30m_tokens: safeUsageValue(writes?.ttl_30m_tokens),
-          ttl_12h_tokens: safeUsageValue(writes?.ttl_12h_tokens),
-        },
-      },
-    };
+  const captured = capturedErrorUsage.get(error);
+  if (captured) return captured;
+  for (const candidate of [error, read(error, "error"), read(error, "body")]) {
+    const usage = read(candidate, "usage");
+    if (isRecord(usage)) return usage;
   }
   return null;
 }
-export function errorUsage(error: unknown): unknown {
-  if (!error || typeof error !== "object") return null;
-  return capturedErrorUsage.get(error) ?? numericUsageFromError(error);
-}
-
-function safeUsageValue(value: unknown): number | null {
-  return Number.isSafeInteger(value) && Number(value) >= 0
-    ? Number(value)
-    : null;
+export function errorUsage(error: unknown) {
+  const raw = rawErrorUsage(error);
+  if (!raw) return null;
+  return diagnose(() => {
+    const cache = summarizeCacheUsage(raw);
+    return {
+      invalid_token_usage: invalidTokenUsage(raw), invalid_cache_usage: invalidCacheUsage(raw),
+      input_tokens: safeUsageValue(raw.input_tokens ?? raw.prompt_tokens),
+      output_tokens: safeUsageValue(raw.output_tokens), total_tokens: safeUsageValue(raw.total_tokens),
+      input_tokens_details: { cached_tokens: cache.cached_tokens, cache_write_tokens: cache.cache_write_tokens,
+        cache_write_tokens_details: { ttl_30m_tokens: cache.cache_write_30m_tokens, ttl_12h_tokens: cache.cache_write_12h_tokens } },
+    };
+  }) ?? null;
 }
 
 function invalidTokenUsage(data: Record<string, unknown> | null): boolean {

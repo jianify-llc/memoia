@@ -238,7 +238,7 @@ export async function consumeFactFlush(
           );
           for (const { id: appendId } of ready.rows) {
             budget.assertCanStartWork();
-            await prepareFactAppend(
+            const outputLimited = await prepareFactAppend(
               slice,
               scope,
               id,
@@ -247,6 +247,7 @@ export async function consumeFactFlush(
               budget,
               readConfig,
             );
+            if (outputLimited) break;
           }
           // The normal path checks ownership and inputs in the publication transaction.
           const { rows } = await db.query(

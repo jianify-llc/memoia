@@ -8,11 +8,12 @@ import {
 import { consume, reconcile } from "./maintenance.js";
 import { purgeExpiredInputs } from "./facts.js";
 import { inSpan } from "./observability.js";
+import { withInvocationLogBudget } from "./telemetry.js";
 import { InactiveUserError, purgeExpiredUsage } from "./db.js";
 
 const app = createApp(createCloudflareRuntime);
 export default {
-  fetch(request: Request, env: CloudflareRuntimeEnv, ctx: ExecutionContext) {
+  fetch: withInvocationLogBudget((request: Request, env: CloudflareRuntimeEnv, ctx: ExecutionContext) => {
     const scopedEnv = Object.assign(Object.create(env), {
       tracing: ctx.tracing,
       waitUntil: (work: Promise<void>) => ctx.waitUntil(work),
@@ -26,12 +27,12 @@ export default {
       const response = await app.fetch(request, scopedEnv, ctx);
       return response;
     });
-  },
-  async queue(
+  }),
+  queue: withInvocationLogBudget(async (
     batch: MessageBatch<Wakeup>,
     env: CloudflareRuntimeEnv,
     ctx?: ExecutionContext,
-  ) {
+  ) => {
     for (const message of batch.messages) {
       const runtime = createCloudflareRuntime(
         Object.assign(Object.create(env), {
@@ -79,12 +80,12 @@ export default {
         await closeRuntime(runtime);
       }
     }
-  },
-  async scheduled(
+  }),
+  scheduled: withInvocationLogBudget(async (
     event: ScheduledController,
     env: CloudflareRuntimeEnv,
     ctx?: ExecutionContext,
-  ) {
+  ) => {
     if (env.MEMOIA_WRITES_ENABLED === "false") return;
     const runtime = createCloudflareRuntime(
       Object.assign(Object.create(env), { tracing: ctx?.tracing }),
@@ -112,5 +113,5 @@ export default {
     } finally {
       await closeRuntime(runtime);
     }
-  },
+  }),
 } satisfies ExportedHandler<CloudflareRuntimeEnv, Wakeup>;

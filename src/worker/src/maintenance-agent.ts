@@ -18,13 +18,23 @@ import {
 } from "@jianify/legato";
 import { z } from "zod";
 import instructions from "../prompts/maintenance.md";
-import { inSpan } from "./observability.js";
 import {
+  diagnose,
+  emitStructuredLog,
+  summarizePromptCacheDiagnostics,
+  type PromptCacheDiagnosticsSummary,
+} from "./observability.js";
+import {
+  emitResponsesObservationLog,
   provider,
   recordUsage,
   errorUsage,
   isProviderQuotaError,
+  observeResponsesCall,
+  observeResponsesRequest,
+  resolveOpenAITransport,
   supportsPromptCache,
+  type ResponsesDiagnostics,
 } from "./models.js";
 import { SourceError } from "./errors.js";
 import {
@@ -161,7 +171,6 @@ export class References {
 export class MaintenanceModel extends OpenAIResponsesModel {
   private previous: OpenAI.Responses.Response | null = null;
   private requests = 0;
-  private requestedReasoningEffort: string | null = null;
   constructor(
     client: OpenAI,
     readonly context: MaintenanceContext,
@@ -221,8 +230,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
         },
         ...(body.input ?? []),
       ];
-    this.requestedReasoningEffort =
-      typeof body.reasoning?.effort === "string" ? body.reasoning.effort : null;
+    observeResponsesRequest(request, body);
     return built;
   }
   protected override async _fetchResponse(
@@ -266,6 +274,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
       next = { ...request, input, previousResponseId: this.previous.id };
     }
     const budget = this.continuation?.budget;
+    let attemptIndex = 0;
     for (const tier of ["flex", "default"] as const) {
       this.context.active();
       const timeout = budget?.requestTimeout(600_000, 0);
@@ -274,31 +283,53 @@ export class MaintenanceModel extends OpenAIResponsesModel {
       const signals = [next.signal, budget?.signal, requestTimeout].filter(
         (signal): signal is AbortSignal => signal !== undefined,
       );
+      const signal = signals.length ? AbortSignal.any(signals) : undefined;
       const started = Date.now();
       const requestNumber = ++this.requests;
-      this.requestedReasoningEffort = null;
+      const diagnostics: ResponsesDiagnostics = {
+        kind: "agent_loop",
+        transport: resolveOpenAITransport(this.context.runtime),
+        project_id: this.context.claim.projectId,
+        operation_id: this.context.claim.id,
+        request_number: requestNumber,
+        attempt: ++attemptIndex,
+        timeout_ms: timeout ?? 600_000,
+        timeout_kind:
+          timeout !== undefined
+            ? "client_budget_abort_signal"
+            : "sdk_client_timeout",
+        requestTimedOut: () => requestTimeout?.aborted === true,
+        signal,
+      };
       try {
-        const response = await inSpan(
+        const attempt = {
+          ...next,
+          signal,
+          modelSettings: {
+            ...next.modelSettings,
+            providerData: {
+              ...next.modelSettings.providerData,
+              service_tier: tier,
+            },
+          },
+        };
+        const response = await observeResponsesCall(
           this.context.runtime.tracing,
-          "memoia.model",
-          { kind: "agent_loop", operation_id: this.context.claim.id },
-          () =>
-            super._fetchResponse(
-              {
-                ...next,
-                signal: signals.length ? AbortSignal.any(signals) : undefined,
-                modelSettings: {
-                  ...next.modelSettings,
-                  providerData: {
-                    ...next.modelSettings.providerData,
-                    service_tier: tier,
-                  },
-                },
-              },
-              false,
-            ),
+          attempt,
+          diagnostics,
+          () => super._fetchResponse(attempt, false),
         );
-        recordCacheDiagnostics(response, this.context.claim.id, requestNumber);
+        recordCacheDiagnostics(
+          diagnostics.response?.prompt_cache_diagnostics ??
+            diagnose(() =>
+              summarizePromptCacheDiagnostics(response.prompt_cache_diagnostics),
+            ) ??
+            null,
+          this.context.claim.id,
+          requestNumber,
+          diagnostics.provider_call_id ?? null,
+          diagnostics.snapshot?.outcome ?? "unknown",
+        );
         await recordUsage(
           this.context.runtime,
           this.context.claim.projectId,
@@ -308,11 +339,10 @@ export class MaintenanceModel extends OpenAIResponsesModel {
             model: response.model,
             service_tier: response.service_tier,
             requested_service_tier: tier,
-            reasoning_effort: response.reasoning?.effort,
-            requested_reasoning_effort: this.requestedReasoningEffort,
             userId: this.context.claim.userId,
             requestedModel: this.context.config.llm_model,
           },
+          diagnostics,
         );
         if (
           response.status !== "completed" ||
@@ -356,20 +386,15 @@ export class MaintenanceModel extends OpenAIResponsesModel {
         }
         this.context.active();
         this.previous = response;
-        console.info(
-          JSON.stringify({
-            event: "maintenance_response",
-            operation_id: this.context.claim.id,
-            tier,
-            elapsed_ms: Date.now() - started,
-            tool_names: response.output
-              .filter((v) => v.type === "function_call")
-              .map((v) => v.name),
-          }),
-        );
+        emitStructuredLog({
+          event: "maintenance_response", provider_call_id: diagnostics.provider_call_id ?? null,
+          trace_id: diagnostics.snapshot?.trace_id ?? null, span_id: diagnostics.snapshot?.span_id ?? null,
+          operation_id: this.context.claim.id, tier, elapsed_ms: Date.now() - started,
+          outcome: "ok", tool_names: diagnostics.response?.function_call_names ?? null,
+        });
         return response;
       } catch (error) {
-        if (error instanceof OpenAI.APIError)
+        if (error instanceof OpenAI.APIError) {
           await recordUsage(
             this.context.runtime,
             this.context.claim.projectId,
@@ -379,9 +404,21 @@ export class MaintenanceModel extends OpenAIResponsesModel {
               userId: this.context.claim.userId,
               requestedModel: this.context.config.llm_model,
               requested_service_tier: tier,
-              requested_reasoning_effort: this.requestedReasoningEffort,
+            },
+            diagnostics,
+          );
+        } else {
+          // Pure observation log for non-APIError failures (e.g. HTTP 200 invalid JSON, build/network errors); metering stays unchanged.
+          emitResponsesObservationLog(
+            this.context.runtime,
+            this.context.claim.projectId,
+            diagnostics,
+            {
+              requestedModel: this.context.config.llm_model,
+              requested_service_tier: tier,
             },
           );
+        }
         budget?.assertActive();
         next.signal?.throwIfAborted();
         const requestTimedOut =
@@ -450,64 +487,26 @@ export class MaintenanceModel extends OpenAIResponsesModel {
     );
   }
 }
-const cacheDiagnosticTypes = new Set([
-  "cache_hit",
-  "cache_miss",
-  "comparison_response_not_found",
-  "unavailable",
-]);
-const cacheMissReasons = new Set([
-  "model_changed",
-  "prompt_cache_key_changed",
-  "service_tier_changed",
-  "tools_changed",
-  "text_format_changed",
-  "reasoning_effort_changed",
-  "verbosity_changed",
-  "context_compacted",
-  "input_changed",
-]);
 function recordCacheDiagnostics(
-  response: OpenAI.Responses.Response,
+  diagnostic: PromptCacheDiagnosticsSummary | null,
   operationId: string,
   request: number,
+  providerCallId: string | null,
+  outcome: string,
 ) {
   // Provider diagnostics and the logging sink never determine completion or retry.
-  try {
-    const diagnostic: unknown = response.prompt_cache_diagnostics;
-    if (!diagnostic || typeof diagnostic !== "object") return;
-    const value = diagnostic as Record<string, unknown>;
-    if (typeof value.type !== "string" || !cacheDiagnosticTypes.has(value.type))
-      return;
-    const count = (name: string) => {
-      const n = value[name];
-      return typeof n === "number" && Number.isSafeInteger(n) && n >= 0
-        ? n
-        : null;
-    };
-    console.info(
-      JSON.stringify({
-        event: "llm_cache_diagnostic",
-        kind: "agent_loop",
-        operation_id: operationId,
-        request,
-        type: value.type,
-        reason:
-          value.type === "cache_miss"
-            ? typeof value.reason === "string" &&
-              cacheMissReasons.has(value.reason)
-              ? value.reason
-              : "unknown"
-            : null,
-        comparison_reusable_tokens:
-          value.type === "cache_miss"
-            ? count("comparison_reusable_tokens")
-            : null,
-        cache_missed_tokens:
-          value.type === "cache_miss" ? count("cache_missed_tokens") : null,
-      }),
-    );
-  } catch {}
+  if (!diagnostic || diagnostic.type === null) return;
+  const { extra, ...details } = diagnostic;
+  emitStructuredLog({
+    event: "llm_cache_diagnostic",
+    provider_call_id: providerCallId,
+    kind: "agent_loop",
+    operation_id: operationId,
+    request,
+    outcome,
+    ...details,
+    ...(extra ? { extra } : {}),
+  });
 }
 const ref = z.string().min(1).max(128);
 const decision = z

@@ -98,7 +98,7 @@ Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和�
 
 直接使用首轮变化，按需补页和查找相关已有记忆，不固定预查两类派生条目。新增陈述缺少相关旧记忆时用 search_memory 发现；同一人物／故事的相关变化优先合并搜索，不按 Profile/Event 拆查询；不同主题或结果不足时仍可独立并行搜索，不设固定搜索次数。人工编辑、删除、证据或时间变化使用完整关联分页，不能以有排名上限的搜索替代受影响条目的覆盖。混合批次兼顾两者并复用已得结果。read_memory 的 ids/query 均为空时，仅返回关联本批变更 Fact 的条目；空页不代表用户没有其它相关记忆。创建前须发现相关已有条目，已返回完整候选时直接复用，不重复确认。旧 flush 恢复按当前数据发现已有条目，不能因旧 added 标记跳过发现；当前 Fact 已不存在时，仍按关联定位失效派生条目。
 
-每轮模型请求串行；同轮独立工具通过 SDK 原生配置最多并发 4 个，其余在本轮排队；相同集合、相同目标 ID 的暂存写入仍按序执行。工具上限不等于 Worker 的用户 Loop 并发数（部署配置与数据库领取决定用户间并发）。SQL 线程使用私有读集/暂存快照，返回后由事件循环先校验再合并读集；并发读取版本不一致或返回项的暂存内容已变化，整轮失败而非覆盖检查。read_changes/search 已返回完整条目，不强制再次读取；仅补查缺少的相关历史，批量查询和暂存，预留最终完成请求。工具 schema 分开表达 upsert/remove：前者必填正文和非空 Fact 支撑，画像还必填分类；后者只接受现有 ID。运行日志仅记录 Operation、请求轮次、服务等级、工具名称、数量、状态及耗时，不记录参数/正文，不启用外部 tracing。脚本化模型测试证明执行边界，真实模型验收另证规划效率与语义效果。
+每轮模型请求串行；同轮独立工具通过 SDK 原生配置最多并发 4 个，其余在本轮排队；相同集合、相同目标 ID 的暂存写入仍按序执行。工具上限不等于 Worker 的用户 Loop 并发数（部署配置与数据库领取决定用户间并发）。SQL 线程使用私有读集/暂存快照，返回后由事件循环先校验再合并读集；并发读取版本不一致或返回项的暂存内容已变化，整轮失败而非覆盖检查。read_changes/search 已返回完整条目，不强制再次读取；仅补查缺少的相关历史，批量查询和暂存，预留最终完成请求。工具 schema 分开表达 upsert/remove：前者必填正文和非空 Fact 支撑，画像还必填分类；后者只接受现有 ID。运行日志与内部 Span 记录 Operation、请求轮次、模型与非正文控制参数、服务等级、协议关联 ID（含 `response_id`、`previous_response_id`、`comparison_response_id`、`upstream_request_id`，仅限内部受控遥测）、用量与缓存诊断、工具名称、数量、状态、`outcome` 及耗时，不记录工具参数原文、Prompt/正文、推理密文/摘要或凭据，不启用外部 tracing。脚本化模型测试证明执行边界，真实模型验收另证规划效率与语义效果。
 
 代码先暂存失去全部有效 Fact 支持的受影响 Profile/Event 删除，模型无需逐条发删除命令；有独立有效支持、无事实关联的人工/legacy 条目不机械删除。发布前用读集校验支持和目标版本，防止误删并发编辑后仍有效的条目。
 
@@ -156,6 +156,7 @@ Fact 人工编辑、删除或时间证据变化时同步清理相关历史画像
 - GET users/{uid}/blobs/detail/by-id?blob_id=…、sources/detail/by-id?source_id=…：有界来源/批次及当前证据。Blob 查询优先匹配会话公开 ID，无精确匹配时可用回执中的 `blob_id`（UUID）查询没有公开 ID 的批次。
 - POST users/{uid}/flush：稳定 idempotency_key，返回固定集合及 kind=flush 的 Operation。
 - GET users/{uid}/operations/by-key?idempotency_key=…、operations/{id}：查询原回执。Source、Blob 标识与幂等键按原值放入查询参数，`.` 和 `..` 均为有效值。POST operations/{id}/retry 仅恢复 Fact flush 和维护 flush。Fact flush 复用原范围及仍有效的检查点；输入过期后，原回执持续返回 input_required。
+  `fact_output_limit` 表示模型输出达到额度而被截断，回执返回 `retryable: true`，后台已停止自动重试，原输入和有效草稿保留至原有效期，可用同一 ID 显式重试，过期后原回执转为 `input_required`、`retryable: false`。
 - GET users/{uid}/maintenance：未封闭 Blob 数量及最近 flush 状态、错误、尝试次数和固定 Blob ID。
 - DELETE users/{uid}/sources/messages/by-id?source_id=…：删除消息贡献；DELETE events/{id} 与 DELETE users/{uid} 独立。
 - POST users/{uid}/events 用 `EventInput` 新建独立 Event，正文必填，返回 201 和 ID。PATCH users/{uid}/events/{event_id} 用 `EventPatch` 提交至少一项改动，返回 204。省略字段保留当前值，可选字段传 `null` 清除，提交正文时必须为非空文本。两者都需要 write scope。新建 Event 可独立查询，未关联 Fact 时不会被 Fact-first 检索召回。编辑保留原 Fact 支撑和影响范围，支撑变化仍由统一维护处理。索引根据合并后的正文计算，提交检查 Event 版本，遇到 `write_conflict` 先读当前记录。人工写入无需生成 Blob 或排队。

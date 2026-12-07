@@ -1,12 +1,44 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { SliceBudget } from "@jianify/legato";
+import type OpenAI from "openai";
 import { Database } from "../src/db";
 import { runFactAgent } from "../src/fact-agent";
+import { extractionSchema } from "../src/extraction";
+import { consumeFactFlush, retryFactFlush } from "../src/fact-flush";
 import { MaintenanceContext } from "../src/maintenance";
 import { runMaintenance } from "../src/maintenance-agent";
 
-test("maintenance counts top-level numeric usage from actual SDK error responses", async () => {
+function usageDatabase(profile: string | null = null) {
+  const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const query: Database["query"] = async (sql, values = []) => {
+    calls.push({ sql, values });
+    const rows = sql.startsWith("SELECT profile_config") ? [{ profile_config: profile }] : [];
+    return { rows: rows as never, rowCount: 1, command: "", oid: 0, fields: [] };
+  };
+  db.query = query;
+  db.transaction = async (work) => work({ query });
+  return { db, calls };
+}
+
+function captureSpans() {
+  const spans: Array<{ name: string; attributes: Record<string, unknown>; status?: unknown }> = [];
+  const tracing = {
+    enterSpan<T>(name: string, work: (span: unknown) => T): T {
+      const span: (typeof spans)[number] = { name, attributes: {} };
+      spans.push(span);
+      return work({
+        setAttributes: (attributes: object) => Object.assign(span.attributes, attributes),
+        setAttribute: (key: string, value: unknown) => { span.attributes[key] = value; },
+        setStatus: (status: unknown) => { span.status = status; },
+      });
+    },
+  } as unknown as Tracing;
+  return { spans, tracing };
+}
+
+test("deep 503 SDK usage preserves project counters, per-user metering, and debits", async () => {
   const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
   const calls: Array<{ sql: string; values: unknown[] }> = [];
   const query: Database["query"] = async (sql, values = []) => {
@@ -58,13 +90,12 @@ test("maintenance counts top-level numeric usage from actual SDK error responses
   let requests = 0;
   globalThis.fetch = async () => {
     requests++;
-    return Response.json(
-      {
-        error: { message: "sensitive-response", code: "upstream_error" },
-        usage: { input_tokens: 17, output_tokens: 3, total_tokens: 20 },
-      },
-      { status: 503 },
-    );
+    const deepUsage = '{"nested":'.repeat(6000) + '1' + '}'.repeat(6000);
+    return new Response(`{"error":{"message":"sensitive-response","code":"upstream_error"},
+      "usage":{"extension":${deepUsage},"input_tokens":19,"output_tokens":5,"total_tokens":24,
+      "future_tokens":4,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":3,
+      "cache_write_tokens_details":{"ttl_30m_tokens":1,"ttl_12h_tokens":2}}}}`,
+      { status: 503, headers: { "content-type": "application/json" } });
   };
   console.info = (value?: unknown) => {
     logs.push(String(value));
@@ -82,26 +113,27 @@ test("maintenance counts top-level numeric usage from actual SDK error responses
       counters,
       Array.from({ length: requests }, () => [
         ["llm_input_tokens", "llm_output_tokens"],
-        [17, 3],
+        [19, 5],
       ]),
     );
-    assert.equal(
-      calls.filter((c) => c.sql.includes("UPDATE memoia.billings")).length,
-      requests,
-    );
+    const debits = calls.filter((c) => c.sql.includes("UPDATE memoia.billings"));
+    assert.deepEqual(debits.map((c) => c.values), Array.from({ length: requests }, () => ["p", 24]));
     const metered = calls.filter((c) =>
       c.sql.includes("INSERT INTO memoia.usage_events"),
     );
     assert.equal(metered.length, requests);
     assert.ok(metered.every((c) => c.values[1] === context.claim.userId));
-    assert.ok(
-      metered.every((c) => JSON.parse(String(c.values[3])).input_tokens === 17),
-    );
+    for (const row of metered) {
+      const usage = JSON.parse(String(row.values[3]));
+      assert.deepEqual([usage.input_tokens, usage.output_tokens], [19, 5]);
+      assert.deepEqual([usage.cached_tokens, usage.cache_write_tokens,
+        usage.cache_write_30m_tokens, usage.cache_write_12h_tokens], [2, 3, 1, 2]);
+    }
     const recorded = logs
       .map((s) => JSON.parse(s))
       .filter((v) => v.event === "model_usage");
     assert.equal(recorded.length, requests);
-    assert.ok(recorded.every((v) => v.total_tokens === 20));
+    assert.ok(recorded.every((v) => v.total_tokens === 24 && v.usage_fields_truncated && v.usage_extra.future_tokens === 4));
     assert.ok(
       recorded.every(
         (v) =>
@@ -228,28 +260,25 @@ test("malformed maintenance usage stops before tools, fallback or commit", async
   }
 });
 
-test("model_usage logs requested and echoed reasoning effort for fact and maintenance requests", async () => {
-  const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
-  const calls: Array<{ sql: string; values: unknown[] }> = [];
-  const query: Database["query"] = async (sql, values = []) => {
-    calls.push({ sql, values });
-    return {
-      rows: (sql.startsWith("SELECT profile_config")
-        ? [{ profile_config: null }]
-        : []) as never,
-      rowCount: 1,
-      command: "",
-      oid: 0,
-      fields: [],
-    };
+test("physical Fact and maintenance attempts report safe request and response summaries", async (t) => {
+  const { db, calls } = usageDatabase();
+  const { spans, tracing } = captureSpans();
+  const query = {
+    "api-version": "2026-10-01", "session-token": "tok-123", sig: "sig-456",
+    q: "private-search", "api-key": "key-789", prompt_version: "private-prompt-version", custom: "private-custom",
   };
-  db.query = query;
-  db.transaction = async (fn) => fn({ query });
   const runtime = {
     db,
-    env: { OPENAI_API_KEY: "local-only" },
+    env: {
+      OPENAI_API_KEY: "local-only",
+      OPENAI_BASE_URL: "https://gateway.invalid/v1",
+      MEMOIA_CONFIG: JSON.stringify({
+        llm_openai_default_query: query,
+      }),
+    },
     deadline: Date.now() + 60000,
     operationId: "op-effort",
+    tracing,
   };
   const scope = { userId: crypto.randomUUID(), projectId: "p" };
   const context = new MaintenanceContext(
@@ -286,86 +315,185 @@ test("model_usage logs requested and echoed reasoning effort for fact and mainte
     remaining_review: context.remaining(),
   });
   const oldFetch = globalThis.fetch;
-  const oldInfo = console.info;
-  const logs: string[] = [];
-  const sentEfforts: unknown[] = [];
-  console.info = (value?: unknown) => {
-    logs.push(String(value));
+  const logs: unknown[][] = [];
+  for (const method of ["info", "log", "warn", "error", "debug"] as const)
+    t.mock.method(console, method, (...args: unknown[]) => logs.push(args));
+  const sent: OpenAI.Responses.ResponseCreateParams[] = [];
+  const canaries = {
+    message: "canary-message-聊天",
+    messageId: "msg_canary_fixture",
+    prompt: "canary-prompt-说明",
+    arguments: "canary-arguments-工具",
+    encrypted: "canary-encrypted-密文",
+    summary: "canary-reasoning-摘要",
+    output: "canary-output-正文",
+    refusal: "canary-refusal-拒绝",
+    searchQuery: "canary-web-search-query",
+    error: "canary-provider-error-原文",
+    apiKey: "sk-canary-local-only-secret",
   };
+  runtime.env.OPENAI_API_KEY = canaries.apiKey;
+  const args = JSON.stringify({
+    candidate: { messages: [{ message_id: canaries.messageId, facts: [] }] },
+  });
+  const outputTokensDetails = { reasoning_tokens: 1 };
+  const facts = [
+    {
+      message_id: canaries.messageId,
+      role: "user" as const,
+      content: canaries.message,
+      occurred_at: "2026-12-07T00:00:00Z",
+    },
+  ];
+  const finish = {
+    id: "fc_fact",
+    call_id: "call_fact",
+    type: "function_call",
+    status: "completed",
+    name: "finish_facts",
+    arguments: args,
+  };
+  const runFacts = () =>
+    runFactAgent(
+      runtime,
+      scope,
+      facts,
+      new SliceBudget(
+        Date.now(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        true,
+      ),
+      null,
+      async () => {},
+    );
   let factCalls = 0;
   try {
-    globalThis.fetch = async (_input, init) => {
+    globalThis.fetch = async (url, init) => {
+      const params = new URL(String(url)).searchParams;
+      for (const [key, value] of Object.entries(query)) assert.equal(params.get(key), value);
       const body = JSON.parse(String(init?.body));
-      sentEfforts.push(body.reasoning?.effort ?? null);
-      return Response.json({
-        id: "resp_maint",
-        object: "response",
-        status: "completed",
-        model: "gpt-6-luna",
-        service_tier: "flex",
-        reasoning: { effort: "low", summary: "private-maint-summary" },
-        output: [
-          {
-            type: "message",
-            id: "msg_maint",
-            role: "assistant",
-            status: "completed",
-            content: [{ type: "output_text", text: "Done", annotations: [] }],
+      sent.push(body);
+      return Response.json(
+        {
+          id: "resp_maint",
+          object: "response",
+          status: "completed",
+          model: "gpt-6-luna",
+          service_tier: "flex",
+          instructions: canaries.prompt,
+          reasoning: { effort: "low", mode: "standard", summary: "concise", context: "all_turns" },
+          parallel_tool_calls: true,
+          tool_choice: "auto",
+          temperature: 1,
+          top_p: 0.95,
+          max_output_tokens: 32768,
+          max_tool_calls: 16,
+          top_logprobs: 0,
+          text: { verbosity: "low", format: { type: "text" } },
+          truncation: "disabled",
+          background: false,
+          prompt_cache_retention: "24h",
+          created_at: 1796600000,
+          completed_at: 1796600005,
+          prompt_cache_options: { mode: "implicit", ttl: "30m" },
+          prompt_cache_diagnostics: { type: "cache_hit" },
+          output: [
+            {
+              type: "reasoning",
+              id: "rs_maint",
+              summary: [{ type: "summary_text", text: canaries.summary }],
+              encrypted_content: canaries.encrypted,
+            },
+            {
+              type: "message",
+              id: "msg_maint",
+              role: "assistant",
+              status: "completed",
+              content: [
+                { type: "output_text", text: canaries.output, annotations: [] },
+              ],
+            },
+          ],
+          usage: {
+            input_tokens: 10,
+            output_tokens: 2,
+            total_tokens: 12,
+            input_tokens_details: { cached_tokens: 4, audio_tokens: 3 },
+            output_tokens_details: { reasoning_tokens: 1, web_search_tokens: 2 },
+            future_billable_tokens: 5,
           },
-        ],
-        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
-      });
+        },
+        {
+          headers: {
+            "x-request-id": "550e8400-e29b-41d4-a716-446655440077",
+            "cf-ray": "9876543210fedcba-NRT",
+            "content-length": "512",
+          },
+        },
+      );
     };
     await runMaintenance(context);
 
     globalThis.fetch = async (_input, init) => {
       const body = JSON.parse(String(init?.body));
-      sentEfforts.push(body.reasoning?.effort ?? null);
+      sent.push(body);
       if (++factCalls === 1) {
         return Response.json(
           {
-            error: { code: "server_error", message: "private-error-text" },
-            usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 },
+            error: {
+              code: "server_error",
+              type: "gateway-temporary-fault",
+              message: canaries.error,
+            },
+            usage: {
+              input_tokens: 5,
+              output_tokens: 1,
+              total_tokens: 6,
+              output_tokens_details: outputTokensDetails,
+            },
           },
-          { status: 503 },
+          { status: 503, headers: { "x-request-id": "req_FixtureFactError" } },
         );
       }
-      return Response.json({
-        id: "resp_fact",
-        object: "response",
-        status: "completed",
-        model: "gpt-6.1-terra",
-        service_tier: "default",
-        reasoning: { effort: "medium", summary: "private-fact-summary" },
-        output: [
-          {
-            id: "fc_fact",
-            call_id: "call_fact",
-            type: "function_call",
-            status: "completed",
-            name: "finish_facts",
-            arguments: JSON.stringify({
-              candidate: { messages: [{ message_id: "m1", facts: [] }] },
-            }),
+      return Response.json(
+        {
+          id: "resp_fact",
+          object: "response",
+          status: "completed",
+          model: "gpt-6.5-preview-2027-01-01",
+          service_tier: "default",
+          reasoning: { effort: "medium", summary: "auto" },
+          max_output_tokens: 32768,
+          prompt_cache_diagnostics: {
+            type: "cache_miss",
+            reason: "service_tier_changed",
+            comparison_reusable_tokens: 8,
+            cache_missed_tokens: 4,
           },
-        ],
-        usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
-      });
+          output: [finish],
+          usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 },
+        },
+        { headers: { "x-request-id": "req_FixtureFactDone" } },
+      );
     };
-    const budget = new SliceBudget(Date.now(), undefined, undefined, undefined, undefined, true);
-    await runFactAgent(
-      runtime,
-      scope,
-      [{ message_id: "m1", role: "user", content: "hi", occurred_at: "2026-12-07T00:00:00Z" }],
-      budget,
-      null,
-      async () => {},
-    );
+    assert.deepEqual(await runFacts(), []);
 
-    assert.deepEqual(sentEfforts, ["low", "medium", "medium"]);
-    const usageLogs = logs
-      .map((line) => JSON.parse(line))
-      .filter((entry) => entry.event === "model_usage");
+    assert.deepEqual(
+      sent.map((body) => body.reasoning?.effort),
+      ["low", "medium", "medium"],
+    );
+    const usage = () =>
+      logs
+        .flatMap(([line]) =>
+          typeof line === "string" && line.startsWith("{")
+            ? [JSON.parse(line)]
+            : [],
+        )
+        .filter((entry) => entry.event === "model_usage");
+    const usageLogs = usage();
     assert.deepEqual(
       usageLogs.map((entry) => ({
         kind: entry.kind,
@@ -398,10 +526,172 @@ test("model_usage logs requested and echoed reasoning effort for fact and mainte
         },
       ],
     );
-    const joined = logs.join("");
-    assert.equal(joined.includes("private-maint-summary"), false);
-    assert.equal(joined.includes("private-fact-summary"), false);
-    assert.equal(joined.includes("private-error-text"), false);
+    assert.deepEqual(
+      spans.map(({ name }) => name),
+      Array(3).fill("memoia.model"),
+    );
+    for (const [index, { attributes }] of spans.entries()) {
+      const body = sent[index];
+      assert.ok(
+        Object.keys(attributes).length <= 64,
+        `span ${index} exceeded 64 attrs (${Object.keys(attributes).length})`,
+      );
+      for (const [key, expected] of Object.entries({
+        provider: "openai",
+        operation: "responses.create",
+        transport: "openai_compatible",
+        requested_model: body.model,
+        requested_service_tier: body.service_tier,
+        requested_reasoning_effort: body.reasoning?.effort,
+        requested_reasoning_mode: body.reasoning?.mode,
+        requested_max_output_tokens: body.max_output_tokens,
+        input_item_count: Array.isArray(body.input)
+          ? body.input.length
+          : undefined,
+        tool_count: body.tools?.length,
+        store: body.store,
+        has_previous_response_id: false,
+        operation_id: "op-effort",
+        project_id: "p",
+        request_sent: true,
+      })) {
+        assert.equal(attributes[key], expected, `span ${index} ${key}`);
+        assert.equal(usageLogs[index][key], expected, `log ${index} ${key}`);
+      }
+      assert.equal(
+        usageLogs[index].provider_call_id,
+        attributes.provider_call_id,
+      );
+      assert.ok(!("upstream.request_id" in attributes));
+      assert.ok(!("upstream.error.code" in attributes));
+      assert.ok(!("upstream.error.type" in attributes));
+      assert.ok(!("upstream.status" in attributes));
+    }
+    assert.equal(spans[0].attributes.request_number, 1);
+    assert.equal(spans[0].attributes.http_status, 200);
+    assert.equal(spans[0].attributes.outcome, "ok");
+    assert.equal(spans[0].attributes.response_id, "resp_maint");
+    assert.equal(
+      spans[0].attributes.upstream_request_id,
+      "550e8400-e29b-41d4-a716-446655440077",
+    );
+    assert.equal(spans[0].attributes.upstream_cf_ray, "9876543210fedcba-NRT");
+    assert.equal(spans[0].attributes["usage.input_tokens_details.audio_tokens"], 3);
+    assert.equal(spans[0].attributes["usage.output_tokens_details.web_search_tokens"], 2);
+    assert.equal(spans[0].attributes["usage.future_billable_tokens"], 5);
+    assert.equal(spans[0].attributes.non_reasoning_output_tokens, 1);
+    assert.equal(spans[0].attributes.non_reasoning_output_tokens_source, "derived");
+    assert.equal(spans[0].attributes["prompt_cache_diagnostics.type"], "cache_hit");
+    assert.equal(spans[0].attributes.span_fields_omitted, true);
+    assert.ok(!("function_call_names" in spans[0].attributes));
+    assert.deepEqual(usageLogs[0].function_call_names, []);
+    assert.equal(usageLogs[0].output_text_bytes, Buffer.byteLength(canaries.output));
+    assert.equal(usageLogs[0].reasoning_summary_count, 1);
+    assert.equal(usageLogs[0].reasoning_summary_bytes, Buffer.byteLength(canaries.summary));
+    assert.equal(usageLogs[0].reasoning_summary, "concise");
+    assert.equal(usageLogs[0].reasoning_context, "all_turns");
+    assert.equal(usageLogs[0].response_parallel_tool_calls, true);
+    assert.equal(usageLogs[0].response_tool_choice, "auto");
+    assert.equal(usageLogs[0].temperature, 1);
+    assert.equal(usageLogs[0].top_p, 0.95);
+    assert.equal(usageLogs[0].max_tool_calls, 16);
+    assert.equal(usageLogs[0].top_logprobs, 0);
+    assert.equal(usageLogs[0].text_verbosity, "low");
+    assert.equal(usageLogs[0].text_format_type, "text");
+    assert.equal(usageLogs[0].truncation, "disabled");
+    assert.equal(usageLogs[0].background, false);
+    assert.equal(usageLogs[0].prompt_cache_retention, "24h");
+    assert.equal(usageLogs[0].created_at, 1796600000);
+    assert.equal(usageLogs[0].completed_at, 1796600005);
+    assert.equal(usageLogs[0].response_store, null);
+    assert.equal(usageLogs[0].response_content_length, 512);
+    assert.equal(usageLogs[0].response_body_bytes, null);
+    assert.equal(usageLogs[0].request_body_bytes, Buffer.byteLength(JSON.stringify(sent[0])));
+    assert.equal(usageLogs[0].timeout_kind, "sdk_client_timeout");
+    assert.deepEqual(usageLogs[0].request_query, { "api-version": query["api-version"] });
+    assert.equal(usageLogs[0].request_query_param_count, Object.keys(query).length);
+    assert.equal(spans[0].attributes["request_query.api-version"], query["api-version"]);
+    assert.deepEqual(usageLogs[0].prompt_cache_options, {
+      mode: "implicit",
+      ttl: "30m",
+      has_comparison_response_id: false,
+      comparison_response_id: null,
+      extra: null,
+    });
+    assert.equal(spans[1].attributes.http_status, 503);
+    assert.equal(spans[1].attributes.outcome, "http_error");
+    assert.equal(spans[1].attributes.provider_error_code, "server_error");
+    assert.equal(
+      spans[1].attributes.provider_error_type,
+      "gateway-temporary-fault",
+    );
+    assert.equal(
+      spans[1].attributes.upstream_request_id,
+      "req_FixtureFactError",
+    );
+    assert.deepEqual(spans[1].status, { code: "error" });
+    assert.equal(spans[1].attributes.reasoning_tokens, 1);
+    assert.equal(usageLogs[1].reasoning_tokens, 1);
+    assert.equal(usageLogs[1].non_reasoning_output_tokens, 0);
+    assert.equal(usageLogs[1].non_reasoning_output_tokens_source, "derived");
+    assert.equal(usageLogs[1].timeout_kind, "client_budget_abort_signal");
+    assert.equal(typeof usageLogs[1].timeout_ms, "number");
+    assert.equal(spans[2].attributes.request_message_count, 1);
+    assert.equal(spans[2].attributes.model, "gpt-6.5-preview-2027-01-01");
+    assert.equal(usageLogs[2].model, "gpt-6.5-preview-2027-01-01");
+    assert.equal(spans[2].attributes.response_id, "resp_fact");
+    assert.equal(spans[2].attributes.tool_choice, "required");
+    assert.equal(spans[2].attributes.response_status, "completed");
+    assert.equal(spans[2].attributes.reported_max_output_tokens, 32768);
+    assert.equal(
+      spans[2].attributes.upstream_request_id,
+      "req_FixtureFactDone",
+    );
+    assert.equal(spans[2].attributes.function_call_names, "finish_facts");
+    assert.deepEqual(usageLogs[2].function_call_names, ["finish_facts"]);
+    assert.deepEqual(usageLogs[2].requested_include, [
+      "reasoning.encrypted_content",
+    ]);
+    assert.deepEqual(usageLogs[2].tool_names, [
+      "read_messages",
+      "stage_facts",
+      "check_facts",
+      "finish_facts",
+    ]);
+    assert.equal(usageLogs[2].requested_parallel_tool_calls, false);
+    assert.equal(usageLogs[2].requested_stream, false);
+    const finishTool = sent[2].tools?.find((tool) => tool.type === "function" && tool.name === "finish_facts");
+    assert.ok(finishTool?.type === "function");
+    assert.match(finishTool.description ?? "", /\{"candidate": <MessageExtraction>\}/);
+    assert.match(finishTool.description ?? "", /\{"candidate": null\}/);
+    assert.equal(finishTool.strict, true);
+    assert.deepEqual(finishTool.parameters, {
+      type: "object", additionalProperties: false, $defs: extractionSchema.$defs,
+      required: ["candidate"],
+      properties: { candidate: { anyOf: [{
+        type: "object", additionalProperties: false,
+        properties: extractionSchema.properties, required: extractionSchema.required,
+      }, { type: "null" }] } },
+    });
+    assert.deepEqual(usageLogs[2].prompt_cache_diagnostics, {
+      type: "cache_miss",
+      reason: "service_tier_changed",
+      comparison_reusable_tokens: 8,
+      cache_missed_tokens: 4,
+      extra: null,
+    });
+    assert.equal(
+      spans[2].attributes["prompt_cache_diagnostics.type"],
+      "cache_miss",
+    );
+    assert.equal(
+      spans[2].attributes["prompt_cache_diagnostics.reason"],
+      "service_tier_changed",
+    );
+    assert.equal(usageLogs[2].reasoning_tokens, null);
+    assert.equal(usageLogs[2].non_reasoning_output_tokens, null);
+    assert.ok(!("reasoning_tokens" in spans[2].attributes));
+    assert.ok(!("non_reasoning_output_tokens" in spans[2].attributes));
     const usageEvents = calls
       .filter((c) => c.sql.includes("INSERT INTO memoia.usage_events"))
       .map((c) => JSON.parse(String(c.values[3])));
@@ -413,9 +703,579 @@ test("model_usage logs requested and echoed reasoning effort for fact and mainte
           !("requested_reasoning_effort" in event),
       ),
     );
+
+    let incompleteReason = "max_output_tokens";
+    globalThis.fetch = async () => {
+      factCalls++;
+      return Response.json({
+        id: "resp_fact_incomplete",
+        object: "response",
+        status: "incomplete",
+        incomplete_details: { reason: incompleteReason },
+        model: "gpt-6.1-terra",
+        output: [
+          { ...finish, name: "future_custom_tool", arguments: canaries.arguments },
+          {
+            type: "message",
+            id: "msg_refusal",
+            role: "assistant",
+            status: "incomplete",
+            content: [{ type: "refusal", refusal: canaries.refusal }],
+          },
+          {
+            type: "web_search_call",
+            id: "ws_1",
+            status: "completed",
+            action: { type: "search", query: canaries.searchQuery },
+          },
+          {
+            type: "reasoning",
+            id: "rs_fixture",
+            encrypted_content: canaries.encrypted,
+            summary: [{ type: "summary_text", text: canaries.summary }],
+          },
+          { type: "future_item", id: canaries.messageId },
+        ],
+        usage: {
+          input_tokens: 7,
+          output_tokens: 3,
+          total_tokens: 10,
+          output_tokens_details: outputTokensDetails,
+          input_tokens_details: {
+            cached_tokens: 2,
+            cache_write_tokens: 3,
+            cache_write_tokens_details: {
+              ttl_30m_tokens: 1,
+              ttl_12h_tokens: 2,
+              ttl_24h_tokens: 4,
+            },
+          },
+        },
+      });
+    };
+    await assert.rejects(runFacts(), (error: unknown) => {
+      assert.deepEqual(
+        calls.filter(({ sql }) => sql.includes("INSERT INTO memoia.usage_counters"))
+          .at(-1)?.values.slice(1, 3),
+        [["llm_input_tokens", "llm_output_tokens"], [7, 3]],
+      );
+      assert.match(String(error), /output limit/);
+      assert.equal((error as { code: string }).code, "fact_output_limit");
+      assert.equal((error as { retryable: boolean }).retryable, true);
+      return true;
+    });
+    assert.equal(factCalls, 3);
+    assert.equal(spans.length, 4);
+    assert.deepEqual(spans[3].status, { code: "error" });
+    const incomplete = usage()[3];
+    for (const [key, expected] of Object.entries({
+      http_status: 200,
+      outcome: "incomplete",
+      response_id: "resp_fact_incomplete",
+      response_status: "incomplete",
+      incomplete_reason: "max_output_tokens",
+      reasoning_tokens: 1,
+      non_reasoning_output_tokens: 2,
+      non_reasoning_output_tokens_source: "derived",
+      function_call_count: 1,
+      function_arguments_bytes: Buffer.byteLength(canaries.arguments),
+      message_item_count: 1,
+      refusal_count: 1,
+      refusal_bytes: Buffer.byteLength(canaries.refusal),
+      native_action_count: 1,
+      reasoning_item_count: 1,
+      reasoning_encrypted_bytes: Buffer.byteLength(canaries.encrypted),
+      other_output_item_count: 1,
+      cached_tokens: 2,
+      cache_write_tokens: 3,
+      cache_write_30m_tokens: 1,
+      cache_write_12h_tokens: 2,
+    })) {
+      assert.equal(incomplete[key], expected, `log ${key}`);
+      if (key in spans[3].attributes) {
+        assert.equal(spans[3].attributes[key], expected, `span ${key}`);
+      }
+    }
+    assert.equal(
+      spans[3].attributes[
+        "usage.input_tokens_details.cache_write_tokens_details.ttl_24h_tokens"
+      ],
+      4,
+    );
+    assert.deepEqual(incomplete.native_action_types, { web_search_call: 1 });
+    assert.deepEqual(incomplete.output_item_types, {
+      function_call: 1,
+      message: 1,
+      web_search_call: 1,
+      reasoning: 1,
+      future_item: 1,
+    });
+    assert.deepEqual(incomplete.output_item_statuses, {
+      completed: 2,
+      incomplete: 1,
+    });
+    assert.deepEqual(incomplete.function_call_names, ["future_custom_tool"]);
+    incompleteReason = "content_filter";
+    await assert.rejects(runFacts(), { code: "invalid_model_output", retryable: true });
+    const observed = JSON.stringify({ logs, spans });
+    for (const [key, value] of Object.entries(query))
+      if (key !== "api-version") assert.ok(!observed.includes(value), key);
+    for (const value of Object.values(canaries))
+      assert.ok(!observed.includes(value), value);
+    const prompt = sent[0].instructions;
+    assert.ok(prompt && prompt.length > 100);
+    const promptLine = prompt.split("\n").find((line) => line.length > 30);
+    assert.ok(promptLine);
+    assert.ok(!observed.includes(promptLine.slice(0, 30)));
   } finally {
     globalThis.fetch = oldFetch;
-    console.info = oldInfo;
+    await db.close();
+  }
+});
+
+test("Fact flush stops at an output-limited append and recovers the same overlapping range", async (t) => {
+  const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
+  t.after(() => db.close());
+  t.mock.method(console, "info", () => {});
+  const scope = { userId: crypto.randomUUID(), projectId: "p" };
+  const id = crypto.randomUUID(), appendId = crypto.randomUUID(), laterId = crypto.randomUUID(), owner = crypto.randomUUID();
+  const operation = {
+    id, kind: "fact_flush", user_id: scope.userId, project_id: scope.projectId,
+    request: { append_operation_ids: [appendId, laterId].sort() },
+  };
+  const messages = [{
+    message_id: "msg_stoploss", role: "user", content: "My trip is on Friday.",
+    occurred_at: "2026-12-07T00:00:00Z",
+  }];
+  const draft = { messages: [{ message_id: messages[0].message_id, facts: [] }] };
+  const request = { messages, fact_draft: { input_revision: "0", draft, evidenceIds: [] } };
+  const inputExpires = new Date(Date.now() + 86_400_000);
+  const append = {
+    id: appendId, status: "processing", error: null as { code: string; retryable: boolean } | null,
+    attempts: 0, generation: 0, available_at: null as Date | null, input_expires_at: inputExpires,
+    request: request as { messages: typeof messages; fact_draft?: typeof request.fact_draft; fact_prepared?: unknown },
+  };
+  const laterMessage = { ...messages[0], message_id: "msg_later", content: "I return on Monday." };
+  const later = { ...append, id: laterId, request: { messages: [...messages, laterMessage] } as typeof append.request };
+  const appends = [append, later];
+  const task = {
+    id, status: "pending", run_attempts: 0, lease_id: null as string | null,
+    started_at: new Date(), lease_expires_at: new Date(Date.now() + 180_000),
+    last_failure: null as { resultCode: string; retryable: boolean } | null,
+    next_run_at: new Date(), last_dispatch_attempt_at: null,
+  };
+  const counters: unknown[][] = [];
+  const queued: unknown[] = [];
+  const query: Database["query"] = async (sql, values = []) => {
+    let rows: unknown[] = [];
+    let rowCount = 1;
+    if (sql.startsWith("SELECT request FROM")) rows = [operation];
+    else if (sql.includes("SET status='running'")) {
+      assert.equal(values[0], id);
+      if (values[3] && (values[3] as string[]).includes(task.status)) {
+        task.lease_id = owner;
+        task.status = "running";
+        task.run_attempts++;
+        rows = [task];
+      }
+    } else if (sql.includes("SELECT a.id FROM")) rows = appends.map(({ id }) => ({ id }));
+    else if (sql.startsWith("WITH append AS")) {
+      const current = appends.find(({ id }) => id === values[1])!;
+      // Simulate pendingInputs assigning a shared message to the first active append.
+      const earlierIds = new Set(appends.slice(0, appends.indexOf(current))
+        .filter((item) => item.status === "processing").flatMap((item) => item.request.messages.map((message) => message.message_id)));
+      rows = [{ attempts: current.attempts, generation: current.generation, input_revision: "0",
+        reviewed: null, draft: current.request.fact_draft,
+        messages: current.request.messages.filter((message) => !earlierIds.has(message.message_id)) }];
+    }
+    else if (sql.startsWith("SELECT profile_config")) rows = [{ profile_config: null }];
+    else if (sql.includes("INSERT INTO memoia.usage_counters")) counters.push(values.slice(1, 3));
+    else if (sql.includes("INSERT INTO memoia.usage_events") || sql.includes("UPDATE memoia.billings")) {}
+    else if (sql.includes("UPDATE memoia.memory_operations o SET attempts=$6")) {
+      const current = appends.find(({ id }) => id === values[3])!;
+      assert.deepEqual(values.slice(5, 8), [1, false, null]);
+      assert.equal(values[9], true);
+      assert.match(sql, /request=CASE WHEN \$10 THEN o\.request/);
+      assert.match(sql, /input_expires_at=CASE WHEN \$10 THEN o\.input_expires_at END/);
+      current.status = values[6] ? "processing" : "failed";
+      current.attempts = Number(values[5]);
+      current.error = JSON.parse(String(values[8]));
+    } else if (sql.includes("SET request=jsonb_set")) {
+      assert.equal(values[3], appendId);
+      assert.equal(values[7], append.generation);
+      if (values[5] === "fact_prepared") append.request.fact_prepared = JSON.parse(String(values[6]));
+    } else if (sql.startsWith("UPDATE memoia.queue_tasks SET updated_at")) {
+      assert.deepEqual(values, [id, owner]);
+    } else if (sql.includes("SELECT a.id,a.blob_id,a.status")) {
+      rows = appends.map((item) => ({ ...item, expired: false, ready: Boolean(item.request.fact_prepared) }));
+    } else if (sql.includes("SET\n      status=CASE WHEN $8 THEN 'manual'")) {
+      assert.deepEqual(values.slice(0, 8), [id, owner, "fact_output_limit", true, null, [5, 15, 60], null, true]);
+      task.last_failure = { resultCode: String(values[2]), retryable: Boolean(values[3]) };
+      task.status = values[7] ? "manual" : "retry_wait";
+      task.lease_id = null;
+      rows = [task];
+    } else if (sql.startsWith("SELECT id,blob_id,kind")) rows = [operation];
+    else if (sql.startsWith("SELECT t.id,") && sql.includes('"queue_tasks"')) rows = [task];
+    else if (sql.includes("SELECT bool_or(input_expires_at")) {
+      assert.deepEqual(values, [id]);
+      rows = [{ expired: !append.input_expires_at, rejected: append.error?.retryable !== true }];
+    } else if (sql.includes("SET status='processing',generation=")) {
+      assert.deepEqual(values, [id]);
+      for (const item of appends) {
+        item.status = "processing";
+        item.attempts = 0;
+        item.error = null;
+        item.generation++;
+      }
+      rowCount = appends.length;
+    } else if (sql.includes("SET request=request-'fact_draft'")) {
+      // The simulated input is still unprocessed, so the draft is usable on recovery.
+      rowCount = 0;
+    } else if (sql.includes("SET status='pending',finished_at=NULL")) {
+      assert.deepEqual(values, [id]);
+      task.status = "pending";
+      task.last_failure = null;
+      rows = [task];
+    } else if (sql.includes("SET status='queued',dispatch_attempts=")) {
+      assert.deepEqual(values, [id, null]);
+      task.status = "queued";
+      rows = [task];
+    } else if (sql.includes("AS task_input_expired")) {
+      rows = [{ ...operation, task_status: task.status, task_last_failure: task.last_failure, task_input_expired: false }];
+    } else assert.fail(`Unexpected SQL: ${sql}`);
+    return { rows: rows as never, rowCount, command: "", oid: 0, fields: [] };
+  };
+  db.query = query;
+  db.transaction = async (work) => work({ query });
+  const inputs: string[] = [];
+  const runtime = {
+    db,
+    env: { OPENAI_API_KEY: "fixture-only", MAINTENANCE_ENABLED: "true" },
+    deadline: Infinity,
+    maintenanceWakeup: { send: async (message: unknown) => { queued.push(message); } },
+    modelFetch: (async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      const input = JSON.stringify(body.input);
+      inputs.push(input);
+      if (inputs.length === 2 && task.run_attempts === 2) {
+        return Response.json({ id: "resp_recovered", status: "completed",
+          output: [{ type: "function_call", id: "fc_recovered", call_id: "call_recovered", status: "completed",
+            name: "finish_facts", arguments: JSON.stringify({ candidate: null }) }],
+          usage: { input_tokens: 21, output_tokens: 4, total_tokens: 25 } });
+      }
+      return Response.json({
+        id: "resp_truncated", status: "incomplete", incomplete_details: { reason: "max_output_tokens" },
+        output: [], usage: { input_tokens: 21, output_tokens: 32_768, total_tokens: 32_789 },
+      });
+    }) as typeof fetch,
+  };
+  const wakeup = { kind: "fact_flush", operation_id: id, user_id: scope.userId, project_id: scope.projectId } as const;
+  await consumeFactFlush(runtime, wakeup);
+  assert.equal(append.status, "failed");
+  assert.equal(append.available_at, null);
+  assert.deepEqual(append.error, { code: "fact_output_limit", retryable: true });
+  assert.ok(append.request === request);
+  assert.equal(append.input_expires_at, inputExpires);
+  assert.equal(later.status, "processing");
+  assert.equal(task.status, "manual");
+  await consumeFactFlush(runtime, wakeup);
+  assert.equal(inputs.length, 1);
+  assert.ok(inputs[0].includes("msg_stoploss") && !inputs[0].includes("msg_later"));
+  assert.deepEqual(counters, [[["llm_input_tokens", "llm_output_tokens"], [21, 32_768]]]);
+  const recovered = await retryFactFlush(runtime, scope, id);
+  assert.equal(recovered.operation_id, id);
+  assert.equal(recovered.status, "processing");
+  assert.deepEqual(queued, [wakeup]);
+  assert.equal(append.request.fact_draft?.draft, draft);
+  await consumeFactFlush(runtime, wakeup);
+  assert.equal(inputs.length, 3);
+  assert.equal(inputs[1], inputs[0]);
+  assert.ok(inputs[2].includes("msg_later") && !inputs[2].includes("msg_stoploss"));
+  assert.ok(append.request.fact_prepared);
+  assert.equal(later.error?.code, "fact_output_limit");
+});
+
+test("HTTP 200 invalid JSON produces both span and observation log without changing maintenance metering", async (t) => {
+  const { db, calls } = usageDatabase();
+  const { spans, tracing } = captureSpans();
+  const logs: Array<Record<string, unknown>> = [];
+  t.mock.method(console, "info", (raw: unknown) => {
+    logs.push(JSON.parse(String(raw)));
+  });
+  const runtime = {
+    db,
+    env: { OPENAI_API_KEY: "local-only" },
+    deadline: Date.now() + 60_000,
+    operationId: "op-bad-json",
+    tracing,
+  };
+  const scope = { userId: crypto.randomUUID(), projectId: "p-json" };
+  const context = new MaintenanceContext(
+    runtime,
+    {
+      ...scope,
+      id: "op-bad-json",
+      owner: crypto.randomUUID(),
+      blobIds: [],
+      changes: [],
+    },
+    async () => {},
+  );
+  context.config = {
+    llm_model: "gpt-6-luna",
+    reasoning_effort: "high",
+    language: "en",
+    embedding_provider: "openai",
+    embedding_model: "text-embedding-3-large",
+    embedding_dim: 1536,
+    embedding_batch_size: 64,
+    embedding_max_token_size: 8192,
+    enable_event_embedding: false,
+    profile_topics: [],
+    event_tag_definitions: [],
+    source_max_input_tokens: 16384,
+    source_context_window_tokens: 131072,
+    source_output_reserve_tokens: 32768,
+  };
+  context.readChanges = async () => ({
+    items: [],
+    next_cursor: null,
+    remaining_review: context.remaining(),
+  });
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response("{invalid-json-private-body", {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "x-request-id": "gw-json-550e8400-e29b-41d4-a716-446655440088",
+      },
+    });
+  try {
+    await assert.rejects(runMaintenance(context), SyntaxError);
+    assert.equal(
+      calls.filter((c) => c.sql.includes("INSERT INTO memoia.usage_")).length,
+      0,
+      "maintenance recordUsage trigger stays unchanged for non-APIError SyntaxError",
+    );
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0].attributes.http_status, 200);
+    assert.equal(spans[0].attributes.request_sent, true);
+    assert.equal(spans[0].attributes.outcome, "parse_error");
+    assert.equal(
+      spans[0].attributes.upstream_request_id,
+      "gw-json-550e8400-e29b-41d4-a716-446655440088",
+    );
+    assert.deepEqual(spans[0].status, { code: "error" });
+    const maintLogs = logs.filter((l) => l.event === "model_usage");
+    assert.equal(maintLogs.length, 1);
+    assert.equal(
+      maintLogs[0].provider_call_id,
+      spans[0].attributes.provider_call_id,
+    );
+    assert.equal(maintLogs[0].http_status, 200);
+    assert.equal(maintLogs[0].outcome, "parse_error");
+    assert.equal(maintLogs[0].usage_known, false);
+
+    // Fact path also emits both Span and log on HTTP 200 invalid JSON.
+    await assert.rejects(
+      runFactAgent(
+        runtime,
+        scope,
+        [
+          {
+            message_id: "m1",
+            role: "user",
+            content: "hello",
+            occurred_at: "2026-12-07T00:00:00Z",
+          },
+        ],
+        new SliceBudget(
+          Date.now(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        ),
+        null,
+        async () => {},
+      ),
+      SyntaxError,
+    );
+    assert.equal(spans.length, 2);
+    assert.equal(spans[1].attributes.http_status, 200);
+    assert.equal(spans[1].attributes.outcome, "parse_error");
+    const allUsageLogs = logs.filter((l) => l.event === "model_usage");
+    assert.equal(allUsageLogs.length, 2);
+    assert.equal(
+      allUsageLogs[1].provider_call_id,
+      spans[1].attributes.provider_call_id,
+    );
+    assert.notEqual(
+      allUsageLogs[0].provider_call_id,
+      allUsageLogs[1].provider_call_id,
+    );
+    assert.ok(!JSON.stringify({ logs, spans }).includes("private-body"));
+  } finally {
+    globalThis.fetch = oldFetch;
+    await db.close();
+  }
+});
+
+test("Fact and maintenance entrypoints preserve per-user metering when logger and tracer throw", async (t) => {
+  const { db, calls } = usageDatabase(JSON.stringify({ fact_reasoning_effort: "none", fact_temperature: 0.2 }));
+  const brokenTracing = {
+    enterSpan<T>(_name: string, work: (span: unknown) => T): T {
+      return work({
+        setAttributes() {
+          throw new Error("tracer attr boom");
+        },
+        setAttribute() {
+          throw new Error("tracer attr boom");
+        },
+        setStatus() {
+          throw new Error("tracer status boom");
+        },
+      });
+    },
+  } as unknown as Tracing;
+  t.mock.method(console, "info", () => {
+    throw new Error("logger boom");
+  });
+  const scope = { userId: crypto.randomUUID(), projectId: "p-iso" };
+  const runtime = {
+    db,
+    env: { OPENAI_API_KEY: "local-only" },
+    deadline: Date.now() + 60_000,
+    operationId: "op-iso",
+    tracing: brokenTracing,
+  };
+  const context = new MaintenanceContext(
+    runtime,
+    {
+      ...scope,
+      id: "op-iso",
+      owner: crypto.randomUUID(),
+      blobIds: [],
+      changes: [],
+    },
+    async () => {},
+  );
+  context.config = {
+    llm_model: "gpt-6-luna",
+    reasoning_effort: "high",
+    language: "en",
+    embedding_provider: "openai",
+    embedding_model: "text-embedding-3-large",
+    embedding_dim: 1536,
+    embedding_batch_size: 64,
+    embedding_max_token_size: 8192,
+    enable_event_embedding: false,
+    profile_topics: [],
+    event_tag_definitions: [],
+    source_max_input_tokens: 16384,
+    source_context_window_tokens: 131072,
+    source_output_reserve_tokens: 32768,
+  };
+  context.readChanges = async () => ({
+    items: [],
+    next_cursor: null,
+    remaining_review: context.remaining(),
+  });
+  const oldFetch = globalThis.fetch;
+  let fetchCount = 0;
+  try {
+    globalThis.fetch = async () => {
+      fetchCount++;
+      return Response.json({
+        id: "resp_iso_maint",
+        object: "response",
+        status: "completed",
+        model: "gpt-6-luna",
+        service_tier: "flex",
+        prompt_cache_diagnostics: { type: "cache_hit" },
+        output: [
+          {
+            type: "message",
+            id: "msg_iso",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text: "ok", annotations: [] }],
+          },
+        ],
+        usage: { input_tokens: 8, output_tokens: 2, total_tokens: 10 },
+      });
+    };
+    await runMaintenance(context);
+
+    globalThis.fetch = async (_input, init) => {
+      fetchCount++;
+      const reqBody = JSON.parse(String(init?.body));
+      assert.equal(reqBody.temperature, 0.2);
+      return Response.json({
+        id: "resp_iso_fact",
+        object: "response",
+        status: "completed",
+        model: "gpt-6.1-terra",
+        service_tier: "flex",
+        output: [
+          {
+            id: "fc_iso",
+            call_id: "call_iso",
+            type: "function_call",
+            status: "completed",
+            name: "finish_facts",
+            arguments: JSON.stringify({
+              candidate: { messages: [{ message_id: "m1", facts: [] }] },
+            }),
+          },
+        ],
+        usage: { input_tokens: 6, output_tokens: 4, total_tokens: 10 },
+      });
+    };
+    assert.deepEqual(
+      await runFactAgent(
+        runtime,
+        scope,
+        [
+          {
+            message_id: "m1",
+            role: "user",
+            content: "hello",
+            occurred_at: "2026-12-07T00:00:00Z",
+          },
+        ],
+        new SliceBudget(
+          Date.now(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        ),
+        null,
+        async () => {},
+      ),
+      [],
+    );
+    assert.equal(fetchCount, 2);
+    const userEvents = calls.filter((c) =>
+      c.sql.includes("INSERT INTO memoia.usage_events"),
+    );
+    assert.equal(userEvents.length, 2);
+    assert.ok(userEvents.every((c) => c.values[1] === scope.userId));
+    assert.equal(
+      calls.filter((c) => c.sql.includes("INSERT INTO memoia.usage_counters"))
+        .length,
+      2,
+    );
+    assert.equal(
+      calls.filter((c) => c.sql.includes("UPDATE memoia.billings")).length,
+      2,
+    );
+  } finally {
+    globalThis.fetch = oldFetch;
     await db.close();
   }
 });

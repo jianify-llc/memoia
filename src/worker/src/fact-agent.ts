@@ -21,9 +21,13 @@ import {
   errorUsage,
   getConfig,
   isProviderQuotaError,
+  observeResponsesCall,
+  observeResponsesRequest,
   provider,
   recordUsage,
+  resolveOpenAITransport,
   supportsPromptCache,
+  type ResponsesDiagnostics,
 } from "./models.js";
 import type { Runtime } from "./runtime.js";
 import {
@@ -51,11 +55,12 @@ class FactSoftYield extends TaskYield {}
 
 class FactModel extends OpenAIResponsesModel {
   completedRequest = false;
-  private requestedReasoningEffort: string | null = null;
+  private requests = 0;
   constructor(
     readonly runtime: Runtime,
     readonly scope: UserScope,
     readonly modelId: string,
+    readonly messageCount: number,
     readonly budget: SliceBudget,
     readonly assertRoundCurrent: () => void,
   ) {
@@ -88,8 +93,7 @@ class FactModel extends OpenAIResponsesModel {
         ...body.input,
       ];
     }
-    this.requestedReasoningEffort =
-      typeof body.reasoning?.effort === "string" ? body.reasoning.effort : null;
+    observeResponsesRequest(request, body);
     return built;
   }
 
@@ -99,6 +103,7 @@ class FactModel extends OpenAIResponsesModel {
   ) {
     let waitedForFlex = false;
     let tier: "flex" | "default" = "flex";
+    let attemptIndex = 0;
     while (true) {
       this.budget.assertCanFinishRound();
       this.assertRoundCurrent();
@@ -109,22 +114,37 @@ class FactModel extends OpenAIResponsesModel {
         [request.signal, this.budget.signal, deadline].filter((s): s is AbortSignal => !!s),
       );
       let response: OpenAI.Responses.Response;
-      this.requestedReasoningEffort = null;
-      try {
-        response = await super._fetchResponse(
-          {
-            ...request,
-            signal,
-            modelSettings: {
-              ...request.modelSettings,
-              timeoutMs: remaining,
-              providerData: {
-                include: ["reasoning.encrypted_content"],
-                service_tier: tier,
-              },
-            },
+      const diagnostics: ResponsesDiagnostics = {
+        kind: "fact_extraction",
+        transport: resolveOpenAITransport(this.runtime),
+        project_id: this.scope.projectId,
+        operation_id: this.runtime.operationId,
+        request_number: ++this.requests,
+        attempt: ++attemptIndex,
+        request_message_count: this.messageCount,
+        timeout_ms: remaining,
+        timeout_kind: "client_budget_abort_signal",
+        requestTimedOut: () => deadline.aborted,
+        signal,
+      };
+      const attempt = {
+        ...request,
+        signal,
+        modelSettings: {
+          ...request.modelSettings,
+          timeoutMs: remaining,
+          providerData: {
+            include: ["reasoning.encrypted_content"],
+            service_tier: tier,
           },
-          stream,
+        },
+      };
+      try {
+        response = await observeResponsesCall(
+          this.runtime.tracing,
+          attempt,
+          diagnostics,
+          () => super._fetchResponse(attempt, stream),
         );
       } catch (error) {
         await recordUsage(
@@ -136,8 +156,8 @@ class FactModel extends OpenAIResponsesModel {
             userId: this.scope.userId,
             requestedModel: this.modelId,
             requested_service_tier: tier,
-            requested_reasoning_effort: this.requestedReasoningEffort,
           },
+          diagnostics,
         );
         if (isProviderQuotaError(error))
           throw new SourceError(
@@ -203,12 +223,22 @@ class FactModel extends OpenAIResponsesModel {
           model: response.model,
           service_tier: response.service_tier,
           requested_service_tier: tier,
-          reasoning_effort: response.reasoning?.effort,
-          requested_reasoning_effort: this.requestedReasoningEffort,
           userId: this.scope.userId,
           requestedModel: this.modelId,
         },
+        diagnostics,
       );
+      if (
+        response.status === "incomplete" &&
+        response.incomplete_details?.reason === "max_output_tokens"
+      ) {
+        throw new SourceError(
+          "fact_output_limit",
+          "Fact extraction reached the provider output limit",
+          502,
+          true,
+        );
+      }
       if (
         response.status === "completed" &&
         !response.error &&
@@ -338,6 +368,7 @@ export async function runFactAgent(
     runtime,
     scope,
     model,
+    messages.length,
     budget,
     () => {
       if (roundInterrupted) throw new TaskYield();
@@ -428,7 +459,7 @@ export async function runFactAgent(
       tool({
         name: "finish_facts",
         description:
-          "Submit the full candidate, or null to confirm your staged draft.",
+          'Call with {"candidate": <MessageExtraction>} to submit the complete messages array with every initial user message bucket and all required fields, or {"candidate": null} to confirm your staged draft.',
         parameters: { ...finishSchema, required: ["candidate"] },
         errorFunction: null,
         execute: async (raw) => {
