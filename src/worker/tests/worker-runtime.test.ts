@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { execFileSync } from "node:child_process";
-import { readdirSync, rmSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
 
@@ -16,6 +16,10 @@ test(
       ["scripts/build.ts", "--outdir", directory],
       { stdio: "pipe" },
     );
+    const expectedFactInstructions = readFileSync(
+      new URL("../prompts/fact_extraction.md", import.meta.url),
+      "utf8",
+    ).trim();
     const modules = [
       { type: "ESModule" as const, path: path.join(directory, "index.js") },
       ...readdirSync(directory)
@@ -118,11 +122,7 @@ test(
                   payload.service_tier,
                   relayCalls === 3 ? "default" : "flex",
                 );
-                assert.ok(
-                  payload.instructions.includes(
-                    "Extract clear, self-contained Facts",
-                  ),
-                );
+                assert.equal(payload.instructions, expectedFactInstructions);
                 assert.deepEqual(payload.prompt_cache_options, {
                   mode: "implicit",
                   ttl: "30m",

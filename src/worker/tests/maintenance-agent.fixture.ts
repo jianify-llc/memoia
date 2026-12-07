@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { Database, LeaseLostError } from "../src/db";
 import { SourceError } from "../src/errors";
 import { MaintenanceContext } from "../src/maintenance";
@@ -240,7 +241,11 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
       requests.map((r) => r.service_tier),
       ["flex", "default", "flex"],
     );
-    assert.ok(requests[0].instructions.includes("Task and goal"));
+    const expectedInstructions = readFileSync(
+      new URL("../prompts/maintenance.md", import.meta.url),
+      "utf8",
+    );
+    assert.equal(requests[0].instructions, expectedInstructions);
     for (const body of requests) {
       assert.equal(body.instructions, requests[0].instructions);
       assert.equal(body.store, true);
