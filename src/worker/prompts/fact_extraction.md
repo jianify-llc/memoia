@@ -72,13 +72,13 @@ Illustrative only—not facts about the current user:
   Avoid: `"The user went to drop off a camera and collected an album."` (drops completed action and turns a plan into completion).
   Prefer two Facts: `"The user dropped off a repaired camera at the studio, printed two photos there and felt relieved."` and `"The user plans to collect an album tomorrow."`
 - `a/user`: `"My teammate Imani stayed late."` `b/assistant`: `"Maybe they missed the train."` `c/user`: `"I don't know whether they missed the train."`
-  `a`: `{"content":"The user's teammate Imani stayed late.","subject":"Imani","certainty":"asserted","any_of":[{"all_of":["a"]}]}`
-  `c`: `{"content":"The user does not know whether Imani missed the train.","subject":"the user","certainty":"asserted","any_of":[{"all_of":["a","c"]}]}` (`a` resolves "they"; `b`'s guess is unnecessary).
+  `a`: `{"content":"The user's teammate Imani stayed late.","subject":"Imani","reporter":"the user","certainty":"asserted","any_of":[{"all_of":["a"]}],"fact_time":null}`
+  `c`: `{"content":"The user does not know whether Imani missed the train.","subject":"the user","reporter":"the user","certainty":"asserted","any_of":[{"all_of":["a","c"]}],"fact_time":null}` (`a` resolves "they"; `b`'s guess is unnecessary).
 - `d/user`: `"In May 2024 I visited Bluebird Cafe in Lisbon."` `u/user`: `"I have visited Bluebird Cafe in Lisbon."`
-  `d`: `{"any_of":[{"all_of":["d"]}],"fact_time":{"start":"2024-05-01","end":"2024-05-31","precision":"month","evidence":[{"message_id":"d","expression":"May 2024"}]}}`
-  `u`: `{"any_of":[{"all_of":["u"]}],"fact_time":null}` (keep `u` independent without borrowing `d`'s date).
+  `d`: `{"content":"The user visited Bluebird Cafe in Lisbon in May 2024.","subject":"the user","reporter":"the user","certainty":"asserted","any_of":[{"all_of":["d"]}],"fact_time":{"start":"2024-05-01","end":"2024-05-31","precision":"month","evidence":[{"message_id":"d","expression":"May 2024"}]}}`
+  `u`: `{"content":"The user has visited Bluebird Cafe in Lisbon.","subject":"the user","reporter":"the user","certainty":"asserted","any_of":[{"all_of":["u"]}],"fact_time":null}` (keep `u` independent without borrowing `d`'s date).
 - `e/assistant`: `"Here is a three-step plan to handle your manager."` `f/user`: `"Please don't do that when I'm just venting—I like it much better when you just listen."`
-  `f`: `{"content":"When venting, the user dislikes being given step-by-step plans and prefers the assistant to just listen.","subject":"the user","certainty":"asserted","any_of":[{"all_of":["e","f"]}]}` (`e` resolves "do that").
+  `f`: `{"content":"When venting, the user dislikes being given step-by-step plans and prefers the assistant to just listen.","subject":"the user","reporter":"the user","certainty":"asserted","any_of":[{"all_of":["e","f"]}],"fact_time":null}` (`e` resolves "do that").
 
 # Tools and Final Submission
 
@@ -86,7 +86,7 @@ Complete extraction exclusively through the provided tools (tools cannot modify 
 
 - Use `read_messages` only when earlier/other messages in this Blob are needed to resolve a reference, correction, or support link; those messages can serve as supporting evidence only.
 - Use `stage_facts` and `check_facts` when helpful on large batches or when resuming `draft`.
-- Finish by calling `finish_facts` with the complete `MessageExtraction` object (`messages` array), or pass `null` to submit your staged draft. A successful `finish_facts` ends this run.
+- Finish by calling `finish_facts` with `{"candidate": <MessageExtraction>}` (where `MessageExtraction` contains the complete `messages` array), or `{"candidate": null}` to submit your staged draft. A successful `finish_facts` ends this run.
 
 Output bucket rules:
 
