@@ -465,7 +465,7 @@ test("physical Fact and maintenance attempts report safe request and response su
           status: "completed",
           model: "gpt-6.5-preview-2027-01-01",
           service_tier: "default",
-          reasoning: { effort: "medium", summary: "auto" },
+          reasoning: { effort: "none", summary: "auto" },
           max_output_tokens: 32768,
           prompt_cache_diagnostics: {
             type: "cache_miss",
@@ -483,8 +483,13 @@ test("physical Fact and maintenance attempts report safe request and response su
 
     assert.deepEqual(
       sent.map((body) => body.reasoning?.effort),
-      ["low", "medium", "medium"],
+      ["low", "none", "none"],
     );
+    for (const body of sent.slice(1)) {
+      assert.equal(body.model, "gpt-6.1-terra");
+      assert.equal(body.temperature, 0.2);
+      assert.equal(body.max_output_tokens, 32768);
+    }
     const usage = () =>
       logs
         .flatMap(([line]) =>
@@ -514,15 +519,15 @@ test("physical Fact and maintenance attempts report safe request and response su
           kind: "fact_extraction",
           requested_service_tier: "flex",
           service_tier: null,
-          requested_reasoning_effort: "medium",
+          requested_reasoning_effort: "none",
           reasoning_effort: null,
         },
         {
           kind: "fact_extraction",
           requested_service_tier: "default",
           service_tier: "default",
-          requested_reasoning_effort: "medium",
-          reasoning_effort: "medium",
+          requested_reasoning_effort: "none",
+          reasoning_effort: "none",
         },
       ],
     );
@@ -562,6 +567,10 @@ test("physical Fact and maintenance attempts report safe request and response su
         usageLogs[index].provider_call_id,
         attributes.provider_call_id,
       );
+      if (index > 0) {
+        assert.equal(attributes.requested_temperature, 0.2);
+        assert.equal(usageLogs[index].requested_temperature, 0.2);
+      }
       assert.ok(!("upstream.request_id" in attributes));
       assert.ok(!("upstream.error.code" in attributes));
       assert.ok(!("upstream.error.type" in attributes));
@@ -1122,6 +1131,73 @@ test("HTTP 200 invalid JSON produces both span and observation log without chang
     await db.close();
   }
 });
+
+const factTemperatureCases = [
+  { name: "medium omits the default temperature", profile: "fact_reasoning_effort: medium", effort: "medium" },
+  ...["minimal", "low", "medium", "high", "xhigh"].map((effort) => ({
+    name: `${effort} omits an explicitly configured temperature`,
+    profile: `fact_reasoning_effort: ${effort}\nfact_temperature: 0.6`,
+    effort,
+  })),
+  { name: "zero is sent unchanged", profile: "fact_temperature: 0", effort: "none", temperature: 0 },
+  {
+    name: "YAML null omits the temperature",
+    profile: "fact_reasoning_effort: none\nfact_temperature: null",
+    effort: "none",
+  },
+  {
+    name: "none sends the configured temperature",
+    profile: "fact_reasoning_effort: none\nfact_temperature: 0.6",
+    effort: "none",
+    temperature: 0.6,
+  },
+  { name: "the upper endpoint is sent unchanged", profile: "fact_temperature: 2", effort: "none", temperature: 2 },
+];
+
+for (const { name, profile, effort, temperature } of factTemperatureCases) {
+  test(`Fact Responses request: ${name}`, async (t) => {
+    const { db } = usageDatabase(profile);
+    t.after(() => db.close());
+    t.mock.method(console, "info", () => {});
+    const sent: OpenAI.Responses.ResponseCreateParams[] = [];
+    t.mock.method(globalThis, "fetch", async (_input: unknown, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return Response.json({
+        id: "resp_fact_temperature",
+        object: "response",
+        status: "completed",
+        model: "gpt-6.1-terra",
+        service_tier: "flex",
+        output: [{
+          id: "fc_fact_temperature",
+          call_id: "call_fact_temperature",
+          type: "function_call",
+          status: "completed",
+          name: "finish_facts",
+          arguments: JSON.stringify({ candidate: { messages: [{ message_id: "m1", facts: [] }] } }),
+        }],
+        usage: { input_tokens: 6, output_tokens: 4, total_tokens: 10 },
+      });
+    });
+    const result = await runFactAgent(
+      {
+        db,
+        env: { OPENAI_API_KEY: "local-only", OPENAI_BASE_URL: "https://model.invalid/v1" },
+        deadline: Date.now() + 60_000,
+      },
+      { userId: crypto.randomUUID(), projectId: "p" },
+      [{ message_id: "m1", role: "user", content: "hello", occurred_at: "2026-12-07T00:00:00Z" }],
+      new SliceBudget(Date.now(), undefined, undefined, undefined, undefined, true),
+      null,
+      async () => {},
+    );
+    assert.deepEqual(result, []);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].reasoning?.effort, effort);
+    assert.equal(Object.hasOwn(sent[0], "temperature"), temperature !== undefined);
+    assert.equal(sent[0].temperature, temperature);
+  });
+}
 
 test("Fact and maintenance entrypoints preserve per-user metering when logger and tracer throw", async (t) => {
   const { db, calls } = usageDatabase(JSON.stringify({ fact_reasoning_effort: "none", fact_temperature: 0.2 }));

@@ -55,7 +55,7 @@ export interface ModelConfig {
   use_timezone?: string;
   fact_llm_model?: string;
   fact_reasoning_effort?: string;
-  fact_temperature?: number;
+  fact_temperature?: number | null;
   embedding_provider: "openai" | "jina" | "ollama";
   embedding_model: string;
   embedding_dim: number;
@@ -106,8 +106,8 @@ export async function getConfigSnapshot(
     reasoning_effort:
       config.reasoning_effort ?? base.llm_reasoning_effort ?? "high",
     fact_llm_model: config.fact_llm_model ?? "gpt-6.1-terra",
-    fact_reasoning_effort: config.fact_reasoning_effort ?? "medium",
-    fact_temperature: config.fact_temperature,
+    fact_reasoning_effort: config.fact_reasoning_effort ?? "none",
+    fact_temperature: config.fact_temperature === undefined ? 0.2 : config.fact_temperature,
     language,
     use_timezone: base.use_timezone ?? "UTC",
     embedding_provider: base.embedding_provider ?? "openai",

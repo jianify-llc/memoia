@@ -491,7 +491,7 @@ export async function runFactAgent(
       maxTokens: config.source_output_reserve_tokens,
       reasoning: { effort: effort as "high", mode: "standard" },
       text: { verbosity: "low" },
-      ...(effort === "none" && config.fact_temperature !== undefined
+      ...(effort === "none" && config.fact_temperature != null
         ? { temperature: config.fact_temperature }
         : {}),
     },
