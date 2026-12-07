@@ -51,6 +51,7 @@ class FactSoftYield extends TaskYield {}
 
 class FactModel extends OpenAIResponsesModel {
   completedRequest = false;
+  private requestedReasoningEffort: string | null = null;
   constructor(
     readonly runtime: Runtime,
     readonly scope: UserScope,
@@ -87,6 +88,8 @@ class FactModel extends OpenAIResponsesModel {
         ...body.input,
       ];
     }
+    this.requestedReasoningEffort =
+      typeof body.reasoning?.effort === "string" ? body.reasoning.effort : null;
     return built;
   }
 
@@ -106,6 +109,7 @@ class FactModel extends OpenAIResponsesModel {
         [request.signal, this.budget.signal, deadline].filter((s): s is AbortSignal => !!s),
       );
       let response: OpenAI.Responses.Response;
+      this.requestedReasoningEffort = null;
       try {
         response = await super._fetchResponse(
           {
@@ -132,6 +136,7 @@ class FactModel extends OpenAIResponsesModel {
             userId: this.scope.userId,
             requestedModel: this.modelId,
             requested_service_tier: tier,
+            requested_reasoning_effort: this.requestedReasoningEffort,
           },
         );
         if (isProviderQuotaError(error))
@@ -198,6 +203,8 @@ class FactModel extends OpenAIResponsesModel {
           model: response.model,
           service_tier: response.service_tier,
           requested_service_tier: tier,
+          reasoning_effort: response.reasoning?.effort,
+          requested_reasoning_effort: this.requestedReasoningEffort,
           userId: this.scope.userId,
           requestedModel: this.modelId,
         },

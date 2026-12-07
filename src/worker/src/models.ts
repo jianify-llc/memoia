@@ -239,6 +239,8 @@ export async function recordUsage(
     model?: string | null;
     service_tier?: string | null;
     requested_service_tier?: string | null;
+    reasoning_effort?: string | null;
+    requested_reasoning_effort?: string | null;
     userId?: string;
     requestedModel?: string;
   },
@@ -298,6 +300,9 @@ export async function recordUsage(
       model: providerMetadata?.model ?? null,
       service_tier: providerMetadata?.service_tier ?? null,
       requested_service_tier: providerMetadata?.requested_service_tier ?? null,
+      reasoning_effort: providerMetadata?.reasoning_effort ?? null,
+      requested_reasoning_effort:
+        providerMetadata?.requested_reasoning_effort ?? null,
     }),
   );
   const userId = providerMetadata?.userId;

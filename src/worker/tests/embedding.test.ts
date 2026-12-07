@@ -242,6 +242,8 @@ test("usage logging contains only numeric cache counters and explicit tier metad
       model: "model-name",
       service_tier: "flex",
       requested_service_tier: "default",
+      reasoning_effort: "high",
+      requested_reasoning_effort: "medium",
     });
     const value = JSON.parse(lines[0]);
     assert.equal(value.cached_tokens, 4);
@@ -251,6 +253,8 @@ test("usage logging contains only numeric cache counters and explicit tier metad
     assert.equal(value.model, "model-name");
     assert.equal(value.service_tier, "flex");
     assert.equal(value.requested_service_tier, "default");
+    assert.equal(value.reasoning_effort, "high");
+    assert.equal(value.requested_reasoning_effort, "medium");
     assert.equal(lines[0].includes("never-log"), false);
   } finally {
     console.info = prior;

@@ -161,6 +161,7 @@ export class References {
 export class MaintenanceModel extends OpenAIResponsesModel {
   private previous: OpenAI.Responses.Response | null = null;
   private requests = 0;
+  private requestedReasoningEffort: string | null = null;
   constructor(
     client: OpenAI,
     readonly context: MaintenanceContext,
@@ -220,6 +221,8 @@ export class MaintenanceModel extends OpenAIResponsesModel {
         },
         ...(body.input ?? []),
       ];
+    this.requestedReasoningEffort =
+      typeof body.reasoning?.effort === "string" ? body.reasoning.effort : null;
     return built;
   }
   protected override async _fetchResponse(
@@ -273,6 +276,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
       );
       const started = Date.now();
       const requestNumber = ++this.requests;
+      this.requestedReasoningEffort = null;
       try {
         const response = await inSpan(
           this.context.runtime.tracing,
@@ -304,6 +308,8 @@ export class MaintenanceModel extends OpenAIResponsesModel {
             model: response.model,
             service_tier: response.service_tier,
             requested_service_tier: tier,
+            reasoning_effort: response.reasoning?.effort,
+            requested_reasoning_effort: this.requestedReasoningEffort,
             userId: this.context.claim.userId,
             requestedModel: this.context.config.llm_model,
           },
@@ -373,6 +379,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
               userId: this.context.claim.userId,
               requestedModel: this.context.config.llm_model,
               requested_service_tier: tier,
+              requested_reasoning_effort: this.requestedReasoningEffort,
             },
           );
         budget?.assertActive();

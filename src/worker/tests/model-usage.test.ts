@@ -93,6 +93,8 @@ test("numeric SDK error usage is recorded and billed without provider text", asy
     assert.equal(usage.total_tokens, 20);
     assert.equal(usage.cache_write_30m_tokens, 2);
     assert.equal(usage.cache_write_12h_tokens, 3);
+    assert.equal(usage.reasoning_effort, null);
+    assert.equal(usage.requested_reasoning_effort, null);
     assert.equal(logs.join("").includes("private-provider-text"), false);
     assert.equal(logs.join("").includes("never-log"), false);
   } finally {
