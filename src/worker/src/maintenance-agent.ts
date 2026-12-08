@@ -510,14 +510,23 @@ function recordCacheDiagnostics(
 }
 const ref = z.string().min(1).max(128);
 const decision = z
-  .object({ action: z.enum(["keep", "remove"]), id: ref })
+  .object({
+    action: z.enum(["keep", "remove"]).describe(
+      "Use keep only for unchanged non-review_required entries; use remove to explicitly delete unsupported entries.",
+    ),
+    id: ref.describe("Existing run-local ref (e.g. p1, e1); never a UUID."),
+  })
   .strict();
-const support = z.array(ref).min(1).max(100);
+const support = z.array(ref).min(1).max(100).describe(
+  "Current valid run-local Fact refs (e.g. f1, f2) supporting this entry; never UUIDs or message IDs.",
+);
 const providerRetry = retryPolicies.providerSuggested();
 const profile = z
   .object({
     action: z.literal("upsert"),
-    id: ref.nullable().optional(),
+    id: ref.nullable().optional().describe(
+      "Existing run-local Profile ref (e.g. p1) to update, or null to create.",
+    ),
     content: z.string().min(1).max(8000),
     topic: z.string().min(1).max(128),
     sub_topic: z.string().min(1).max(256),
@@ -527,14 +536,22 @@ const profile = z
 const event = z
   .object({
     action: z.literal("upsert"),
-    id: ref.nullable().optional(),
+    id: ref.nullable().optional().describe(
+      "Existing run-local Event ref (e.g. e1) to update, or null to create.",
+    ),
     content: z.string().min(1).max(16000),
     title: z.string().max(500).nullable().optional(),
     summary: z.string().max(4000).nullable().optional(),
     keywords: z.string().max(1000).nullable().optional(),
-    event_time: z.string().max(1000).nullable().optional(),
-    location: z.string().max(1000).nullable().optional(),
-    interpretation: z.string().max(4000).nullable().optional(),
+    event_time: z.string().max(1000).nullable().optional().describe(
+      "Prose description of when the experience happened based on Fact times; null when unknown.",
+    ),
+    location: z.string().max(1000).nullable().optional().describe(
+      "Fact-supported location; null when unsupported.",
+    ),
+    interpretation: z.string().max(4000).nullable().optional().describe(
+      "Grounded, clearly inferential note only when illuminating; otherwise null.",
+    ),
     event_tags: z
       .array(z.object({ tag: z.string(), value: z.string() }))
       .max(50)

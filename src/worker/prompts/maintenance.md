@@ -83,4 +83,10 @@ Submit decisions in batches via `stage_profile` and `stage_event`:
 - **Unrelated entries**: `keep` is only for non-`review_required` entries whose complete text and support remain valid.
 - **Creating & retrying**: Pass `id: null` to create. If a tool returns `staged: false`, none of that batch was applied; fix the error and resubmit using the returned `ids` (including reserved IDs for new entries). All staged changes commit atomically only at the end of the run.
 
+Example `stage_profile` payload (creating one entry with `id: null` and explicitly removing an unsupported entry):
+
+```json
+{"changes":[{"action":"upsert","id":null,"topic":"lifestyle","sub_topic":"routines","content":"...","fact_ids":["f1"]},{"action":"remove","id":"p2"}]}
+```
+
 Before finishing, verify both `remaining_review` counts are zero, valid details and support links are preserved, inferences stay grounded without clinical labels, and no tool errors remain unresolved. Finish briefly once done.
