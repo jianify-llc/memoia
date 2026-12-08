@@ -8,6 +8,8 @@ import pg from "pg";
 
 const run = promisify(execFile);
 const journal = JSON.parse(readFileSync(new URL("../migrations/meta/_journal.json", import.meta.url), "utf8"));
+const summary = (action: string, applied: number) =>
+  `memoia migrate ${action} ok: applied=${applied}, total=${journal.entries.length}, latest=${journal.entries.at(-1).tag}\n`;
 test(
   "upgrade validates the Drizzle prefix and applies pending migrations atomically",
   { skip: !process.env.MEMOIA_TEST_ADMIN_DATABASE_URL, timeout: 30000 },
@@ -23,18 +25,15 @@ test(
       return url.toString();
     });
     const cli = (action: string, url: string) =>
-      run(process.execPath, [
-        "--import",
-        "tsx",
-        "scripts/migrate.ts",
-        action,
-        "--target",
-        url,
-      ]);
+      run(
+        process.execPath,
+        ["--import", "tsx", "scripts/migrate.ts", action, "--target-env", "DATABASE_URL_POOLER"],
+        { env: { ...process.env, DATABASE_URL_POOLER: url } },
+      );
     await admin.connect();
     try {
       for (const name of names) await admin.query(`CREATE DATABASE "${name}"`);
-      await cli("init", urls[0]);
+      assert.equal((await cli("init", urls[0])).stdout, summary("init", journal.entries.length));
       const db = new pg.Client({ connectionString: urls[0] });
       await db.connect();
       try {
@@ -149,7 +148,7 @@ test(
         await db.query(
           "ALTER TABLE memoia.queue_tasks RENAME COLUMN unavailable_first_started_at TO first_started_at",
         );
-        await cli("upgrade", urls[0]);
+        assert.equal((await cli("upgrade", urls[0])).stdout, summary("upgrade", journal.entries.length - before.length));
         const after = (
           await db.query(
             "SELECT hash,created_at FROM memoia.__drizzle_migrations ORDER BY id",
@@ -184,7 +183,7 @@ test(
           ).rows[0].def,
           /first_started_at/,
         );
-        await cli("upgrade", urls[0]);
+        assert.equal((await cli("upgrade", urls[0])).stdout, summary("upgrade", 0));
         assert.deepEqual(
           (
             await db.query(

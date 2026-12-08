@@ -85,7 +85,13 @@ jobs:
           test "$(git ls-remote origin refs/heads/release | cut -f1)" = "$GITHUB_SHA"
           git fetch --no-tags origin "$GITHUB_REF"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+      - name: Migrate database
+        id: migrate
+        env:
+          DATABASE_URL_POOLER: ${{ secrets.DATABASE_URL_POOLER }}
+        run: src/worker/node_modules/.bin/tsx src/worker/scripts/migrate.ts upgrade --target-env DATABASE_URL_POOLER
       - name: Deploy approved Worker artifact
+        id: deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -99,3 +105,7 @@ jobs:
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
           MANIFEST_SHA256: ${{ needs.candidate.outputs.manifest_sha256 }}
         run: src/worker/node_modules/.bin/tsx deploy/release.ts deploy online "$RUNNER_TEMP/memoia-candidate" "$MANIFEST_SHA256" "$GITHUB_SHA"
+      - name: Summarize deployment
+        if: always()
+        run: |
+          printf '%s\n' 'Database migration: ${{ steps.migrate.outcome }}; Worker deploy: ${{ steps.deploy.outcome }}. Successful migrations remain applied; Worker rollback does not undo database migrations.' >> "$GITHUB_STEP_SUMMARY"

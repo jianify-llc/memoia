@@ -14,14 +14,24 @@ function option(name: string): string {
     throw new Error(`Missing --${name}`);
   return process.argv[i + 1];
 }
+function targetUrl(): string {
+  if (!process.argv.includes("--target-env")) return option("target");
+  if (process.argv.includes("--target"))
+    throw new Error("--target and --target-env are mutually exclusive");
+  const name = option("target-env");
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(name))
+    throw new Error("Invalid variable name for --target-env");
+  const url = process.env[name]?.trim();
+  if (!url) throw new Error(`Missing or empty environment variable: ${name}`);
+  return url;
+}
 const local = (url: string) =>
-  new pg.Client({ connectionString: url, connectionTimeoutMillis: 5_000 });
+  new pg.Client({ connectionString: url, connectionTimeoutMillis: 15_000 });
 const qualified = (schema: string, table: string) =>
   `${identifier(schema)}.${identifier(table)}`;
 
-async function main() {
+async function migrate(target: pg.Client) {
   const action = process.argv[2];
-  const target = local(option("target"));
   if (action === "init" || action === "upgrade") {
     await target.connect();
     try {
@@ -106,6 +116,9 @@ async function main() {
           );
         }
         await target.query("COMMIT");
+        process.stdout.write(
+          `memoia migrate ${action} ok: applied=${entries.length - applied}, total=${entries.length}, latest=${entries[entries.length - 1].tag}\n`,
+        );
       } catch (error) {
         await target.query("ROLLBACK");
         throw error;
@@ -161,7 +174,7 @@ async function main() {
   }
   if (action !== "copy")
     throw new Error(
-      "Usage: migrate.ts init --target URL | upgrade --target URL | bootstrap --target URL [--usage-token-limit-active N] | copy --source URL --source-schema NAME --target URL --source-quiesced",
+      "Usage: migrate.ts <init|upgrade|bootstrap|copy> (--target URL | --target-env VAR_NAME). Options: bootstrap [--usage-token-limit-active N]; copy --source URL --source-schema NAME --source-quiesced",
     );
   if (!process.argv.includes("--source-quiesced"))
     throw new Error(
@@ -372,9 +385,19 @@ async function main() {
     }
   }
 }
-main().catch((error: unknown) => {
-  process.stderr.write(
-    `${error instanceof Error ? error.message : "Migration failed"}\n`,
-  );
-  process.exitCode = 1;
-});
+async function main() {
+  let url: string | undefined;
+  let target: pg.Client | undefined;
+  try {
+    url = targetUrl();
+    target = local(url);
+    await migrate(target);
+  } catch (error) {
+    let message = error instanceof Error ? error.message : "Migration failed";
+    if (url) message = message.replaceAll(url, "[redacted]");
+    if (target?.password) message = message.replaceAll(target.password, "[redacted]");
+    process.stderr.write(`${message}\n`);
+    process.exitCode = 1;
+  }
+}
+void main();

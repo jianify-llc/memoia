@@ -29,7 +29,13 @@ jobs:
         working-directory: src/worker
       - name: Check current test SHA again before publication
         run: test "$(git ls-remote origin refs/heads/test | cut -f1)" = "$GITHUB_SHA"
+      - name: Migrate database
+        id: migrate
+        env:
+          DATABASE_URL_POOLER: ${{ secrets.DATABASE_URL_POOLER }}
+        run: src/worker/node_modules/.bin/tsx src/worker/scripts/migrate.ts upgrade --target-env DATABASE_URL_POOLER
       - name: Deploy Worker
+        id: deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -42,3 +48,7 @@ jobs:
           ADMIN_URL: ${{ secrets.ADMIN_URL }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
         run: src/worker/node_modules/.bin/tsx deploy/release.ts deploy test
+      - name: Summarize deployment
+        if: always()
+        run: |
+          printf '%s\n' 'Database migration: ${{ steps.migrate.outcome }}; Worker deploy: ${{ steps.deploy.outcome }}. Successful migrations remain applied; Worker rollback does not undo database migrations.' >> "$GITHUB_STEP_SUMMARY"
