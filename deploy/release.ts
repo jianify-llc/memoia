@@ -6,6 +6,11 @@ import { verifyArtifact } from './artifact.js';
 
 const worker = resolve(import.meta.dirname, '../src/worker');
 const wrangler = resolve(worker, 'node_modules/.bin/wrangler');
+const requiredSecretNames = ['ACCESS_TOKEN', 'OPENAI_API_KEY'];
+const runtimeSecretNames = [
+  ...requiredSecretNames, 'OPENAI_BASE_URL', 'EMBEDDING_API_KEY', 'EMBEDDING_BASE_URL',
+  'MEMOIA_CONFIG', 'ADMIN_URL', 'ADMIN_TOKEN',
+];
 function observabilityFields(observability: any) {
   return {
     enabled: observability?.enabled,
@@ -39,7 +44,7 @@ function consumerOwner(consumer: {script?: unknown, script_name?: unknown}): str
   if (typeof owner !== 'string' || !owner) throw new Error('Queue consumer owner is missing or invalid');
   return owner;
 }
-export async function release(options: {args?: string[], configPath?: string, apiBase?: string, wranglerEnv?: NodeJS.ProcessEnv, wranglerCwd?:string, now?:()=>number} = {}) {
+export async function release(options: {args?: string[], configPath?: string, apiBase?: string, secretEnv?: NodeJS.ProcessEnv, wranglerEnv?: NodeJS.ProcessEnv, wranglerCwd?:string, now?:()=>number} = {}) {
   const envDirectory=mkdtempSync(resolve(tmpdir(),'memoia-release-env-'));
   const emptyEnv=resolve(envDirectory,'empty.env');
   writeFileSync(emptyEnv,'',{mode:0o600});
@@ -54,11 +59,12 @@ export async function release(options: {args?: string[], configPath?: string, ap
   const env:NodeJS.ProcessEnv = { CI:'true', CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV:'false', CLOUDFLARE_API_TOKEN:process.env.CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID:process.env.CLOUDFLARE_ACCOUNT_ID };
   for (const key of ['PATH','HOME','TMPDIR','TMP','TEMP','SystemRoot']) if (process.env[key]) env[key]=process.env[key];
   Object.assign(env, options.wranglerEnv);
+  for (const name of runtimeSecretNames) delete env[name];
   const version = spawnSync(wrangler,['--version','--env-file',emptyEnv],{cwd:options.wranglerCwd ?? worker,encoding:'utf8',env,timeout:Math.min(30_000,remaining())});
   if (version.status !== 0 || version.stdout.trim() !== '4.155.0') throw new Error('Wrangler 4.155.0 required');
   const config = JSON.parse(readFileSync(options.configPath ?? resolve(worker,'wrangler.jsonc'),'utf8'));
   const selected = config.env?.[stage];
-  const expected = stage === 'test' ? 'luvel-memoia-test' : 'memoia-online';
+  const expected = stage === 'test' ? 'memoia-test' : 'memoia-online';
   if (selected?.name !== expected) throw new Error('Missing or incorrect environment Worker identity');
   const observability = action === 'deploy' ? expectedObservability(config, selected, stage) : undefined;
   const checkTestRouting = action === 'deploy' && stage === 'test';
@@ -85,7 +91,6 @@ export async function release(options: {args?: string[], configPath?: string, ap
     if (config.routes?.length || selected.routes?.length || config.route || selected.route) throw new Error('Routes are maintained outside deployment');
     const hyperdrives = selected.hyperdrive;
     if (!Array.isArray(hyperdrives) || hyperdrives.length !== 1 || hyperdrives[0].binding !== 'HYPERDRIVE' || !/^[a-f0-9]{32}$/.test(hyperdrives[0].id ?? '')) throw new Error('An existing environment Hyperdrive ID is required');
-    if (action === 'deploy' && (!Array.isArray(selected.secrets?.required) || !['ACCESS_TOKEN','OPENAI_API_KEY'].every(name => selected.secrets.required.includes(name)))) throw new Error('Required Worker secrets must be declared');
     for (const name of enablementNames) {
       const value = selected.vars?.[name];
       if (typeof value !== 'string') throw new Error('Worker enablement values must be declared');
@@ -93,6 +98,28 @@ export async function release(options: {args?: string[], configPath?: string, ap
         throw new Error(`${name} must be true or false`);
     }
   }
+  const secretPayload: Record<string, string> = {};
+  if (action === 'deploy') {
+    const required = selected.secrets?.required;
+    if (!Array.isArray(required) || !requiredSecretNames.every(name => required.includes(name))) throw new Error('Required Worker secrets must be declared');
+    const secretEnv = options.secretEnv ?? process.env;
+    for (const name of runtimeSecretNames) {
+      const value = secretEnv[name];
+      if (typeof value === 'string' && value.trim().length > 0) secretPayload[name] = value;
+    }
+    const missing = required.filter(name => !Object.hasOwn(secretPayload, name));
+    if (missing.length) throw new Error(`Missing required Worker secrets: ${missing.join(', ')}`);
+    if (secretPayload.MEMOIA_CONFIG !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(secretPayload.MEMOIA_CONFIG);
+      } catch {
+        throw new Error('MEMOIA_CONFIG must be a JSON object');
+      }
+      if (parsed === null || Array.isArray(parsed) || typeof parsed !== 'object') throw new Error('MEMOIA_CONFIG must be a JSON object');
+    }
+  }
+  const versionSecretNames = action === 'deploy' ? Object.keys(secretPayload) : requiredSecretNames;
   const token = process.env.CLOUDFLARE_API_TOKEN;
   const account = process.env.CLOUDFLARE_ACCOUNT_ID;
   if (!token || !account || !/^[a-f0-9]{32}$/.test(account)) throw new Error('Environment-specific Cloudflare credentials required');
@@ -108,12 +135,13 @@ export async function release(options: {args?: string[], configPath?: string, ap
     const uploadedVersion = await get(`${workerPath}/versions/${versionId}`);
     if (uploadedVersion.id !== versionId || !Array.isArray(uploadedVersion.resources?.bindings)) throw new Error('Uploaded version identity or bindings missing');
     const bindings = uploadedVersion.resources.bindings;
-    const requireBinding = (name:string, type:string, key:string, value:unknown) => {
+    const requireBinding = (name:string, type:string, key?:string, value?:unknown) => {
       const matches = bindings.filter((item:any) => item.name === name);
-      if (matches.length !== 1 || matches[0].type !== type || matches[0][key] !== value) throw new Error(`Uploaded version binding mismatch: ${name}`);
+      if (matches.length !== 1 || matches[0].type !== type || (key !== undefined && matches[0][key] !== value)) throw new Error(`Uploaded version binding mismatch: ${name}`);
     };
     requireBinding('HYPERDRIVE','hyperdrive','id',selected.hyperdrive[0].id);
     requireBinding('MAINTENANCE_QUEUE','queue','queue_name',selected.queues.producers[0].queue);
+    for (const name of versionSecretNames) requireBinding(name,'secret_text');
     if (checkTestRouting) {
       requireBinding('OPENAI_RELAY','vpc_service','service_id',relay.service_id);
       requireBinding('OPENAI_TRANSPORT','plain_text','text','vpc');
@@ -148,10 +176,6 @@ export async function release(options: {args?: string[], configPath?: string, ap
     const hyperdrive = await get(`/hyperdrive/configs/${id}`);
     if (hyperdrive.id !== id) throw new Error('Hyperdrive identity mismatch');
     if (hyperdrive.caching?.disabled !== true) throw new Error('Hyperdrive caching must be disabled');
-    if (action === 'deploy') {
-      const secrets = await get(`${workerPath}/secrets`);
-      if (!Array.isArray(secrets) || !['ACCESS_TOKEN','OPENAI_API_KEY'].every(name => secrets.filter((secret:any) => secret.name === name && secret.type === 'secret_text').length === 1)) throw new Error('Required Worker secrets are missing or have incorrect type');
-    }
     const declarations = selected.queues?.consumers ?? [];
     if (declarations.length !== 1) throw new Error('Exactly one existing consumer declaration required');
     const declaration = declarations[0];
@@ -192,7 +216,9 @@ export async function release(options: {args?: string[], configPath?: string, ap
     const directory = mkdtempSync(resolve(tmpdir(), 'memoia-release-'));
     try {
       const output = resolve(directory, 'output.jsonl');
-      await run(['versions','upload',...(bundleEntry ? [bundleEntry,'--no-bundle'] : []),'--env',stage,'--no-x-provision',...(options.configPath ? ['--config',options.configPath] : [])],{...env,WRANGLER_OUTPUT_FILE_PATH:output});
+      const secretsFile = resolve(directory, 'secrets.json');
+      writeFileSync(secretsFile, JSON.stringify(secretPayload), {mode:0o600});
+      await run(['versions','upload',...(bundleEntry ? [bundleEntry,'--no-bundle'] : []),'--env',stage,'--no-x-provision','--secrets-file',secretsFile,...(options.configPath ? ['--config',options.configPath] : [])],{...env,WRANGLER_OUTPUT_FILE_PATH:output});
       const entries = readFileSync(output,'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
       const uploaded = entries.filter(item => item.type === 'version-upload' && item.worker_name === expected);
       if (uploaded.length !== 1 || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(uploaded[0].version_id)) throw new Error('Uploaded version identity missing or ambiguous');

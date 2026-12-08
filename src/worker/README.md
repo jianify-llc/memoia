@@ -16,7 +16,9 @@ pnpm build:node
 
 Supply local test connection strings explicitly through `MEMOIA_TEST_DATABASE_URL`. Never source application `.env` to run migration tools. Integration tests must use a dedicated empty database; shared Test is outside local checks.
 
-Deployment configuration `test` names the Worker `luvel-memoia-test` and its queue `luvel-memoia-maintenance-test`. Consumption starts disabled. Hyperdrive must be bound using a Memoia-only database role with query caching disabled; resource IDs and provider credentials are supplied only through the authorized deployment workflow. No domain is detached to pause writes.
+The `test` configuration targets Worker `memoia-test`, queue `memoia-maintenance-test`, and Hyperdrive `memoia-db-test`. Hyperdrive uses a Memoia-only database role with query caching disabled. The Test version enables writes and maintenance. The release owner controls Queue delivery separately.
+
+Runtime secrets come from GitHub Environment Secrets. The deployment step supplies a temporary `0600` JSON file to Wrangler's `versions upload --secrets-file` and checks the resulting version's secret bindings. Online receives runtime secrets in the deployment step after Environment approval. See [deployment](../../deploy/README.md#cloudflare-workers) for the required and optional keys.
 
 Docker independently runs PostgreSQL/pgvector, `node dist-node/node-api.js` and `node dist-node/node-worker.js`. Node polls the same durable tasks and uses the same Legato execution and recovery code. It does not require Cloudflare bindings or Redis. Schema initialization, bootstrap and upgrades are explicit operator commands; restarting either process does not initialize or migrate a database. See [Docker deployment](../../deploy/README.md#docker-independent-postgresql).
 

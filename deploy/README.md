@@ -31,7 +31,7 @@ Node packaging and isolated PostgreSQL recovery are covered by local tests. The 
 
 ## Cloudflare Workers
 
-Luvel Test 的 `luvel-memoia-test` 仅通过 Service Binding 调用，`https://test-memoia.luvel.app` 是 SDK 的逻辑 origin，不配置公网域名、路由或 workers.dev。Luvel 的健康探针也使用既有绑定。Inspector 独立部署在受 Access 保护的 `https://test-memoia-inspector.jianify.dev`，通过同一 SDK 和绑定访问 Memoia；独立 Docker 安装仍使用可达的 HTTP 地址。
+Test Worker `memoia-test` 使用 `memoia-maintenance-test` 队列和禁用缓存的 `memoia-db-test` Hyperdrive。Luvel 与 Inspector 的 Test 调用通过各自的 `MEMOIA` Service Binding 到达此 Worker，切换时需同步两处绑定。`https://test-memoia.luvel.app` 是 SDK 的逻辑 origin。Inspector 的站点 `https://test-memoia-inspector.jianify.dev` 继续受 Access 保护，独立 Docker 安装使用可达的 HTTP 地址。
 
 Test CI 使用 Memoia 自身的 Individual Workers Editor、Queues Read、Hyperdrive Read 和绑定现有 VPC Service 所需的 Connectivity Directory Bind。发布器拒绝配置中的公网路由，并核对远端 workers.dev 和 preview URLs 均关闭；Custom Domains 及各域名路由由资源负责人在发布前后用既有管理权限只读核对。
 
@@ -53,14 +53,16 @@ src/worker/node_modules/.bin/tsx scripts/test-push.ts push
 
 Test 的资源清单、首次注册、停写迁移顺序、命令及完整链路通过条件统一见 [Test 切换清单](../docs/guide/typescript-worker-migration.md#test-cutover-checklist)。首次 Worker 注册须先按确认的资源初始化流程完成；现有发布器要求目标及绑定已存在，不承担自动创建，不能通过删检查或手工发布业务候选绕过门禁。
 
-`src/worker/wrangler.jsonc` 的环境配置是发布输入，需明确环境 Worker 名称和现有 Hyperdrive ID，关闭 workers.dev 与 preview URLs；Hyperdrive 必须禁用缓存。环境必须声明并预先配置 `ACCESS_TOKEN` 和 `OPENAI_API_KEY`；发布仅读取密钥名称及类型，不读取或创建密钥。域名及 Queue consumer 的实际连接由人员维护。配置中的 consumer 和 Cron 声明用于与云端只读比对，缺失或漂移阻断发布。Test 候选在新库、专属 Hyperdrive 和 Queue 核对后将写入与维护开关均设为 `true`，实际启用须在正常 Actions 发布后读回确认；Online 配置尚未完成。绑定存在不表示密钥、数据迁移或业务验收已完成，负责人仍需逐项核实。不要以部署脚本创建或重绑资源。环境配置和 Cloudflare 权限、Secrets、数据库兼容性需在真实部署前单独核验。
+`src/worker/wrangler.jsonc` 声明目标 Worker 和现有 Hyperdrive ID，并关闭 workers.dev 与 preview URLs。发布器核对已有的 Hyperdrive、Queue consumer 和 Cron，缺失或漂移会阻断发布。Test 候选启用写入与维护，资源切换时由负责人协调 Luvel、Inspector 和 Queue 投递。Online 的 Worker 环境配置尚未完成。
+
+对应的 GitHub Environment 提供运行时 Secrets。`ACCESS_TOKEN` 和 `OPENAI_API_KEY` 必填。`OPENAI_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`MEMOIA_CONFIG`、`ADMIN_URL` 和 `ADMIN_TOKEN` 按需提供。发布器验证 `MEMOIA_CONFIG` 是 JSON 对象，并将本次提供的值写入 `0700` 临时目录中的 `0600` JSON 文件。占位 Worker 可以从空的密钥配置开始。省略可选值时，Wrangler 保留该 Worker 版本已有的同名密钥。
 
 新增五分钟输入清理和每日用量清理触发器时，资源负责人先按 [Test 切换清单](../docs/guide/typescript-worker-migration.md#test-cutover-checklist) 登记，Actions 会核对实际配置。
 
-发布由 `deploy/release.ts` 调用锁定的 Wrangler 4.155.0，使用 `versions upload --no-x-provision` 上传，读取该版本的 Hyperdrive、Queue 和开关绑定，确认后切换 100% 流量，再读回活动版本与绑定；不会更新 consumer 或 Cron。Online 使用审批前生成、绑定源码和配置的制品以及单独传递的 manifest SHA256，审批后校验全部文件并通过 `--no-bundle` 上传，不再构建源码。失败后先核对平台实际状态，不假定已回滚。部署凭据只注入发布步骤，入口使用本批空 env 文件，不读取业务 `.env`。实际发布、平台资源、业务和模型验收与本地检查分别记录。
+`deploy/release.ts` 使用锁定的 Wrangler 4.155.0 执行 `versions upload --no-x-provision --secrets-file`。上传后核对本次提交的每个密钥都在该版本中有唯一的 `secret_text` 绑定，同时核对 Hyperdrive、Queue 和开关。发布器随即清理临时 JSON，再切换 100% 流量并读回活动版本与绑定。Online 的候选 Job 生成与源码和配置绑定的制品，审批后的发布步骤才接收业务密钥，校验制品与 manifest SHA256 并通过 `--no-bundle` 上传。Wrangler 的普通进程环境与本地 env 文件均不承载业务密钥。发布失败后先读回平台实际状态。
 
 Memoia Test 的 HTTP Placement 为 `aws:ap-northeast-1`，不指定 Queue 或 Cron 的执行地点。Fact 抽取和维护模型请求通过 `OPENAI_RELAY` 绑定复用 `test-nginx-relay` 的 `POST /v1/responses`。使用官方 OpenAI 地址的 Embedding 通过同一绑定的 `POST /v1/embeddings` 发送，继续使用自身的凭据、模型和维度。发布在切流前和切流后核对版本中的区域、传输模式与绑定，CI 身份需要能绑定现有 VPC Service。参考 [Cloudflare VPC 绑定权限](https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/#required-roles)。
 
 ## 版本恢复
 
-已明确授权并确认数据库和队列兼容后，使用 `deploy/release.ts rollback test|online <Worker-Version-UUID>` 恢复指定 Worker 版本。恢复前核对当前环境的 Hyperdrive 和 Queue 归属、consumer、Cron 及缓存；目标版本的 Hyperdrive 和 Queue 必须属于同一环境，开关必须是合法的 `true`／`false`，可以保留历史值。切流后再次核对实际活动版本和绑定。数据库结构与数据恢复须另行评估，版本恢复不会撤销数据库变更。
+已明确授权并确认数据库和队列兼容后，使用 `deploy/release.ts rollback test|online <Worker-Version-UUID>` 恢复指定 Worker 版本。恢复前核对当前环境的 Hyperdrive 和 Queue 归属、consumer、Cron 及缓存。目标版本须属于当前 Worker，并使用同一环境的 Hyperdrive 和 Queue，带有 `ACCESS_TOKEN` 和 `OPENAI_API_KEY` 密钥绑定。开关可以保留合法的历史值。切流后再次核对实际活动版本和绑定。数据库结构与数据恢复须另行评估，版本恢复不会撤销数据库变更。

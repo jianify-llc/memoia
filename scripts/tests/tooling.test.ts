@@ -14,10 +14,10 @@ test('unrelated branch push passes the hook',()=>{
   const r=run('scripts/test-push.ts',['check'],`refs/heads/x ${'a'.repeat(40)} refs/heads/x ${'0'.repeat(40)}\n`);
   assert.equal(r.status,0,r.stderr);
 });
-test('Test deployment fails closed without credentials',()=>{
+test('Test deployment fails closed without runtime secrets',()=>{
   const r=run('deploy/release.ts',['deploy','test']);
   assert.notEqual(r.status,0);
-  assert.match(r.stderr,/consumer|Hyperdrive|credentials/);
+  assert.match(r.stderr,/Missing required Worker secrets: ACCESS_TOKEN, OPENAI_API_KEY/);
 });
 test('rollback requires an explicit version UUID',()=>{
   const r=run('deploy/release.ts',['rollback','test','invalid']);
