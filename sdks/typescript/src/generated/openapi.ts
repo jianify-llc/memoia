@@ -1813,8 +1813,11 @@ export interface components {
         UsageEvent: {
             /** Format: uuid */
             id: string;
-            /** Format: uuid */
-            user_id: string;
+            /**
+             * Format: uuid
+             * @description Null for anonymized usage.
+             */
+            user_id: string | null;
             /** Format: date-time */
             occurred_at: string;
             /** @enum {string} */

@@ -9,7 +9,7 @@ const memoia = new MemoiaClient({ binding: env.MEMOIA, apiKey: projectToken });
 The binding selects the Worker. For a reachable HTTP deployment, pass `baseUrl`
 instead. Both transports use the same authenticated API and operation receipts.
 
-`listUsageEvents({ date, user_id, cursor, limit })` lists the authenticated project's model usage events for a UTC recording date. Pass `user_id` to read one user and pass `next_cursor` to continue that page sequence.
+`listUsageEvents({ date, user_id, cursor, limit })` lists the authenticated project's model usage events for a UTC recording date. Project exports include anonymous events with `user_id: null`. Pass `user_id` to read one user's associated events and pass `next_cursor` to continue that page sequence. Use the event `id` to deduplicate imports.
 
 ## Append and extract Facts
 

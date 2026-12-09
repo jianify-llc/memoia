@@ -6358,8 +6358,9 @@
             "format": "uuid"
           },
           "user_id": {
-            "type": "string",
-            "format": "uuid"
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "Null for anonymized usage."
           },
           "occurred_at": {
             "type": "string",

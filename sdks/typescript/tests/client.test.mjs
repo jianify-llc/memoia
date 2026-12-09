@@ -759,6 +759,31 @@ describe("permanent account forgetting", () => {
 });
 
 describe("usage completeness", () => {
+  it("accepts anonymized usage events and preserves their event IDs and cursor", async () => {
+    const anonymous = {
+      id: "00000000-0000-4000-8000-000000000001",
+      user_id: null,
+      occurred_at: "2026-12-01T00:00:00.000Z",
+      kind: "embedding",
+      provider: "openai",
+      model: "text-embedding-3-small",
+      service_tier: null,
+      input_tokens: 16,
+      output_tokens: 0,
+    };
+    const page = {
+      project_id: "project",
+      events: [anonymous],
+      next_cursor: `2026-12-01T00:00:01.000Z/${anonymous.id}`,
+    };
+    assert.deepEqual(await client(async () => json(page)).listUsageEvents({ date: "2026-12-01" }), page);
+    const missingUser = { ...anonymous, user_id: undefined };
+    await assert.rejects(
+      client(async () => json({ ...page, events: [missingUser] })).listUsageEvents({ date: "2026-12-01" }),
+      (error) => error.code === "INVALID_RESPONSE",
+    );
+  });
+
   it("preserves explicit complete or partial subtotals", async () => {
     for (const usage_complete of [false, true]) {
       const usage = { usages: [{ date: "2026-10-09", total_insert: 0, total_success_insert: 0,

@@ -39,6 +39,9 @@ Memoia 使用 TypeScript Worker。普通 push 不触发发布；Test 仅在明�
 
 `deploy-test.yml` 和 `deploy-online.yml` 在核对发布来源后，先串行执行数据库 `upgrade`，成功后才部署 Worker。各自的 GitHub Environment 通过 `DATABASE_URL_POOLER` Secret 仅向迁移步骤提供连接串。GitHub IPv4 Runner 通过 node-postgres（`pg` 8.23.1）连接 Supabase Session Pooler 的 `5432` 端口时，`DATABASE_URL_POOLER` 必须包含 `uselibpqcompat=true&sslmode=require`。仅设置 `sslmode=require` 时，`pg` 会严格校验证书链，导致迁移报错 `self-signed certificate in certificate chain`。迁移使用仅有 `memoia` schema 迁移所需权限的专用角色，例如 `memoia_migrator_test`。首次空库的 `init` 和 `bootstrap` 仍由负责人显式执行，独立 Docker 部署继续手动执行 `upgrade`。工作流分别报告迁移和发布结果，回滚 Worker 版本后，已提交的数据库迁移仍然生效。[Supabase 连接说明](https://supabase.com/docs/guides/database/connecting-to-postgres)
 
+每个环境先发布兼容匿名事件的用量消费者，再运行 Memoia 的 `0012_anonymize_usage_events`。Luvel 用量同步和 Inspector 项目用量页须使用接受 `user_id: null` 的 SDK，Luvel 继续按原明细 ID 去重入账。迁移一提交，仍在运行的旧 Worker 就可能导出匿名记录。
+迁移提交后已有用量明细会保留，但旧 Worker 在切换期间或发布失败回退后仍可能漏记删除用户的迟到用量，发布验收须确认新 Worker 已接管用量写入流量。
+
 ## 本地验证和推送
 
 安装 Node、pnpm 10.12.4、Docker 和 PostgreSQL 客户端工具，分别在 `src/worker`、`sdks/typescript` 和 `src/mcp` 执行 `pnpm install --frozen-lockfile`。`pg_dump` 和 `pg_restore` 必须在 PATH 中，或通过 `MEMOIA_TEST_PG_TOOLS` 指定它们所在目录。完整验证：

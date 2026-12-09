@@ -21,7 +21,7 @@ type MeteredUsage = {
 
 type UsageEventRow = {
   id: string;
-  user_id: string;
+  user_id: string | null;
   recorded_at: Date;
   occurred_at: Date;
   usage: MeteredUsage;
@@ -41,9 +41,13 @@ export async function writeUsageEvent(
     JSON.stringify(usage),
     id,
   ];
+  // Lock the project before the optional user so concurrent deletion either
+  // anonymizes this receipt or leaves it anonymous at insertion.
   const statement = `INSERT INTO memoia.usage_events (project_id, user_id, occurred_at, usage, id)
-     SELECT project_id, id, $3, $4, $5 FROM memoia.users
-     WHERE project_id=$1 AND id=$2 FOR KEY SHARE
+     SELECT project_id,
+       (SELECT id FROM memoia.users WHERE project_id=$1 AND id=$2 FOR KEY SHARE),
+       $3, $4, $5
+     FROM (SELECT project_id FROM memoia.projects WHERE project_id=$1 FOR KEY SHARE) AS project
      ON CONFLICT (id) DO NOTHING`;
   try {
     await db.query(statement, values);

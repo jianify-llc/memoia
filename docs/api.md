@@ -199,4 +199,6 @@ SDK 0.10.0 新增 `queryFacts`、`queryEvents`、`queryProfiles`，分别对应 
 
 `GET /api/project/usage/events?date=2026-11-16&user_id=<uuid>&limit=100` 读取当前项目的逐次用量。可按项目内用户过滤，每页最多 100 条，按数据库保存的 UTC 入账时间（毫秒精度）和明细 ID 升序。按原查询传回 `next_cursor` 续读。首页的 `first_recorded_date` 是项目或所选用户的首个记录日，与该页明细来自同一快照；请求日期无明细时仍返回首日。TypeScript SDK 使用 `listUsageEvents`。
 
-`date` 按明细写入时的 UTC 日过滤，`occurred_at` 用于按发生时间归账。使用明细 ID 去重。明细包括实际 Fact 抽取、派生维护和 embedding 的供应商、模型、服务层级及可用的 Token 数据。暂存、封批登记和回执查询不记模型用量。缺少供应商计量时数值为 `null`，账号删除时清除该账号的明细。
+`date` 按明细写入时的 UTC 日过滤，`occurred_at` 用于按发生时间归账。使用明细 ID 去重。明细包括实际 Fact 抽取、派生维护和 embedding 的供应商、模型、服务层级及可用的 Token 数据。暂存、封批登记和回执查询不记模型用量。缺少供应商计量时数值为 `null`。
+
+永久遗忘立即生效。删除用户时，逐次用量只清空 `user_id`，保留明细 ID、入账顺序和计费数据。删除后返回的在途模型用量也按项目匿名入账。项目导出包含 `user_id: null` 的记录，按用户过滤时仅返回仍与该用户关联的记录。同步方按明细 ID 去重，对匿名记录及本地已无对应用户的记录继续按成本入账。删除项目时清理该项目的全部明细。

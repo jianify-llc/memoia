@@ -734,7 +734,7 @@ export const usageEventsInMemoia = memoia.table(
   {
     id: uuid().defaultRandom().primaryKey(),
     projectId: varchar("project_id", { length: 64 }).notNull(),
-    userId: uuid("user_id").notNull(),
+    userId: uuid("user_id"),
     recordedAt: timestamp("recorded_at", { withTimezone: true, precision: 3 })
       .default(sql`clock_timestamp()`)
       .notNull(),
@@ -746,10 +746,16 @@ export const usageEventsInMemoia = memoia.table(
   },
   (table) => [
     foreignKey({
+      name: "usage_events_project_fk",
+      columns: [table.projectId],
+      foreignColumns: [projectsInMemoia.projectId],
+    }).onDelete("cascade"),
+    // Migration 0012 scopes SET NULL to user_id, which Drizzle cannot express.
+    foreignKey({
       name: "usage_events_user_fk",
       columns: [table.projectId, table.userId],
       foreignColumns: [usersInMemoia.projectId, usersInMemoia.id],
-    }).onDelete("cascade"),
+    }).onDelete("set null"),
     index("usage_events_project_date_idx").on(
       table.projectId,
       table.recordedAt,
@@ -869,11 +875,6 @@ export const generalBlobsInMemoia = memoia.table(
       .notNull(),
   },
   (table): PgTableExtraConfigValue[] => [
-    uniqueIndex("idx_general_blobs_id_project_id").using(
-      "btree",
-      table.id.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-    ),
     index("idx_general_blobs_user_id_blob_type").using(
       "btree",
       table.userId.asc().nullsLast(),

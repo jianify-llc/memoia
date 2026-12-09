@@ -11,7 +11,7 @@ type UsagePage = components["schemas"]["UsageEvents"];
 
 const url = process.env.MEMOIA_TEST_DATABASE_URL;
 test(
-  "usage API paginates a UTC day and keeps user filtering inside the authenticated project",
+  "usage API preserves project pagination and costs after user deletion",
   { skip: !url },
   async () => {
     const db = new Database(url!);
@@ -163,6 +163,68 @@ test(
       ).json()) as UsagePage;
       assert.equal(emptyUser.first_recorded_date, null);
       assert.deepEqual(emptyUser.events, []);
+
+      const projectQuery = "date=2026-11-16&limit=1";
+      const projectFirst = (await (await get(projectQuery)).json()) as UsagePage;
+      assert.ok(projectFirst.next_cursor);
+      await db.query(
+        "DELETE FROM memoia.users WHERE project_id=$1 AND id=$2",
+        [project, userId],
+      );
+
+      const anonymize = (event: UsagePage["events"][number]) =>
+        event.user_id === userId ? { ...event, user_id: null } : event;
+      assert.deepEqual(await (await get(projectQuery)).json(), {
+        ...projectFirst,
+        events: projectFirst.events.map(anonymize),
+      });
+      const remaining = (await (
+        await get(
+          `date=2026-11-16&cursor=${encodeURIComponent(projectFirst.next_cursor)}`,
+        )
+      ).json()) as UsagePage;
+      assert.deepEqual(remaining.events, all.events.slice(1).map(anonymize));
+      const forgottenUser = (await (
+        await get(`date=2026-11-16&user_id=${userId}`)
+      ).json()) as UsagePage;
+      assert.deepEqual(forgottenUser, emptyUser);
+
+      // A provider response may arrive after the user and their data are gone.
+      const lateUse = { ...use, input_tokens: 29 };
+      await writeUsageEvent(
+        db,
+        { projectId: project, userId },
+        occurredAt,
+        lateUse,
+      );
+      const positioned = await db.query(
+        "UPDATE memoia.usage_events SET recorded_at=$1 WHERE project_id=$2 AND (usage->>'input_tokens')::int=$3",
+        ["2026-11-16T00:00:01.000Z", project, lateUse.input_tokens],
+      );
+      assert.equal(positioned.rowCount, 1);
+      const afterLateWrite = (await (
+        await get("date=2026-11-16")
+      ).json()) as UsagePage;
+      assert.deepEqual(afterLateWrite.events.slice(0, 3), all.events.map(anonymize));
+      const late = afterLateWrite.events[3];
+      assert.ok(late);
+      assert.deepEqual(late, {
+        ...lateUse,
+        id: late.id,
+        user_id: null,
+        occurred_at: occurredAt.toISOString(),
+      });
+      assert.ok(all.events.every((event) => event.id !== late.id));
+
+      await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [project]);
+      await writeUsageEvent(db, { projectId: project, userId }, occurredAt, use);
+      assert.deepEqual(
+        (await db.query(
+          "SELECT project_id, user_id FROM memoia.usage_events WHERE project_id IN ($1,$2)",
+          [project, otherProject],
+        )).rows,
+        [{ project_id: otherProject, user_id: userId }],
+      );
     } finally {
       await db.query(
         "DELETE FROM memoia.projects WHERE project_id IN ($1,$2)",

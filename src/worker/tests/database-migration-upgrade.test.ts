@@ -43,6 +43,7 @@ test(
         // Reconstruct the actual prefix after migration 0002.
         await db.query(`BEGIN;
         DROP TABLE memoia.usage_events;
+        CREATE UNIQUE INDEX idx_general_blobs_id_project_id ON memoia.general_blobs (id, project_id);
         ALTER TABLE memoia.queue_tasks ADD COLUMN execution_mode varchar(8) NOT NULL DEFAULT 'queue';
         ALTER TABLE memoia.queue_tasks ADD CONSTRAINT queue_task_mode CHECK (execution_mode IN ('queue','inline'));
         ALTER TABLE memoia.user_profiles RENAME COLUMN version TO revision;
@@ -173,6 +174,21 @@ test(
           0,
         );
         assert.equal((await db.query("SELECT to_regclass('memoia.usage_events') AS name")).rows[0].name, "memoia.usage_events");
+        assert.deepEqual(
+          (await db.query(`SELECT
+            to_regclass('memoia.idx_general_blobs_id_project_id') IS NULL AS duplicate_removed,
+            to_regclass('memoia.general_blobs_pkey') IS NOT NULL AS primary_kept,
+            to_regclass('memoia.idx_general_blobs_user_id_blob_type') IS NOT NULL AS blob_type_index_kept,
+            to_regclass('memoia.idx_general_blobs_user_id_id') IS NOT NULL AS user_id_index_kept,
+            to_regclass('memoia.idx_general_blobs_user_id_project_id') IS NOT NULL AS user_project_index_kept`)).rows[0],
+          {
+            duplicate_removed: true,
+            primary_kept: true,
+            blob_type_index_kept: true,
+            user_id_index_kept: true,
+            user_project_index_kept: true,
+          },
+        );
         assert.equal((await db.query("SELECT version FROM memoia.user_profiles WHERE id=$1", [profileId])).rows[0].version, "17");
         assert.equal((await db.query("SELECT version FROM memoia.user_events WHERE id=$1", [eventId])).rows[0].version, "29");
         assert.match(

@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { QueryResultRow } from "pg";
 import { Database, DatabaseUnavailableError } from "../src/db";
 import { parseImportMetadata } from "../src/canonical";
+import { writeUsageEvent } from "../src/usage";
 import {
   deleteMessages,
   updateFact,
@@ -542,7 +543,23 @@ test("fixed imports, evidence retraction, corrections and forgetting commit atom
     assert.deepEqual(messageReads, []);
     assert.deepEqual(await getOperation(runtime, scope, { key: deleteProposal.idempotency_key }), deleted);
     assert.deepEqual(await deleteFact(runtime, scope, fact, deleteProposal), deleted);
+    const usage = {
+      kind: "fact_extraction" as const,
+      provider: "openai" as const,
+      model: "test-model",
+      service_tier: null,
+      input_tokens: 10,
+      output_tokens: 5,
+    };
+    await writeUsageEvent(db, scope, new Date(), usage);
     await forgetUser(runtime, scope);
+    assert.deepEqual(
+      (await db.query(
+        "SELECT user_id, usage FROM memoia.usage_events WHERE project_id=$1",
+        [scope.projectId],
+      )).rows,
+      [{ user_id: null, usage }],
+    );
     await assert.rejects(
       stageImport(runtime, scope, {
         ...request,
