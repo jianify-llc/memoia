@@ -37,7 +37,7 @@ Test CI 使用 Memoia 自身的 Individual Workers Editor、Queues Read、Hyperd
 
 Memoia 使用 TypeScript Worker。普通 push 不触发发布；Test 仅在明确验收时手动运行 `deploy-test.yml`，并要求所选 SHA 仍是当前 `test` HEAD。Online 使用当前 `release` HEAD 上的 `vMAJOR.MINOR.PATCH` 标签，先运行完整验证并构建固定制品，发布 Job 等待 GitHub `online` Environment 审批，审批后再次确认标签及 HEAD 并校验制品。`MEMOIA_TEST_DEPLOY_ENABLED` 必须为 `true` 才执行 Test 发布。两环境共用组织 Actions Secret `CLOUDFLARE_ACCOUNT_ID`，各自的 GitHub Environment 提供独立的 `CLOUDFLARE_API_TOKEN`。仓库和 Environment 不重复配置 Account ID，以免覆盖组织值。
 
-`deploy-test.yml` 和 `deploy-online.yml` 在核对发布来源后，先串行执行数据库 `upgrade`，成功后才部署 Worker。各自的 GitHub Environment 通过 `DATABASE_URL_POOLER` Secret 仅向迁移步骤提供连接串。GitHub IPv4 Runner 使用 Supabase Session Pooler 的 `5432` 端口和启用 TLS 的连接串，账号使用仅有 `memoia` schema 迁移所需权限的专用角色，例如 `memoia_migrator_test`。首次空库的 `init` 和 `bootstrap` 仍由负责人显式执行，独立 Docker 部署继续手动执行 `upgrade`。工作流分别报告迁移和发布结果，回滚 Worker 版本后，已提交的数据库迁移仍然生效。[Supabase 连接说明](https://supabase.com/docs/guides/database/connecting-to-postgres)
+`deploy-test.yml` 和 `deploy-online.yml` 在核对发布来源后，先串行执行数据库 `upgrade`，成功后才部署 Worker。各自的 GitHub Environment 通过 `DATABASE_URL_POOLER` Secret 仅向迁移步骤提供连接串。GitHub IPv4 Runner 通过 node-postgres（`pg` 8.23.1）连接 Supabase Session Pooler 的 `5432` 端口时，`DATABASE_URL_POOLER` 必须包含 `uselibpqcompat=true&sslmode=require`。仅设置 `sslmode=require` 时，`pg` 会严格校验证书链，导致迁移报错 `self-signed certificate in certificate chain`。迁移使用仅有 `memoia` schema 迁移所需权限的专用角色，例如 `memoia_migrator_test`。首次空库的 `init` 和 `bootstrap` 仍由负责人显式执行，独立 Docker 部署继续手动执行 `upgrade`。工作流分别报告迁移和发布结果，回滚 Worker 版本后，已提交的数据库迁移仍然生效。[Supabase 连接说明](https://supabase.com/docs/guides/database/connecting-to-postgres)
 
 ## 本地验证和推送
 
