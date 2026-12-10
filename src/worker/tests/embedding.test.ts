@@ -168,13 +168,18 @@ test("OpenAI query uses embedding-specific settings, no retries, and restores in
     globalThis.fetch = prior;
   }
 });
-test("complete input budget and malformed embeddings fail before acceptance", async () => {
+test("complete input budget and malformed embeddings fail before acceptance", async (t) => {
   const prior = globalThis.fetch;
   let calls = 0;
-  let data: unknown = [];
+  let responseBody = "";
+  const validationReasons: unknown[] = [];
+  t.mock.method(console, "info", (raw: unknown) => {
+    const log = JSON.parse(String(raw));
+    if (log.event === "embedding_validation_failed") validationReasons.push(log.validation_reason);
+  });
   globalThis.fetch = async () => {
     calls++;
-    return Response.json({ data });
+    return new Response(responseBody, { headers: { "Content-Type": "application/json" } });
   };
   try {
     const rt = runtime(
@@ -190,31 +195,51 @@ test("complete input budget and malformed embeddings fail before acceptance", as
       (e: any) => e.code === "embedding_input_too_long",
     );
     assert.equal(calls, 0);
-    for (const rows of [
-      [],
-      [
+    for (const [reason, rows] of [
+      ["count_mismatch", []],
+      ["duplicate_index", [
         { index: 0, embedding: vector(1, 2) },
         { index: 0, embedding: vector(3, 4) },
-      ],
-      [
+      ]],
+      ["invalid_index", [
+        { index: 0, embedding: vector(1, 2) },
+        { index: 2, embedding: vector(3, 4) },
+      ]],
+      ["dimension_mismatch", [
         { index: 0, embedding: [1] },
         { index: 1, embedding: vector(1, 2) },
-      ],
-      [
-        { index: 0, embedding: ["bad", ...vector(1).slice(1)] },
+      ]],
+      ["non_finite_value", [
+        { index: 0, embedding: vector(123456789) },
         { index: 1, embedding: vector(1, 2) },
-      ],
-    ]) {
-      data = rows;
+      ]],
+    ] as const) {
+      // A syntactically valid JSON number can overflow to Infinity when decoded.
+      responseBody = JSON.stringify({ data: rows }).replace("123456789", "1e400");
       await assert.rejects(
         embeddings(rt, "p", ["a", "b"], "query"),
         (e: any) =>
           e.code === "embedding_configuration_rejected" && !e.retryable,
       );
+      assert.equal(validationReasons.at(-1), reason);
     }
+    assert.equal(validationReasons.length, 5);
   } finally {
     globalThis.fetch = prior;
   }
+});
+
+test("query embedding for a missing account stops before provider invocation or metering", async (t) => {
+  const rt = runtime({});
+  const reads: string[] = [];
+  t.mock.method(rt.db, "query", async (sql: string) => {
+    reads.push(sql);
+    return { rows: sql.startsWith("SELECT profile_config") ? [{ profile_config: null }] : [] };
+  });
+  t.mock.method(globalThis, "fetch", () => assert.fail("missing account must not call a provider"));
+  assert.deepEqual(await embeddings(rt, "p", ["hello"], "query", "missing-user"), []);
+  assert.equal(reads.length, 2);
+  assert.match(reads[1]!, /^SELECT 1 FROM memoia\.users WHERE project_id=\$1 AND id=\$2$/);
 });
 
 test("usage logging contains only numeric cache counters and explicit tier metadata", async () => {

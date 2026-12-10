@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Database } from "../src/db";
 import { getBlob, getSource, stageImport } from "../src/facts";
-import { context, getEvents, queryFacts, search } from "../src/retrieval";
+import { addEvent, deleteEvent, updateEvent } from "../src/management";
+import { context, getEvent, getEvents, queryFacts, search } from "../src/retrieval";
 
 const id = (n: number) =>
   `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
@@ -185,16 +186,11 @@ test("search ranks and bounds associated candidates before loading evidence", as
 
     const coordinates = Array(1536).fill(0.01);
     const vector = JSON.stringify(coordinates);
-    const legacy = randomUUID();
     await db.query(
       "INSERT INTO memoia.memory_event_facts(user_id,project_id,event_id,fact_id) VALUES($1,$2,$3,$4)",
       [userId, projectId, late, weak],
     );
     await db.query("UPDATE memoia.memory_facts SET embedding=$1 WHERE id=$2 AND project_id=$3", [vector, strong, projectId]);
-    await db.query(
-      "INSERT INTO memoia.user_events(id,user_id,project_id,event_data,embedding) VALUES($1,$2,$3,$4,$5)",
-      [legacy, userId, projectId, { event_tip: "A legacy outing" }, vector],
-    );
     const embeddingCall = t.mock.method(globalThis, "fetch", async () => Response.json({
       data: [{ index: 0, embedding: coordinates }],
     }));
@@ -203,15 +199,21 @@ test("search ranks and bounds associated candidates before loading evidence", as
       env: { OPENAI_API_KEY: "fixture-only" },
       deadline: Date.now() + 30_000,
       db: {
-        query: db.query.bind(db),
+        ...tracked(db),
         vectorSchema: db.vectorSchema.bind(db),
         transaction: () => assert.fail("semantic retrieval must use standalone SQL"),
       },
     };
+    const queryStart = embeddingCall.mock.callCount();
     const query = "no lexical matches for this query";
+    const { id: independent } = await addEvent(vectorRuntime, scope, { content: query });
+    reads.length = 0;
     const semantic = await search(vectorRuntime, scope, { query });
     assert.equal(semantic.facts[0]?.id, strong);
-    assert.ok(semantic.events.some((event) => event.id === legacy));
+    assert.ok(semantic.events.every((event) => event.id !== independent));
+    const eventReads = reads.filter(({ sql }) => sql.includes("memoia.user_events"));
+    assert.equal(eventReads.length, 1);
+    assert.match(eventReads[0]!.sql, /memoia\.memory_event_facts/);
     assert.equal(
       semantic.events.find((event) => event.id === late)?.source_id,
       null,
@@ -224,13 +226,9 @@ test("search ranks and bounds associated candidates before loading evidence", as
       [userId, projectId, blob],
     );
     reads.length = 0;
-    const measured = {
-      ...vectorRuntime,
-      db: { ...tracked(db), vectorSchema: db.vectorSchema.bind(db) },
-    };
-    const chinese = await search(measured, scope, { query: "周末徒步" });
+    const chinese = await search(vectorRuntime, scope, { query: "周末徒步" });
     assert.equal(chinese.facts[0]?.id, strong);
-    const navigation = await search(measured, scope, {
+    const navigation = await search(vectorRuntime, scope, {
       query: "周末徒步", exclude_fact_ids: [strong],
     });
     assert.ok(navigation.facts.every(({ id }) => id !== strong));
@@ -245,8 +243,8 @@ test("search ranks and bounds associated candidates before loading evidence", as
     }));
     const recalled = await context(vectorRuntime, scope, { query });
     assert.ok(recalled.entries.some((entry) => entry.includes("hiking")));
-    assert.ok(recalled.entries.includes("A legacy outing"));
-    assert.equal(embeddingCall.mock.callCount(), 4);
+    assert.ok(!recalled.entries.includes(query));
+    assert.equal(embeddingCall.mock.callCount() - queryStart, 5); // one Event embedding, four searches
     // Each individual rank puts this Fact 51st; its combined score is highest.
     await db.query("UPDATE memoia.memory_facts SET embedding=NULL WHERE id=$1", [strong]);
     const fusedWinner = id(6200);
@@ -275,10 +273,18 @@ test("search ranks and bounds associated candidates before loading evidence", as
     await assert.rejects(search(vectorRuntime, scope, { query: "hiking" }), {
       code: "query_configuration", status: 422,
     });
+    embeddingCall.mock.mockImplementation(async () => Response.json({
+      data: [{ index: 0, embedding: coordinates }],
+    }));
     const recent = await getEvents(vectorRuntime, scope, 1, 7);
-    assert.equal(recent.events[0]?.id, legacy);
-    assert.equal(recent.events[0]?.event_data.event_tip, "A legacy outing");
+    assert.equal(recent.events[0]?.id, independent);
+    assert.equal(recent.events[0]?.event_data.content, query);
     assert.equal("fact_ids" in recent.events[0]!.event_data, false);
+    await updateEvent(vectorRuntime, scope, independent, { content: "Updated independently" });
+    assert.equal((await getEvent(vectorRuntime, scope, independent)).event_data.content, "Updated independently");
+    await deleteEvent(db, scope, independent);
+    await assert.rejects(getEvent(vectorRuntime, scope, independent), { code: "not_found" });
+    assert.equal((await search(vectorRuntime, scope, { query: "fusionneedle" })).facts[0]?.id, fusedWinner);
   } finally {
     await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [
       projectId,

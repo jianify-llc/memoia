@@ -119,7 +119,7 @@ Stop and drain TS ingress and consumers before switching to an earlier compatibl
 
 After target writes begin, only a compatible TS release may use that same latest database. Do not point callers back to the stale source. If this first TS release has no compatible accepted predecessor, keep the affected path paused and fix forward rather than inventing an instant rollback.
 
-Copy supports only known Alembic revisions 0015_event_time and 0016_source_cascade. The 0015 to 0016 change drops a redundant Fact-to-Blob foreign key and replaces the message-delete and blob-message trigger functions; it changes no columns. The target baseline contains those 0016 rules, and copy inserts into that baseline and validates its constraints without modifying the source. Earlier or unknown revisions are rejected.
+Copy accepts sources at Alembic revisions 0015_event_time and 0016_source_cascade. The source revision check reads the original schema. The target uses its Drizzle migration ledger and verifies the columns and contents of the retained tables. The source Alembic marker, buffer zones, general Blobs and user statuses are excluded from the transfer. Resolve any remaining business data in those source tables before cutover. Copy validates the retained data against the target constraints without modifying the source.
 
 ## Verification evidence
 
@@ -129,4 +129,4 @@ Migration checks use `MEMOIA_TEST_ADMIN_DATABASE_URL` for an isolated PostgreSQL
 
 Run the [full local gate](../../deploy/README.md#本地验证和推送) for the frozen candidate as required; database cases need explicit isolated targets. [.github/workflows/verify.yml](../../.github/workflows/verify.yml) checks Worker types/build and SDK generation/build/types without publication; it does not run the full local PostgreSQL/Redis/business suite. [deploy-test.yml](../../.github/workflows/deploy-test.yml) upgrades the initialized Test database and publishes the current `test` HEAD when authorized. Run the normal-chain acceptance checks separately.
 
-Apply and verify `0010_qualify_memory_checks` before publishing the Worker or starting an upgraded Docker image. It qualifies the existing checks so the runtime can omit `search_path`.
+The migration CLI applies `0010_qualify_memory_checks` in sequence when upgrading an older ledger. It qualifies the legacy trigger functions retired by `0013_simplify_memory_triggers`.

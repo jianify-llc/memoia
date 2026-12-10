@@ -201,9 +201,7 @@ async function migrate(target: pg.Client) {
       WHERE e.extname='vector'`);
     if (!vector.rowCount) throw new Error("Target vector extension is missing");
     await target.query("SET CONSTRAINTS ALL DEFERRED");
-    // 0015 and 0016 have identical columns. The target baseline already carries
-    // 0016 trigger functions and removes its redundant Fact-to-Blob foreign key;
-    // deferred constraints below validate the copied data against that baseline.
+    // 0015 and 0016 have identical source columns for the retained tables.
     const revision = await source.query(
       `SELECT version_num FROM ${qualified(sourceSchema, "alembic_version")}`,
     );
@@ -216,14 +214,11 @@ async function migrate(target: pg.Client) {
       throw new Error(
         "Source must be at Alembic revision 0015_event_time or 0016_source_cascade",
       );
-    const targetRevision = await target.query(
-      "SELECT version_num FROM memoia.alembic_version",
+    const { rows: [targetLedger] } = await target.query(
+      "SELECT to_regclass('memoia.__drizzle_migrations') AS ledger",
     );
-    if (
-      targetRevision.rows.length !== 1 ||
-      targetRevision.rows[0].version_num !== "0016_source_cascade"
-    )
-      throw new Error("Target baseline mismatch");
+    if (!targetLedger.ledger)
+      throw new Error("Initialize the Memoia target before copying");
     const tables = [
       "projects",
       "billings",
@@ -232,7 +227,6 @@ async function migrate(target: pg.Client) {
       "users",
       "user_profiles",
       "user_events",
-      "user_statuses",
       "memory_user_states",
       "memory_user_tombstones",
       "memory_sources",

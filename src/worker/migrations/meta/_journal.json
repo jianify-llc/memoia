@@ -92,6 +92,20 @@
       "when": 1796823450471,
       "tag": "0012_anonymize_usage_events",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1796829728084,
+      "tag": "0013_simplify_memory_triggers",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796832733503,
+      "tag": "0014_retire_legacy_tables",
+      "breakpoints": true
     }
   ]
 }

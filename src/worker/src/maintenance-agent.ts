@@ -4,7 +4,6 @@ import {
   Agent,
   Runner,
   ToolCallError,
-  retryPolicies,
   tool,
   type ModelRequest,
   type ModelSettings,
@@ -520,7 +519,6 @@ const decision = z
 const support = z.array(ref).min(1).max(100).describe(
   "Current valid run-local Fact refs (e.g. f1, f2) supporting this entry; never UUIDs or message IDs.",
 );
-const providerRetry = retryPolicies.providerSuggested();
 const profile = z
   .object({
     action: z.literal("upsert"),
@@ -752,23 +750,8 @@ export async function runMaintenance(
       },
       text: { verbosity: "low" },
       contextManagement: [{ type: "compaction", compactThreshold: 256000 }],
-      retry: {
-        maxRetries: 1,
-        policy: async (context) => {
-          const { error } = context;
-          if (error instanceof TaskYield || error instanceof TaskLeaseLost) return false;
-          if (error instanceof SourceError) {
-            if (error.code !== "model_unavailable" || !error.retryable) return false;
-            const delay = context.providerAdvice?.retryAfterMs ?? context.normalized.retryAfterMs ?? 0;
-            if (continuation?.budget.shouldYield(delay)) return false;
-          }
-          const decision = await providerRetry(context);
-          if (decision === true || (typeof decision === "object" && decision.retry)) {
-            continuation?.budget.assertCanStartWork();
-          }
-          return decision;
-        },
-      },
+      // The adapter owns the two-tier budget. Legato resumes the original task on failure.
+      retry: { maxRetries: 0 },
     },
   });
   const reference_time = continuation?.referenceTime ?? {

@@ -87,9 +87,9 @@ test("deep 503 SDK usage preserves project counters, per-user metering, and debi
   const oldFetch = globalThis.fetch,
     oldInfo = console.info;
   const logs: string[] = [];
-  let requests = 0;
-  globalThis.fetch = async () => {
-    requests++;
+  const tiers: string[] = [];
+  globalThis.fetch = async (_input, init) => {
+    tiers.push(JSON.parse(String(init?.body)).service_tier);
     const deepUsage = '{"nested":'.repeat(6000) + '1' + '}'.repeat(6000);
     return new Response(`{"error":{"message":"sensitive-response","code":"upstream_error"},
       "usage":{"extension":${deepUsage},"input_tokens":19,"output_tokens":5,"total_tokens":24,
@@ -105,7 +105,8 @@ test("deep 503 SDK usage preserves project counters, per-user metering, and debi
       runMaintenance(context),
       (error: any) => error.code === "model_unavailable",
     );
-    assert.equal(requests, 4);
+    assert.deepEqual(tiers, ["flex", "default"]);
+    const requests = tiers.length;
     const counters = calls
       .filter((c) => c.sql.includes("INSERT INTO memoia.usage_counters"))
       .map((c) => [c.values[1], c.values[2]]);

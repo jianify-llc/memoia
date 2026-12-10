@@ -79,7 +79,7 @@ Source／用户整组清理仍由 PostgreSQL 外键在原事务内完成。0016 
 
 主动 POST flush 或 Worker 定时 flush，在短事务按完成顺序选取待处理的 Blob 变更。每次扫描最多 100 个 Blob，可跨 Source，范围仍限当前项目和用户。变更引用与当前有效 Fact 的 JSON 总预算为 256 KiB。会话和撤回 Blob 按待维护变更前缀分批，其余固定 Blob 仍作为一个整体。若首个不可再拆的变更或旧批次超限，原回执报告 `maintenance_capacity`。剩余及随后完成的变更留给下一次，`pending_blob_count` 可见。同键重试沿用已封范围。自动静默 30 秒、最长等待 120 秒，查询不改变计时。显式空 flush 保留 `completed` 回执。自动唤醒发现没有待处理 Blob 时直接返回。
 
-Operation（`kind=flush`）是公开身份，保存固定范围；同 ID 的 `queue_tasks` 保存执行状态、租约及恢复进度。每个项目和用户最多一个派生执行者。首次失败后按 5／15／60 分钟退避，耗尽后沿原 Operation 显式恢复。退避期间后续批次可以运行。
+Operation（`kind=flush`）是公开身份，保存固定范围；同 ID 的 `queue_tasks` 保存执行状态、租约及恢复进度。会话和撤回的已封页保存在原 Operation 的 `legacy_changes`。同一会话封批后仍可向原 Blob 追加消息，新 Fact 变更进入下一轮维护，原 Operation 重试继续读取已封页。每个项目和用户最多一个派生执行者。首次失败后按 5／15／60 分钟退避，耗尽后沿原 Operation 显式恢复。退避期间后续批次可以运行。
 
 公开回执将待领取、运行及退避映射为 `processing`，将任务终态映射为 `failed` 或 `completed`。重复查询或领取不会重置原任务的预算。
 
@@ -91,7 +91,7 @@ Loop 工具用本轮短引用：Fact 为 f1/f2，Profile 为 p1/p2，Event 为 e
 
 Fact 抽取默认使用 `gpt-6.1-terra`，`reasoning.effort` 为 `none`，`temperature` 为 `0.2`。项目可通过 `profile_config` 中的 `fact_llm_model`、`fact_reasoning_effort`、`fact_temperature` 覆盖 Fact 配置。`fact_temperature` 接受 0 到 2 的有限数值（含两端）或 `null`。实际 effort 为 `none` 时，省略温度配置会发送 `0.2`，显式配置数值会原样发送，显式配置 `null` 会省略请求中的 `temperature`，使用供应商默认值。其他 effort 一律省略请求中的 `temperature`。已有候选／原操作恢复仍复用保存的结果，不因选模变化重新抽取。
 
-Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和支撑完整性要求独立。Fact 和维护 Loop 每次模型调用先 Flex，临时供应商失败/超时后仅本次调用降级 Standard，下次调用重新先 Flex。同一次调用的 SDK 重试保留当前服务等级，只有通过校验的成功响应才复位。只重试未执行工具的模型请求，Flex fallback 延续原分片预算、parent/input 和缓存组装，不重启会话或重置限制；跨等级缓存收益须实际观测。鉴权、输入、拒绝/过滤、失锁和预算错误不能借 fallback 绕过。单次生成最多 32768 tokens；维护和 Fact 任务在开始执行 12 分钟后，于下一个安全点收尾。已发出的请求沿用自身超时。任务处理完当前结果。若已有记录足以续跑，就直接退出，否则先保存尚在内存里的进度。退出后停止续租。尚未完成的任务保留原租约；最后一次续租满 3 分钟后，扫描器可以回收租约。原执行者只要仍持有同一租约，就能续租或提交结果。扫描器成功清除该租约后才重新调度原任务，不增加失败次数。单次维护模型调用最多 10 分钟；不再使用旧的 Loop 整体 900 秒上限，不设模型请求次数或累计 64K 上限，用量仍记录。Responses 使用 store=true、previous_response_id 增量续接，原生 context_management.compact_threshold=256000（十进制）；不增加摘要模型调用，数据库读集和暂存修改不压缩。模型/入口真实兼容性单独验收。
+Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和支撑完整性要求独立。Fact 和维护 Loop 每次模型调用先 Flex，临时供应商失败/超时后仅本次调用降级 Standard，下次调用重新先 Flex。维护 Agent 每轮最多发出两次 Responses 请求，先调用 Flex，符合降级条件时再调用一次 Standard。供应商返回可降级的空失败结果、临时错误或请求超时都使用这同一个上限。Standard 后仍需重试时，由 Legato 按原 Operation 持久续跑。只重试未执行工具的模型请求，Flex fallback 延续原分片预算、parent/input 和缓存组装，不重启会话或重置限制；跨等级缓存收益须实际观测。鉴权、输入、拒绝/过滤、失锁和预算错误不能借 fallback 绕过。单次生成最多 32768 tokens；维护和 Fact 任务在开始执行 12 分钟后，于下一个安全点收尾。已发出的请求沿用自身超时。任务处理完当前结果。若已有记录足以续跑，就直接退出，否则先保存尚在内存里的进度。退出后停止续租。尚未完成的任务保留原租约；最后一次续租满 3 分钟后，扫描器可以回收租约。原执行者只要仍持有同一租约，就能续租或提交结果。扫描器成功清除该租约后才重新调度原任务，不增加失败次数。单次维护模型调用最多 10 分钟；不再使用旧的 Loop 整体 900 秒上限，不设模型请求次数或累计 64K 上限，用量仍记录。Responses 使用 store=true、previous_response_id 增量续接，原生 context_management.compact_threshold=256000（十进制）；不增加摘要模型调用，数据库读集和暂存修改不压缩。模型/入口真实兼容性单独验收。
 
 首轮 maintenance_batch 只提供变化数量 change_count 及第一页变更（items/next_cursor），不传后台水位 through_version 或批次数 blob_count，复用 read_changes 的有界读取、读集和覆盖登记。每项含当前有效 Fact（不存在时为 null）；初始输入与后续工具共用本轮短引用。超出单页才由 read_changes 续读，遗漏任一非 noop 变更不能完成，全部检查后不生成派生修改可合法完成。read_memory 用于已知 ID、分页和单字段内不区分大小写的连续文本片段过滤，不拆分关键词；search_memory 用于语义/关键词探索，复用同用户混合搜索。已有完整结果直接使用，不要求两个工具互相确认；stage_profile/stage_event 批量暂存。读取/修改工具以完整条目分页，单页/批最多 64 KiB、200 条，首轮加载最多 200 条、工具读取默认 100 条，混合搜索最多 20 条；超限不截断正文。取消全局 100 个暂存目标限制。工具读当前数据并登记版本，不按旧 flush 水位过滤，不接受 project/user，不加载全部历史。覆盖校验不能证明模型语义判断正确，真实样例仍需验收。
 

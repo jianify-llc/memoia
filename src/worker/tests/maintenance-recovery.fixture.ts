@@ -2092,25 +2092,81 @@ try {
     );
     assert.deepEqual(efforts.map((row) => row.effort), ["medium", "high"]);
   });
-  await test("qualified deferred checks still reject wrong Blob ownership and Fact evidence", async () => {
+  await test("a sealed session accepts another append and each maintenance task reads its own Fact page", async (t) => {
     const scope = await user();
-    const blob = await batch(scope, "added");
-    const operation = crypto.randomUUID();
-    await db.query(
-      `INSERT INTO memoia.memory_operations(id,user_id,project_id,idempotency_key,kind,request_hash,request,source_id,blob_id,status)
-       VALUES($1,$2,$3,'not-a-flush','correct',repeat('c',64),'{}','s',$4,'processing')`,
-      [operation, scope.userId, projectId, blob],
+    const publish = async (messageId: string, content: string) => {
+      const append = await stageImport(runtime, scope, {
+        source_id: "s",
+        idempotency_key: `stage-${messageId}`,
+        messages: [{ ...sourceMessage(messageId), content }],
+      });
+      const factFlush = await flushBlob(runtime, scope, "s", {
+        idempotency_key: `seal-${messageId}`,
+        append_operation_ids: [append.operation_id],
+      });
+      const candidate = factCandidate(messageId);
+      candidate.messages[0].facts[0].content = content;
+      fetch.mock.mockImplementation(async () => toolResponse("finish_facts", { candidate }));
+      await consume(runtime, { ...wake(scope, factFlush.operation_id), kind: "fact_flush" });
+      assert.equal(append.blob_id, "s");
+      assert.equal((await getOperation(runtime, scope, { operationId: append.operation_id })).status, "completed");
+      const saved = await getOperation(runtime, scope, { operationId: factFlush.operation_id });
+      assert.equal(saved.status, "completed");
+      assert.equal(saved.result.fact_ids.length, 1);
+      return { factId: saved.result.fact_ids[0], version: saved.result.memory_version };
+    };
+    const blob = async () => {
+      const rows = (await db.query(
+        `SELECT id,message_ids,flush_operation_id FROM memoia.memory_blobs
+         WHERE user_id=$1 AND project_id=$2 AND external_id='s'`,
+        [scope.userId, scope.projectId],
+      )).rows;
+      assert.equal(rows.length, 1);
+      return rows[0];
+    };
+    const fetch = t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, _init?: RequestInit) => response());
+    const firstContent = "The user drinks jasmine tea.";
+    const secondContent = "The user grows a lemon tree.";
+    const first = await publish("first", firstContent);
+    const firstFlush = await flush(runtime, scope, "derived-first");
+    const originalBlob = await blob();
+    assert.equal(originalBlob.flush_operation_id, firstFlush.operation_id);
+    assert.deepEqual(originalBlob.message_ids, ["first"]);
+
+    const second = await publish("second", secondContent);
+    assert.notEqual(second.factId, first.factId);
+    assert.equal(second.version, first.version + 1);
+    assert.deepEqual(await blob(), {
+      id: originalBlob.id, message_ids: ["first", "second"], flush_operation_id: null,
+    });
+    const secondFlush = await flush(runtime, scope, "derived-second");
+    assert.equal((await blob()).flush_operation_id, secondFlush.operation_id);
+
+    for (const [current, fact, content, otherContent] of [
+      [firstFlush, first, firstContent, secondContent],
+      [secondFlush, second, secondContent, firstContent],
+    ] as const) {
+      assert.deepEqual(current.flush.blob_ids, ["s"]);
+      const before = (await operationState(current.operation_id)).request.legacy_changes;
+      assert.deepEqual(before, [{ kind: "added", fact_id: fact.factId, version: fact.version }]);
+      const callsBefore = fetch.mock.callCount();
+      fetch.mock.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const payload = String(init?.body);
+        assert.ok(payload.includes(content));
+        assert.ok(!payload.includes(otherContent));
+        return response();
+      });
+      await consume(runtime, wake(scope, current.operation_id));
+      assert.equal(fetch.mock.callCount(), callsBefore + 1);
+      const saved = await getOperation(runtime, scope, { operationId: current.operation_id });
+      assert.equal(saved.status, "completed");
+      assert.deepEqual(saved.result.blob_ids, ["s"]);
+      assert.deepEqual((await operationState(current.operation_id)).request.legacy_changes, before);
+    }
+    await assert.rejects(
+      getOperation(runtime, await user(), { operationId: firstFlush.operation_id }),
+      { code: "operation_not_found" },
     );
-    await assert.rejects(db.query(
-      "UPDATE memoia.memory_blobs SET flush_operation_id=$1 WHERE id=$2",
-      [operation, blob],
-    ), { code: "23514", message: "invalid flush batch owner or lifecycle" });
-    await assert.rejects(db.query(
-      `UPDATE memoia.memory_facts SET support_groups='[["unknown-message"]]' WHERE blob_id=$1`,
-      [blob],
-    ), { code: "23514", message: "support outside active source messages" });
-    const valid = await flush(runtime, scope, "qualified-trigger-flush");
-    assert.deepEqual(valid.flush.blob_ids, [blob]);
   });
 
   async function seedRetraction(
@@ -3126,8 +3182,7 @@ try {
     assert.deepEqual(row.error, { code: "model_unavailable", retryable: true });
     assert.equal(Number(row.attempts), 1);
     assert.equal(row.lease_owner, null);
-    assert.ok(tiers.length <= 4, "normal provider retry remains bounded");
-    assert.deepEqual(tiers.slice(0, 2), ["flex", "default"]);
+    assert.deepEqual(tiers, ["flex", "default"]);
     await db.query(
       "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()-interval '1 second' WHERE id=$1",
       [op.operation_id],

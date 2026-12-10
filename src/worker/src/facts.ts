@@ -1134,9 +1134,11 @@ async function correctFact(
   return submitFactChange(runtime, scope, change, async (prior) => {
     const { rows: [fact] } = await runtime.db.query(
       `SELECT f.blob_id,f.revision,f.content,f.subject,f.reporter,f.certainty,f.support_groups,
-         f.fact_time,f.search_text,f.occurred_at::text AS occurred_at,b.source_id,b.message_ids
+         f.fact_time,f.search_text,f.occurred_at::text AS occurred_at,b.source_id,b.message_ids,
+         COALESCE(s.version,0) AS memory_version
        FROM memoia.memory_facts f JOIN memoia.memory_blobs b
          ON b.id=f.blob_id AND b.user_id=f.user_id AND b.project_id=f.project_id
+       LEFT JOIN memoia.memory_user_states s ON s.user_id=f.user_id AND s.project_id=f.project_id
        WHERE f.id=$1 AND f.user_id=$2 AND f.project_id=$3`,
       [factId, scope.userId, scope.projectId],
     );
@@ -1150,6 +1152,7 @@ async function correctFact(
         "Fact changed; read its current revision before correcting",
         409,
       );
+    const previousVersion = Number(fact.memory_version);
     let value: any = null,
       changed = true;
     if (action === "update") {
@@ -1226,6 +1229,8 @@ async function correctFact(
       if (!(await lockUserForWrite(tx, scope)).rowCount)
         throw new SourceError("user_not_found", "User not found", 404);
       const version = changed ? await bumpMemoryVersion(tx, scope) : await memoryVersion(tx, scope);
+      if (version !== previousVersion + Number(changed))
+        throw new SourceError("write_conflict", "Fact state changed while preparing the correction", 409, true);
       const target = [factId, scope.userId, scope.projectId, input.expected_revision];
       const applied = action === "delete"
         ? await tx.query(

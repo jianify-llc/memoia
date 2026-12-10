@@ -30,10 +30,6 @@ const vector1536 = customType<{ data: number[]; driverData: string }>({
 
 export const memoia = pgSchema("memoia");
 
-export const alembicVersionInMemoia = memoia.table("alembic_version", {
-  versionNum: varchar("version_num", { length: 32 }).primaryKey().notNull(),
-});
-
 export const memoryFactsInMemoia = memoia.table(
   "memory_facts",
   {
@@ -518,6 +514,10 @@ export const memoryBlobsInMemoia = memoia.table(
       sql`jsonb_typeof(fact_changes) = 'array'::text`,
     ),
     check(
+      "ck_memory_blob_flush_completed",
+      sql`flush_operation_id IS NULL OR fact_completed_at IS NOT NULL`,
+    ),
+    check(
       "ck_memory_blob_kind",
       sql`(kind)::text = ANY (ARRAY[('import'::character varying)::text, ('retract'::character varying)::text, ('correct'::character varying)::text])`,
     ),
@@ -811,101 +811,6 @@ export const usageCountersInMemoia = memoia.table(
   ],
 );
 
-export const userStatusesInMemoia = memoia.table(
-  "user_statuses",
-  {
-    type: varchar({ length: 32 }).notNull(),
-    attributes: jsonb().notNull(),
-    userId: uuid("user_id").notNull(),
-    projectId: varchar("project_id", { length: 64 }).notNull(),
-    id: uuid().notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
-      .defaultNow()
-      .notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" })
-      .defaultNow()
-      .notNull(),
-  },
-  (table): PgTableExtraConfigValue[] => [
-    index("idx_user_statuses_user_id_id_project_id").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-      table.id.asc().nullsLast(),
-    ),
-    index("idx_user_statuses_user_id_project_id").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-    ),
-    index("idx_user_statuses_user_id_project_id_type").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-      table.type.asc().nullsLast(),
-    ),
-    foreignKey({
-      columns: [table.userId, table.projectId],
-      foreignColumns: [usersInMemoia.id, usersInMemoia.projectId],
-      name: "user_statuses_user_id_project_id_fkey",
-    })
-      .onUpdate("cascade")
-      .onDelete("cascade"),
-    primaryKey({
-      columns: [table.projectId, table.id],
-      name: "user_statuses_pkey",
-    }),
-  ],
-);
-
-export const generalBlobsInMemoia = memoia.table(
-  "general_blobs",
-  {
-    userId: uuid("user_id").notNull(),
-    blobType: varchar("blob_type", { length: 16 }).notNull(),
-    blobData: jsonb("blob_data").notNull(),
-    projectId: varchar("project_id", { length: 64 }).notNull(),
-    additionalFields: jsonb("additional_fields"),
-    id: uuid().notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
-      .defaultNow()
-      .notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" })
-      .defaultNow()
-      .notNull(),
-  },
-  (table): PgTableExtraConfigValue[] => [
-    index("idx_general_blobs_user_id_blob_type").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-      table.blobType.asc().nullsLast(),
-    ),
-    index("idx_general_blobs_user_id_id").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-      table.id.asc().nullsLast(),
-    ),
-    index("idx_general_blobs_user_id_project_id").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-    ),
-    foreignKey({
-      columns: [table.userId, table.projectId],
-      foreignColumns: [usersInMemoia.id, usersInMemoia.projectId],
-      name: "general_blobs_user_id_project_id_fkey",
-    })
-      .onUpdate("cascade")
-      .onDelete("cascade"),
-    primaryKey({
-      columns: [table.projectId, table.id],
-      name: "general_blobs_pkey",
-    }),
-  ],
-);
-
 export const userEventsInMemoia = memoia.table(
   "user_events",
   {
@@ -995,52 +900,6 @@ export const userProfilesInMemoia = memoia.table(
     primaryKey({
       columns: [table.projectId, table.id],
       name: "user_profiles_pkey",
-    }),
-  ],
-);
-
-export const bufferZonesInMemoia = memoia.table(
-  "buffer_zones",
-  {
-    blobType: varchar("blob_type", { length: 16 }).notNull(),
-    tokenSize: integer("token_size").notNull(),
-    userId: uuid("user_id").notNull(),
-    blobId: uuid("blob_id").notNull(),
-    status: varchar({ length: 16 }).notNull(),
-    projectId: varchar("project_id", { length: 64 }).notNull(),
-    id: uuid().notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
-      .defaultNow()
-      .notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" })
-      .defaultNow()
-      .notNull(),
-  },
-  (table): PgTableExtraConfigValue[] => [
-    index("idx_buffer_zones_user_id_blob_type").using(
-      "btree",
-      table.userId.asc().nullsLast(),
-      table.projectId.asc().nullsLast(),
-      table.blobType.asc().nullsLast(),
-      table.status.asc().nullsLast(),
-    ),
-    foreignKey({
-      columns: [table.blobId, table.projectId],
-      foreignColumns: [generalBlobsInMemoia.id, generalBlobsInMemoia.projectId],
-      name: "buffer_zones_blob_id_project_id_fkey",
-    })
-      .onUpdate("cascade")
-      .onDelete("cascade"),
-    foreignKey({
-      columns: [table.userId, table.projectId],
-      foreignColumns: [usersInMemoia.id, usersInMemoia.projectId],
-      name: "buffer_zones_user_id_project_id_fkey",
-    })
-      .onUpdate("cascade")
-      .onDelete("cascade"),
-    primaryKey({
-      columns: [table.projectId, table.id],
-      name: "buffer_zones_pkey",
     }),
   ],
 );

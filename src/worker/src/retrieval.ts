@@ -650,39 +650,6 @@ type Search = {
   include_events?: boolean;
   event_max_tokens?: number | null;
 };
-async function legacyRank(
-  runtime: Runtime,
-  scope: UserScope,
-  query: string,
-  excluded: string[],
-  cap: number,
-  sharedVector?: Promise<string | null>,
-) {
-  const args = [...params(scope), excluded, query];
-  const where = `user_id=$1 AND project_id=$2 AND NOT(id=ANY($3::uuid[])) AND event_data->>'blob_id' IS NULL AND NOT (event_data ? 'memoia_v2')`;
-  const text = "COALESCE(event_data->>'event_tip','')";
-  const lexical = runtime.db.query(
-    `SELECT id FROM memoia.user_events WHERE ${where} AND (to_tsvector('simple',${text}) @@ websearch_to_tsquery('simple',$4) OR position(lower($4) in lower(${text}))>0) ORDER BY ts_rank_cd(to_tsvector('simple',${text}),websearch_to_tsquery('simple',$4)) DESC,id LIMIT ${cap}`,
-    args,
-  );
-  const [lex, embedding] = await Promise.all([lexical, sharedVector ?? queryVector(runtime, scope, query)]);
-  const sem = await semanticRank(
-    runtime.db,
-    embedding,
-    "embedding",
-    [...params(scope), excluded],
-    (distance) => `SELECT id FROM memoia.user_events WHERE ${where} AND embedding IS NOT NULL
-      AND 1-(${distance})>0.2 ORDER BY ${distance},id LIMIT ${cap}`,
-  );
-  const scores = new Map<string, number>();
-  for (const rows of [lex.rows, sem])
-    rows.forEach((row, i) =>
-      scores.set(row.id, (scores.get(row.id) ?? 0) + 1 / (61 + i)),
-    );
-  return [...scores]
-    .map(([id, score]) => ({ id, score }))
-    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-}
 export async function search(
   runtime: Runtime,
   scope: UserScope,
@@ -721,23 +688,13 @@ export async function search(
     },
   };
   const vector = queryVector(runtime, scope, input.query, allowLexicalFallback, beforeRequest);
-  const [unseen, seen, legacy] = await Promise.all([
+  const [unseen, seen] = await Promise.all([
     rank(runtime, scope, "facts", query, vector, rankWindow),
     excludedFacts.length
       ? rank(runtime, scope, "facts", nav, vector, rankWindow)
       : Promise.resolve([]),
-    input.include_events === false
-      ? Promise.resolve([])
-      : legacyRank(
-          runtime,
-          scope,
-          input.query,
-          excludedEvents,
-          rankWindow,
-          vector,
-        ),
   ]);
-  if (!unseen.length && !seen.length && !legacy.length) return bundle;
+  if (!unseen.length && !seen.length) return bundle;
   const tx = runtime.db;
   const hydrated = await hydrateFacts(
     tx,
@@ -761,8 +718,7 @@ export async function search(
     if (hydrated.has(entry.id)) selectedScores.set(entry.id, entry.score);
   const ids = [...selectedScores.keys()];
   const scores = ids.map((id) => selectedScores.get(id)!);
-  const legacyCandidates = legacy.slice(0, candidateLimit);
-  const [profileRows, eventRows, legacyRows] = await Promise.all([
+  const [profileRows, eventRows] = await Promise.all([
     ids.length
       ? tx
           .query(
@@ -798,16 +754,6 @@ export async function search(
           )
           .then(({ rows }) => rows)
       : [],
-    legacyCandidates.length
-      ? tx
-          .query(
-            `SELECT id,event_data,created_at FROM memoia.user_events
-            WHERE user_id=$1 AND project_id=$2 AND id=ANY($3::uuid[])
-              AND event_data->>'blob_id' IS NULL AND NOT(event_data ? 'memoia_v2')`,
-            [...params(scope), legacyCandidates.map((x) => x.id)],
-          )
-          .then(({ rows }) => rows)
-      : [],
   ]);
   const profileCandidates = await profileEntries(tx, scope, profileRows, new Map());
   const eventViews = await views(tx, scope, eventRows);
@@ -839,29 +785,6 @@ export async function search(
         score: Math.max(...refs.map((id) => selectedScores.get(id)!)),
         occurred_at: row.created_at,
         evidence: v.evidence,
-      },
-    });
-  }
-  const legacyScores = new Map(legacyCandidates.map((x) => [x.id, x.score]));
-  for (const row of legacyRows) {
-    const d = row.event_data ?? {};
-    associated.push({
-      kind: "events",
-      value: {
-        id: row.id,
-        content: d.event_tip || "",
-        title: d.title ?? null,
-        summary: d.summary ?? null,
-        keywords: d.keywords ?? null,
-        event_time: d.event_time ?? null,
-        location: d.location ?? null,
-        interpretation: d.interpretation ?? null,
-        fact_ids: [],
-        source_id: d.source_id ?? null,
-        blob_id: d.blob_id ?? null,
-        score: legacyScores.get(row.id),
-        occurred_at: row.created_at,
-        evidence: [],
       },
     });
   }

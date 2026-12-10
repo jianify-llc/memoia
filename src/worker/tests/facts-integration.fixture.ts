@@ -170,7 +170,7 @@ test("large processed imports batch identity checks and record deletion in the r
   }
 });
 
-test("configured input retention preserves live retries and purges expired input", async () => {
+test("configured input retention preserves live retries and purges expired input", async (t) => {
   const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
   const projectId = `retention_${randomUUID()}`;
   const scope = { userId: randomUUID(), projectId };
@@ -283,13 +283,70 @@ test("configured input retention preserves live retries and purges expired input
       "SELECT count(*)::int AS n FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND kind='correct'",
       [scope.userId, projectId],
     )).rows[0].n, 0);
-    globalThis.fetch = async () =>
-      Response.json({
+    let embeddingCalls = 0;
+    globalThis.fetch = async () => {
+      embeddingCalls++;
+      return Response.json({
         data: [{ index: 0, embedding: Array(1536).fill(0.01) }],
+        usage: { total_tokens: 7 },
       });
+    };
+    await t.test("correction rejects a stale memory version and rolls back its writes", async (t) => {
+      await db.query(
+        "INSERT INTO memoia.memory_user_states(user_id,project_id,version) VALUES($1,$2,1)",
+        [scope.userId, projectId],
+      );
+      const readFact = async () => (await db.query(
+        "SELECT content,support_groups,revision,search_text,embedding::text AS embedding FROM memoia.memory_facts WHERE id=$1",
+        [factId],
+      )).rows[0];
+      const before = await readFact();
+      const readUsage = async () => (await db.query(
+        "SELECT id,usage FROM memoia.usage_events WHERE project_id=$1",
+        [projectId],
+      )).rows;
+      const usageBefore = await readUsage();
+      // Supply an old read version to the correction while keeping its Fact and evidence valid.
+      const query = db.query.bind(db);
+      let staleReads = 0;
+      const staleVersion = t.mock.method(db, "query", async (...args: Parameters<Database["query"]>) => {
+        const [sql] = args;
+        const result = await query(...args);
+        if (sql.startsWith("SELECT f.blob_id,f.revision")) {
+          staleReads++;
+          result.rows[0].memory_version = "0";
+        }
+        return result;
+      });
+      try {
+        await assert.rejects(updateFact(correctionRuntime, scope, factId, proposal), {
+          code: "write_conflict", status: 409, retryable: true,
+        });
+      } finally {
+        staleVersion.mock.restore();
+      }
+      assert.equal(staleReads, 1);
+      assert.deepEqual(await readFact(), before);
+      assert.equal((await db.query(
+        "SELECT version FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2",
+        [scope.userId, projectId],
+      )).rows[0].version, "1");
+      assert.equal(await readCorrection(), undefined);
+      assert.equal((await db.query(
+        "SELECT 1 FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND kind='correct'",
+        [scope.userId, projectId],
+      )).rowCount, 0);
+      assert.equal(embeddingCalls, 1);
+      const physicalUsage = (await readUsage()).filter(({ id }) => !usageBefore.some((row) => row.id === id));
+      assert.equal(physicalUsage.length, 1);
+      assert.equal(physicalUsage[0].usage.kind, "embedding");
+      assert.equal(physicalUsage[0].usage.input_tokens, 7);
+    });
     const edited = await updateFact(correctionRuntime, scope, factId, proposal);
     assert.equal(edited.status, "completed");
+    assert.equal(edited.result.memory_version, 2);
     assert.deepEqual(await updateFact(correctionRuntime, scope, factId, proposal), edited);
+    assert.equal(embeddingCalls, 2);
     const confirmed = await readCorrection();
     assert.equal(confirmed.input_expires_at, null);
     assert.equal(confirmed.request.content, undefined);

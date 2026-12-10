@@ -67,12 +67,8 @@ async function main() {
   const redisPort=/127\.0\.0\.1:(\d+)/.exec(redisPortOutput.stdout)?.[1];
   if (redisPortOutput.status !== 0 || !redisPort) throw new Error('Cannot determine isolated Redis port');
   const url = `postgresql://memoia_local:memoia_local@127.0.0.1:${port}/worker_verify`;
-  const source = `postgresql://memoia_local:memoia_local@127.0.0.1:${port}/migration_source`;
-  const db = { MEMOIA_TEST_DATABASE_URL: url, MEMOIA_HTTP_TEST_DB: url, MEMOIA_TEST_ADMIN_DATABASE_URL: url, MEMOIA_TEST_MIGRATION_SOURCE_URL: source, MEMOIA_TEST_PG_TOOLS: pgTools, MEMOIA_TEST_REDIS_URL: `redis://127.0.0.1:${redisPort}` };
+  const db = { MEMOIA_TEST_DATABASE_URL: url, MEMOIA_HTTP_TEST_DB: url, MEMOIA_TEST_ADMIN_DATABASE_URL: url, MEMOIA_TEST_PG_TOOLS: pgTools, MEMOIA_TEST_REDIS_URL: `redis://127.0.0.1:${redisPort}` };
   await run('pnpm', ['exec','tsx','scripts/migrate.ts','init','--target',url], worker);
-  await run('docker', ['exec',container,'createdb','-U','memoia_local','migration_source']);
-  await run('pnpm', ['exec','tsx','scripts/migrate.ts','init','--target',source], worker);
-  await run('sh', ['-c', 'docker exec -i "$1" psql -v ON_ERROR_STOP=1 -U memoia_local -d migration_source < tests/migration-source.sql', 'sh', container], worker);
   await run('pnpm', ['check'], worker, db);
   await run('pnpm', ['test'], worker, db);
   await run('pnpm', ['build'], worker);

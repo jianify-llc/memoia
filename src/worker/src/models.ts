@@ -579,12 +579,12 @@ export async function recordUsage(
       502,
     );
 }
-function vectorValidationReason(
+function validatedVectors(
   rows: unknown,
   count: number,
   dimensions: number,
   indexed: boolean,
-): string {
+): number[][] | string {
   if (!Array.isArray(rows)) return "rows_not_array";
   if (rows.length !== count) return "count_mismatch";
   let vectors: unknown[];
@@ -593,16 +593,15 @@ function vectorValidationReason(
     const indices = new Set<number>();
     for (const item of rows) {
       if (!item || typeof item !== "object") return "invalid_row_item";
-      const row = item as { index?: unknown; embedding?: unknown };
+      const { index, embedding } = item as { index?: unknown; embedding?: unknown };
       if (
-        !Number.isSafeInteger(row.index) ||
-        Number(row.index) < 0 ||
-        Number(row.index) >= count
+        typeof index !== "number" || !Number.isSafeInteger(index) ||
+        index < 0 || index >= count
       )
         return "invalid_index";
-      if (indices.has(Number(row.index))) return "duplicate_index";
-      indices.add(Number(row.index));
-      ordered[Number(row.index)] = row.embedding;
+      if (indices.has(index)) return "duplicate_index";
+      indices.add(index);
+      ordered[index] = embedding;
     }
     vectors = ordered;
   } else vectors = rows;
@@ -612,7 +611,7 @@ function vectorValidationReason(
     if (v.some((x) => typeof x !== "number" || !Number.isFinite(x)))
       return "non_finite_value";
   }
-  return "invalid_response";
+  return vectors as number[][];
 }
 function embeddingError(status?: number): SourceError {
   const rejected =
@@ -633,42 +632,6 @@ function embeddingConfigError(): never {
     503,
     false,
   );
-}
-function validatedVectors(
-  rows: unknown,
-  count: number,
-  dimensions: number,
-  indexed: boolean,
-): number[][] {
-  if (!Array.isArray(rows) || rows.length !== count)
-    return embeddingConfigError();
-  let vectors: unknown[];
-  if (indexed) {
-    const ordered: unknown[] = Array(count);
-    const indices = new Set<number>();
-    for (const item of rows) {
-      if (!item || typeof item !== "object") return embeddingConfigError();
-      const row = item as { index?: unknown; embedding?: unknown };
-      if (
-        !Number.isSafeInteger(row.index) ||
-        Number(row.index) < 0 ||
-        Number(row.index) >= count ||
-        indices.has(Number(row.index))
-      )
-        return embeddingConfigError();
-      indices.add(Number(row.index));
-      ordered[Number(row.index)] = row.embedding;
-    }
-    vectors = ordered;
-  } else vectors = rows;
-  for (const v of vectors)
-    if (
-      !Array.isArray(v) ||
-      v.length !== dimensions ||
-      v.some((x) => typeof x !== "number" || !Number.isFinite(x))
-    )
-      return embeddingConfigError();
-  return vectors as number[][];
 }
 /** One bounded input is sent per batch; query requests are never automatically retried. */
 export async function embeddings(
@@ -793,16 +756,13 @@ async function embed(
       }
     }
     await meter(result.tokens, result.model);
-    try {
-      vectors.push(
-        ...validatedVectors(
-          result.rows,
-          slice.length,
-          config.embedding_dim,
-          providerName !== "ollama",
-        ),
-      );
-    } catch (error) {
+    const validated = validatedVectors(
+      result.rows,
+      slice.length,
+      config.embedding_dim,
+      providerName !== "ollama",
+    );
+    if (typeof validated === "string") {
       diagnose(() => {
         const snapshot = result.snapshot;
         emitStructuredLog({
@@ -823,24 +783,17 @@ async function embed(
           outcome: "validation_error",
           trace_id: snapshot?.trace_id ?? null,
           span_id: snapshot?.span_id ?? null,
-          validation_reason: vectorValidationReason(
-            result.rows,
-            slice.length,
-            config.embedding_dim,
-            providerName !== "ollama",
-          ),
-          error_code:
-            error instanceof SourceError
-              ? error.code
-              : "embedding_configuration_rejected",
+          validation_reason: validated,
+          error_code: "embedding_configuration_rejected",
           input_count: slice.length,
           requested_dimensions: safeUsageValue(config.embedding_dim),
           output_vector_count: snapshot?.output_vector_count ?? null,
           output_dimensions: snapshot?.output_dimensions ?? null,
         });
       });
-      throw error;
+      embeddingConfigError();
     }
+    vectors.push(...validated);
   }
   try {
     await addUsage(runtime.db, projectId, {

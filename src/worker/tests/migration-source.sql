@@ -1,7 +1,6 @@
 -- Isolated migration fixture only. Never install this data in a shared environment.
 BEGIN;
 SET LOCAL search_path TO memoia,extensions,public;
-INSERT INTO alembic_version VALUES ('0016_source_cascade') ON CONFLICT DO NOTHING;
 INSERT INTO projects(id,project_id,project_secret,status) VALUES ('00000000-0000-4000-8000-000000000001','migration-fixture','local-only','active');
 INSERT INTO users(id,project_id) VALUES ('00000000-0000-4000-8000-000000000002','migration-fixture');
 INSERT INTO memory_sources(user_id,project_id,source_id) VALUES ('00000000-0000-4000-8000-000000000002','migration-fixture','dialog');

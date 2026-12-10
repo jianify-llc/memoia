@@ -67,7 +67,7 @@ test("fact query scopes both ranking and evidence to one project and honors excl
   assert.match(evidence.sql, /AND NOT m\.deleted/);
 });
 
-test("search without events never reads legacy stories or event associations", async () => {
+test("search without events skips Event reads", async () => {
   const calls: Array<{ sql: string; values: unknown[] }> = [];
   const query = async (sql: string, values: unknown[] = []) => {
     calls.push({ sql, values });

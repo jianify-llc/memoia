@@ -555,6 +555,28 @@ test("conversation_locked falls back on the same parent and native tool result",
   }
 });
 
+test("an empty Flex failure and a Standard outage share one round budget", async (t) => {
+  const ctx = localContext();
+  const requests: Array<{ service_tier: string; input: unknown }> = [];
+  t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    requests.push(body);
+    if (requests.length === 1) return Response.json({
+      id: "resp_failed", status: "failed", model: "gpt-6-luna", output: [],
+      error: { code: "server_error", message: "simulated Flex failure" },
+      usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+    });
+    return Response.json({ error: { message: "simulated Standard outage" } }, { status: 503 });
+  });
+  try {
+    await assert.rejects(runMaintenance(ctx), { code: "model_unavailable", retryable: true });
+    assert.deepEqual(requests.map(({ service_tier }) => service_tier), ["flex", "default"]);
+    assert.deepEqual(requests[1].input, requests[0].input);
+  } finally {
+    await ctx.runtime.db.close();
+  }
+});
+
 test("safe-point deadline checkpoints the completed model round before stopping", async () => {
   const original = globalThis.fetch;
   try {
