@@ -35,7 +35,7 @@
         "producers": [{ "binding": "MAINTENANCE_QUEUE", "queue": "memoia-maintenance-test" }],
         "consumers": [{ "queue": "memoia-maintenance-test", "max_batch_size": 1, "max_concurrency": 4, "max_retries": 3 }]
       },
-      "triggers": { "crons": ["* * * * *", "*/5 * * * *", "0 0 * * *"] }
+      "triggers": { "crons": ["*/5 * * * *", "0 0 * * *"] }
     }
   }
 }

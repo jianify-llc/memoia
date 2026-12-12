@@ -106,7 +106,7 @@ export class Database {
           "ENETUNREACH", "EHOSTUNREACH",
         ];
         const postgres = error instanceof pg.DatabaseError;
-        console.warn(
+        console.error(
           JSON.stringify({
             event: "database_idle_connection_error",
             closing: this.pool.ending,

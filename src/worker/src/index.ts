@@ -1,5 +1,6 @@
 /** HTTP, Queue and Cron invoke the same domain functions with invocation-owned resources. */
-import { createApp } from "./http.js";
+import { getPath } from "hono/utils/url";
+import { createApp, HEALTH_PATH } from "./http.js";
 import { closeRuntime, type Wakeup } from "./runtime.js";
 import {
   createCloudflareRuntime,
@@ -16,9 +17,28 @@ import { databaseErrorSqlstate, InactiveUserError, purgeExpiredUsage } from "./d
 import { SourceError } from "./errors.js";
 
 const app = createApp(createCloudflareRuntime);
+
+function cronJob(tracing: Tracing | undefined, job: string, run: () => Promise<void>) {
+  return inSpan(tracing, "memoia.cron", { job }, async (span) => {
+    try {
+      await run();
+    } catch (error) {
+      diagnose(() => emitStructuredLog({
+        event: "cron_job_failed", job, outcome: "error",
+        error_code: error instanceof SourceError ? error.code : "internal_error",
+        sqlstate: databaseErrorSqlstate(error),
+        trace_id: span?.ids.trace_id ?? null, span_id: span?.ids.span_id ?? null,
+      }, "error"));
+      throw error;
+    }
+  });
+}
+
 export default {
   fetch: withInvocationLogBudget((request: Request, env: CloudflareRuntimeEnv, ctx: ExecutionContext) => {
-    const tracing = diagnose(() => ctx.tracing);
+    // Hono routes HEAD through GET. Omit tracing from the probe's runtime and DB pool.
+    const probe = (request.method === "GET" || request.method === "HEAD") && getPath(request) === HEALTH_PATH;
+    const tracing = probe ? undefined : diagnose(() => ctx.tracing);
     return inSpan(tracing, "memoia.http", { method: observedHttpMethod(request.method) }, async (httpSpan) =>
       app.fetch(request, Object.assign(Object.create(env), {
         tracing,
@@ -91,7 +111,7 @@ export default {
             sqlstate: databaseErrorSqlstate(error),
             trace_id: spanIds?.trace_id ?? null,
             span_id: spanIds?.span_id ?? null,
-          }, "warn");
+          }, "error");
         });
         message.retry({ delaySeconds: 60 });
       } finally {
@@ -105,28 +125,29 @@ export default {
     ctx?: ExecutionContext,
   ) => {
     if (env.MEMOIA_WRITES_ENABLED === "false") return;
-    const runtime = createCloudflareRuntime(
-      Object.assign(Object.create(env), { tracing: ctx?.tracing }),
-    );
+    let runtime;
+    try {
+      runtime = createCloudflareRuntime(
+        Object.assign(Object.create(env), { tracing: diagnose(() => ctx?.tracing) }),
+      );
+    } catch (error) {
+      diagnose(() => emitStructuredLog({
+        event: "cron_initialization_failed", outcome: "error",
+        error_code: error instanceof SourceError ? error.code : "internal_error",
+      }, "error"));
+      throw error;
+    }
     try {
       if (event.cron === "0 0 * * *") {
-        await inSpan(
-          runtime.tracing,
-          "memoia.cron",
-          { job: "usage_cleanup" },
-          () => purgeExpiredUsage(runtime.db),
-        );
+        await cronJob(runtime.tracing, "usage_cleanup", () => purgeExpiredUsage(runtime.db));
       } else if (event.cron === "*/5 * * * *") {
-        await inSpan(
-          runtime.tracing,
-          "memoia.cron",
-          { job: "input_cleanup" },
-          () => purgeExpiredInputs(runtime),
-        );
-      } else {
-        await inSpan(runtime.tracing, "memoia.cron", { job: "reconcile" }, () =>
-          reconcile(runtime),
-        );
+        // Both jobs borrow the invocation pool. Keep it open until both have settled.
+        const results = await Promise.allSettled([
+          cronJob(runtime.tracing, "reconcile", () => reconcile(runtime)),
+          cronJob(runtime.tracing, "input_cleanup", () => purgeExpiredInputs(runtime)),
+        ]);
+        for (const result of results)
+          if (result.status === "rejected") throw result.reason;
       }
     } finally {
       await closeRuntime(runtime);

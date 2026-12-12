@@ -100,7 +100,7 @@ test("10,000 existing Facts: small imports retrieve only batch messages, then sc
     return getOperation(runtime, scope, { operationId: append.operation_id });
   };
   console.info = (...args) => {
-    if (!String(args[0]).includes('"event":"model_usage"'))
+    if (!String(args[0]).includes('"event":"provider.call"'))
       infoOriginal(...args);
   };
   try {

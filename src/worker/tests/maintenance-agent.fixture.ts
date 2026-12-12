@@ -92,9 +92,9 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
   db.transaction = async () => undefined as never;
   const spans: Array<Record<string, unknown>> = [];
   const usageLogs: Array<Record<string, unknown>> = [];
-  t.mock.method(console, "info", (raw: string) => {
+  for (const level of ["info", "error"] as const) t.mock.method(console, level, (raw: string) => {
     const log = JSON.parse(raw);
-    if (log.event === "model_usage") usageLogs.push(log);
+    if (log.event === "provider.call") usageLogs.push({ ...log, level });
   });
   const runtime = {
     db,
@@ -334,6 +334,7 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
     assert.equal(spans[1].other_output_item_count, 0);
     assert.ok(!("function_call_names" in spans[2]));
     assert.equal(usageLogs.length, 3);
+    assert.deepEqual(usageLogs.map((l) => [l.level, l.attempt]), [["error", 1], ["info", 2], ["info", 1]]);
     assert.deepEqual(usageLogs[1].function_call_names, ["read_changes"]);
     assert.deepEqual(usageLogs[2].function_call_names, []);
     assert.equal(usageLogs[2].has_previous_response_id, true);
@@ -945,7 +946,7 @@ test("cache diagnostics preserve non-content fields verbatim, strip forbidden pr
       }
     }
     const safe = logs.filter((v) => v.event === "llm_cache_diagnostic");
-    const usages = logs.filter((v) => v.event === "model_usage");
+    const usages = logs.filter((v) => v.event === "provider.call");
     assert.equal(safe.length, 6);
     assert.equal(safe[0].reason, "context_compacted");
     assert.equal(safe[0].comparison_reusable_tokens, 0);

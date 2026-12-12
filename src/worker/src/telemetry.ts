@@ -8,6 +8,7 @@ export type SpanAttributes = Record<string, SpanAttribute | null | undefined>;
 export type SpanHandle = {
   ids: { trace_id: string | null; span_id: string | null };
   setAttributes(attributes: Record<string, unknown>): void;
+  setProviderCall(fields: Record<string, unknown>): void;
   setStatus(status: Pick<TracingSpanStatus, "code">): void;
 };
 
@@ -17,14 +18,21 @@ const MAX_LOG_BYTES = 16_384;
 const INVOCATION_LOG_BYTES = 192 * 1024;
 const LOG_SUMMARY_BYTES = 512;
 const BILLING_LOG_BYTES = 8 * 1024;
+const ERROR_LOG_BYTES = MAX_LOG_BYTES;
 const BILLING_FAILURE_EVENTS = new Set(["model_usage_event_failed", "billing_debit_failed", "usage_record_failed"]);
-const invocationLog = new AsyncLocalStorage<{ remaining: number; billingRemaining: number; exhausted: boolean }>();
+const invocationLog = new AsyncLocalStorage<{
+  remaining: number;
+  errorRemaining: number;
+  billingRemaining: number;
+  exhausted: { info: boolean; error: boolean };
+}>();
 export function withInvocationLogBudget<A extends unknown[], T>(work: (...args: A) => T) {
   return (...args: A): T => invocationLog.run(
     {
-      remaining: INVOCATION_LOG_BYTES - LOG_SUMMARY_BYTES - BILLING_LOG_BYTES,
+      remaining: INVOCATION_LOG_BYTES - 2 * LOG_SUMMARY_BYTES - BILLING_LOG_BYTES - ERROR_LOG_BYTES,
+      errorRemaining: ERROR_LOG_BYTES,
       billingRemaining: BILLING_LOG_BYTES,
-      exhausted: false,
+      exhausted: { info: false, error: false },
     }, work, ...args,
   );
 }
@@ -356,16 +364,31 @@ function* splitLogFields(fields: LogFields, limit: number): Generator<LogFields>
   if (bytes > 2) yield part;
 }
 
+// Only projected scalars can enter the compact receipt. Never copy nested payloads.
+function compactError(payload: LogFields) {
+  const fields: LogFields = { truncated_for_log_budget: true };
+  for (const key of [
+    "event", "kind", "provider_call_id", "request_id", "project_id", "operation_id", "trace_id", "span_id",
+    "provider", "operation", "job", "outcome", "error_code", "provider_error_code", "provider_error_type", "sqlstate",
+  ]) {
+    if (Object.hasOwn(payload, key)) fields[key] = cleanSingleLine(payload[key], key.endsWith("_code") ? 128 : 64);
+  }
+  if (Object.hasOwn(payload, "attempt")) fields.attempt = safeUsageValue(payload.attempt);
+  if (Object.hasOwn(payload, "http_status")) fields.http_status = safeHttpStatus(payload.http_status);
+  return fields;
+}
+
 export function emitStructuredLog(
   payload: Record<string, unknown>,
-  level: "info" | "warn" | "error" = "info",
+  level: "info" | "error" = "info",
 ): void {
   diagnose(() => {
     const header = Object.fromEntries(
       ["event", "provider_call_id", "kind", "project_id", "operation_id", "outcome", "trace_id", "span_id"]
         .filter((key) => Object.hasOwn(payload, key)).map((key) => [key, payload[key]]),
     );
-    const line = JSON.stringify(boundedLogShape(payload) ? payload : { ...header, truncated_for_log_budget: true });
+    const line = JSON.stringify(boundedLogShape(payload) ? payload
+      : level === "error" ? compactError(payload) : { ...header, truncated_for_log_budget: true });
     let lines = [line];
     if (utf8ByteLength(line) > MAX_LOG_BYTES) {
       const groups = Object.fromEntries(Object.entries(payload).filter(([key]) => !Object.hasOwn(header, key)));
@@ -374,16 +397,27 @@ export function emitStructuredLog(
     }
     const budget = invocationLog.getStore();
     if (budget) {
-      const bytes = lines.reduce((sum, line) => sum + utf8ByteLength(line) + 1, 0);
-      const allowance = level !== "info" && typeof header.event === "string" && BILLING_FAILURE_EVENTS.has(header.event)
-        ? "billingRemaining" : "remaining";
+      const fullBytes = lines.reduce((sum, line) => sum + utf8ByteLength(line) + 1, 0);
+      let bytes = fullBytes;
+      let allowance: "remaining" | "billingRemaining" | "errorRemaining" = "remaining";
+      if (level === "error" && bytes > budget.remaining) {
+        const billing = payload.operation === "billing_debit" ||
+          (typeof header.event === "string" && BILLING_FAILURE_EVENTS.has(header.event));
+        allowance = billing ? "billingRemaining" : "errorRemaining";
+        if (bytes > budget[allowance]) {
+          const compact = JSON.stringify(compactError(payload));
+          lines = [compact];
+          bytes = utf8ByteLength(compact) + 1;
+          if (bytes <= budget.remaining) allowance = "remaining";
+        }
+      }
       if (bytes > budget[allowance]) {
-        if (!budget.exhausted) {
-          budget.exhausted = true;
-          console.warn(JSON.stringify({
-            log_budget_exhausted: true, event: cleanSingleLine(header.event, 64),
+        if (!budget.exhausted[level]) {
+          budget.exhausted[level] = true;
+          console[level](JSON.stringify({
+            log_budget_exhausted: true, dropped_level: level, event: cleanSingleLine(header.event, 64),
             provider_call_id: cleanSingleLine(header.provider_call_id, 64),
-            outcome: cleanSingleLine(header.outcome, 32), dropped_bytes: bytes,
+            outcome: cleanSingleLine(header.outcome, 32), dropped_bytes: fullBytes,
           }));
         }
         return;
@@ -405,6 +439,7 @@ export async function inSpan<T>(
   try {
     await tracing.enterSpan(name, (span) => result ??= (async () => {
       const snapshot: Record<string, unknown> = { ...attributes };
+      let providerCall: Record<string, unknown> | undefined;
       const validId = (id: unknown) => typeof id === "string" && /^[a-f\d]+$/i.test(id) && !/^0+$/.test(id) ? id : null;
       const handle: SpanHandle = {
         ids: diagnose(() => {
@@ -412,6 +447,10 @@ export async function inSpan<T>(
           return { trace_id: validId(read(context, "traceId")), span_id: validId(read(context, "spanId")) };
         }) ?? { trace_id: null, span_id: null },
         setAttributes: (fields) => { Object.assign(snapshot, fields); },
+        setProviderCall(fields) {
+          providerCall = fields;
+          Object.assign(snapshot, fields);
+        },
         setStatus: (status) => { diagnose(() => span.setStatus(status)); },
       };
       try {
@@ -447,7 +486,14 @@ export async function inSpan<T>(
         snapshot.outcome ??= error instanceof APIError ? "http_error" : "error";
         throw error;
       } finally {
-        diagnose(() => span.setAttributes(packSpanAttributes(snapshot, attributes)));
+        const written = diagnose(() => {
+          const packed = packSpanAttributes(snapshot, attributes);
+          // Use the actual final projection, including error attributes added above.
+          if (providerCall && packed[OMITTED]) providerCall[OMITTED] = true;
+          span.setAttributes(packed);
+          return true;
+        });
+        if (!written && providerCall) providerCall.span_capture_failed = true;
       }
     })());
   } catch {}

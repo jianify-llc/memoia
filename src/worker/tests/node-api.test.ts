@@ -126,6 +126,10 @@ test("Node adapter serves the shared API with the same correlation and error log
     const url = `${base}/api/project/identity`;
     const denied = await fetch(url, { headers: { "X-Request-Id": "anonymous-canary" } });
     assert.equal(denied.status, 401);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].level, "error");
+    assert.equal(JSON.parse(logs[0].raw).error_code, "unauthorized");
+    assert.doesNotMatch(logs.shift()!.raw, /canary/);
     assert.match(denied.headers.get("X-Request-Id") ?? "", /^[0-9a-f-]{36}$/);
     const headers = { Authorization: "Bearer test-token", "X-Request-Id": "node:123" };
     const response = await fetch(url, { headers });

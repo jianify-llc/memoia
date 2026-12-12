@@ -1,0 +1,206 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import pg from "pg";
+import worker from "../src/index";
+import { Database } from "../src/db";
+import { consume, reconcile } from "../src/maintenance";
+
+const env = {
+  OPENAI_API_KEY: "unused",
+  MAINTENANCE_ENABLED: "true",
+  HYPERDRIVE: { connectionString: "postgres://unused" },
+};
+const schedule = (cron: string) => ({ cron }) as ScheduledController;
+
+function observe(t: TestContext) {
+  const logs: Record<string, unknown>[] = [];
+  for (const level of ["info", "log", "debug", "warn", "error"] as const)
+    t.mock.method(console, level, (raw: string) => logs.push({ ...JSON.parse(raw), level }));
+  const spans: Record<string, unknown>[] = [];
+  const active: Record<string, unknown> = {};
+  const ctx = {
+    tracing: {
+      getActiveSpan: () => ({ setAttributes: (values: object) => Object.assign(active, values) }),
+      enterSpan(name: string, work: (span: unknown) => unknown) {
+        const attrs: Record<string, unknown> = { name };
+        spans.push(attrs);
+        return work({
+          setAttributes: (fields: object) => Object.assign(attrs, fields),
+          setStatus: ({ code }: { code: string }) => { attrs.status = code; },
+          spanContext: () => ({ traceId: "123abc", spanId: "def456" }),
+        });
+      },
+    },
+  } as unknown as ExecutionContext;
+  return { ctx, logs, spans, active };
+}
+
+test("write pause also stops Queue and Cron mutation before opening a database", async () => {
+  const env = {
+    OPENAI_API_KEY: "unused",
+    MEMOIA_WRITES_ENABLED: "false",
+    MAINTENANCE_ENABLED: "true",
+  };
+  const paused = {
+    db: {
+      query: async () => {
+        throw Error("must not query while writes are paused");
+      },
+    } as unknown as Database,
+    env,
+    deadline: Date.now() + 60000,
+  };
+  await consume(paused, {
+    kind: "user",
+    project_id: "unused",
+    user_id: crypto.randomUUID(),
+  });
+  await reconcile(paused);
+  await worker.scheduled(schedule("*/5 * * * *"), env);
+});
+
+test("five-minute Cron runs both jobs, daily Cron only expires usage", async (t) => {
+  const statements: string[] = [];
+  t.mock.method(Database.prototype, "query", async (sql: string, _values?: unknown[], operation?: string) => {
+    statements.push(operation === "purge_expired_inputs" ? operation : sql.split(/\s+/, 3).join(" "));
+    return { rows: [] };
+  });
+  t.mock.method(Database.prototype, "transaction", async () => {
+    assert.fail("idle Cron should not open a transaction");
+  });
+  const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  assert.deepEqual(config.env.test.triggers.crons, ["*/5 * * * *", "0 0 * * *"]);
+  await worker.scheduled(schedule("* * * * *"), env);
+  assert.deepEqual(statements, []);
+  await worker.scheduled(schedule("*/5 * * * *"), env);
+  assert.deepEqual(statements.splice(0).sort(), ["SELECT * FROM", "WITH expired AS", "purge_expired_inputs"]);
+  await worker.scheduled(schedule("*/5 * * * *"), { ...env, MAINTENANCE_ENABLED: "false" });
+  assert.deepEqual(statements.splice(0), ["purge_expired_inputs"]);
+  await worker.scheduled(schedule("0 0 * * *"), env);
+  assert.deepEqual(statements, ["DELETE FROM memoia.usage_counters"]);
+});
+
+test("Cron initialization logs one safe error before any job and propagates the original failure", async (t) => {
+  const { ctx, logs, spans } = observe(t);
+  const original = new Error("private-binding-error");
+  for (const [bindings, code] of [
+    [{ ...env, HYPERDRIVE: undefined }, "database_unavailable"],
+    [{ ...env, MEMOIA_CONFIG: '{"private-key":"private-value"}' }, "service_configuration_invalid"],
+    [{ ...env, get HYPERDRIVE(): never { throw original; } }, "internal_error"],
+  ] as const) {
+    await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), bindings, ctx),
+      code === "internal_error" ? (error: unknown) => error === original : { code });
+    assert.deepEqual(logs.splice(0), [{
+      level: "error", event: "cron_initialization_failed", outcome: "error", error_code: code,
+    }]);
+    assert.equal(spans.length, 0);
+  }
+});
+
+for (const failed of ["reconcile", "input_cleanup", "both"]) {
+  test(`Cron settles both jobs before closing the pool on failure (${failed})`, async (t) => {
+    const { ctx, logs, spans } = observe(t);
+    const started: string[] = [];
+    const errors = { reconcile: new Error("private-reconcile"), input_cleanup: new Error("private-cleanup") };
+    const timeline: string[] = [];
+    t.mock.method(Database.prototype, "close", async () => { timeline.push("closed"); });
+    t.mock.method(Database.prototype, "query", async (sql: string, _values?: unknown[], operation?: string) => {
+      if (sql.startsWith("SELECT * FROM")) return { rows: [] };
+      const job = operation === "purge_expired_inputs" ? "input_cleanup" : "reconcile";
+      started.push(job);
+      if (failed === job || failed === "both") throw errors[job];
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(started.length, 2);
+      timeline.push(job);
+      return { rows: [] };
+    });
+    await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), env, ctx),
+      (error) => error === (failed === "input_cleanup" ? errors.input_cleanup : errors.reconcile));
+    assert.deepEqual(started.sort(), ["input_cleanup", "reconcile"]);
+    assert.deepEqual(timeline, [...started.filter((job) => job !== failed && failed !== "both"), "closed"]);
+    assert.equal(spans.length, 2);
+    assert.equal(logs.length, failed === "both" ? 2 : 1);
+    assert.ok(logs.every((entry) => entry.level === "error"));
+    for (const job of started) {
+      const span = spans.find((s) => s.job === job);
+      assert.equal(span?.name, "memoia.cron");
+      const error = failed === job || failed === "both";
+      assert.equal(span?.outcome, error ? "error" : "ok");
+      if (error) {
+        assert.equal(span?.status, "error");
+        assert.equal(logs.find((l) => l.job === job)?.event, "cron_job_failed");
+      }
+    }
+    assert.ok(!JSON.stringify({ logs, spans }).includes("private"));
+  });
+}
+
+test("Worker probe success stays silent, while checkout, statement and timeout failures are visible", async (t) => {
+  const { ctx, logs, spans, active } = observe(t);
+  const queries: string[] = [];
+  let phase = "ok";
+  const limit = Object.assign(new pg.DatabaseError("private-role", 0, "error"), { code: "53300" });
+  t.mock.method(pg.Pool.prototype, "connect", async () => {
+    if (phase === "checkout") throw limit;
+    return Object.assign(new EventEmitter(), {
+      release() {},
+      async query(sql: string) {
+        queries.push(sql);
+        if (phase === "query") throw limit;
+        if (phase === "timeout") throw new Error("Query read timeout private-host");
+        return { rows: [{ pid: 123, started_at_ms: 123456 }] };
+      },
+    });
+  });
+  const probe = (method = "GET", trace = "false") => worker.fetch(
+    new Request("https://worker.invalid/api/healthcheck?private=query", { method }),
+    { ...env, MEMOIA_HEALTHCHECK_DB_TRACE: trace }, ctx,
+  );
+  const healthy = await probe();
+  assert.equal(healthy.status, 200);
+  assert.deepEqual(await healthy.json(), { status: "ok" });
+  assert.ok(healthy.headers.get("x-request-id"));
+  assert.equal((await probe("HEAD")).status, 200);
+  assert.deepEqual(active, {});
+  assert.equal((await probe("GET", "true")).status, 200);
+  assert.deepEqual(active, { "memoia.db.backend_pid": 123, "memoia.db.backend_started_at_ms": 123456 });
+  assert.deepEqual(queries.slice(0, 2), ["SELECT 1", "SELECT 1"]);
+  assert.match(queries[2], /pg_backend_pid/);
+  assert.equal(queries.length, 3);
+  assert.deepEqual({ spans, logs }, { spans: [], logs: [] });
+
+  for (phase of ["checkout", "query", "timeout"]) {
+    const response = await probe();
+    assert.equal(response.status, 503);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].event, "http_request_error");
+    assert.equal(logs[0].level, "error");
+    assert.equal(logs[0].error_code, "database_unavailable");
+    assert.equal(logs[0].request_id, response.headers.get("x-request-id"));
+    assert.equal(logs[0].sqlstate, phase === "timeout" ? null : "53300");
+    assert.equal(logs[0].span_id, null);
+    assert.equal(logs[0].route, "/api/healthcheck");
+    assert.equal(logs[0].http_status, 503);
+    assert.equal(typeof logs[0].duration_ms, "number");
+    assert.equal(spans.length, 0);
+    assert.ok(!/private|SELECT 1/.test(JSON.stringify({ logs, spans, response: await response.json() })));
+    spans.length = logs.length = 0;
+  }
+  const missing = await worker.fetch(new Request("https://worker.invalid/api/healthcheck"),
+    { OPENAI_API_KEY: "unused" }, ctx);
+  assert.equal(missing.status, 503);
+  assert.equal(logs[0].error_code, "database_unavailable");
+  assert.equal(logs[0].level, "error");
+  const invalid = await worker.fetch(new Request("https://worker.invalid/api/healthcheck", {
+    headers: { "X-Memoia-Deadline-Ms": "private" },
+  }), env, ctx);
+  assert.equal(invalid.status, 422);
+  assert.equal(logs[1].error_code, "invalid_request");
+  assert.equal(logs[1].level, "error");
+  assert.equal(spans.length, 0);
+  const other = await worker.fetch(new Request("https://worker.invalid/api/project/identity"), env, ctx);
+  assert.equal(other.status, 401);
+  assert.deepEqual(spans.map((s) => s.name), ["memoia.http"]);
+});

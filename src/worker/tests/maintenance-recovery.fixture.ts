@@ -17,7 +17,6 @@ import {
   type Claim,
 } from "../src/maintenance";
 import { createUser, updateEvent } from "../src/management";
-import worker from "../src/index";
 import { createApp } from "../src/http";
 import { createCloudflareRuntime } from "../src/cloudflare-runtime";
 import type { Runtime } from "../src/runtime";
@@ -56,53 +55,6 @@ async function operationState(id: string) {
   ).rows[0];
   return projectOperation(db, row);
 }
-
-test("write pause also stops Queue and Cron mutation before opening a database", async () => {
-  const env = {
-    OPENAI_API_KEY: "unused",
-    MEMOIA_WRITES_ENABLED: "false",
-    MAINTENANCE_ENABLED: "true",
-  };
-  const paused = {
-    db: {
-      query: async () => {
-        throw Error("must not query while writes are paused");
-      },
-    } as unknown as Database,
-    env,
-    deadline: Date.now() + 60000,
-  };
-  await consume(paused, {
-    kind: "user",
-    project_id: "unused",
-    user_id: crypto.randomUUID(),
-  });
-  await reconcile(paused);
-  await worker.scheduled({} as ScheduledController, env);
-});
-
-test("Cron separates maintenance, input expiry and usage expiry", async (t) => {
-  const statements: string[] = [];
-  t.mock.method(Database.prototype, "query", async (sql: string, _values?: unknown[], operation?: string) => {
-    statements.push(operation === "purge_expired_inputs" ? operation : sql.split(/\s+/, 3).join(" "));
-    return { rows: [] };
-  });
-  t.mock.method(Database.prototype, "transaction", async () => {
-    assert.fail("idle Cron should not open a transaction");
-  });
-  const env = {
-    ...runtime.env,
-    HYPERDRIVE: { connectionString: process.env.MEMOIA_TEST_DATABASE_URL! },
-  };
-  await worker.scheduled({ cron: "* * * * *" } as ScheduledController, env);
-  assert.deepEqual(statements.splice(0), ["WITH expired AS", "SELECT * FROM"]);
-
-  await worker.scheduled({ cron: "*/5 * * * *" } as ScheduledController, env);
-  assert.deepEqual(statements.splice(0), ["purge_expired_inputs"]);
-
-  await worker.scheduled({ cron: "0 0 * * *" } as ScheduledController, env);
-  assert.deepEqual(statements, ["DELETE FROM memoia.usage_counters"]);
-});
 
 async function user() {
   const scope = { projectId, userId: crypto.randomUUID() };

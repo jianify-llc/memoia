@@ -11,7 +11,7 @@ import {
 } from "./db.js";
 import { SourceError } from "./errors.js";
 import { reasoningEffort, type ReasoningEffort } from "./config.js";
-import { inSpan } from "./observability.js";
+import { emitStructuredLog, inSpan } from "./observability.js";
 import {
   assertRunning,
   type Runtime,
@@ -401,9 +401,7 @@ export async function notifyUser(
     { kind: "user", user_id: scope.userId, project_id: scope.projectId },
     30,
   ).catch(() => {
-    console.warn(
-      JSON.stringify({ event: "maintenance_wakeup_unconfirmed", ...scope }),
-    );
+    emitStructuredLog({ event: "maintenance_wakeup_unconfirmed", ...scope }, "error");
   });
   if (runtime.waitUntil) runtime.waitUntil(notification);
   else await notification;
@@ -697,12 +695,7 @@ export async function dispatch(runtime: Runtime, row: QueryResultRow) {
         reserved.lastDispatchAttemptAt,
       );
   } catch {
-    console.warn(
-      JSON.stringify({
-        event: "maintenance_dispatch_unconfirmed",
-        operation_id: row.id,
-      }),
-    );
+    emitStructuredLog({ event: "maintenance_dispatch_unconfirmed", operation_id: row.id }, "error");
   }
 }
 export interface Claim extends UserScope {

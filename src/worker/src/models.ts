@@ -9,7 +9,7 @@ import { assertRunning, usesOpenAIBaseUrl, type Runtime } from "./runtime.js";
 import { SourceError } from "./errors.js";
 import {
   classifyCallError, classifyResponsesOutcome, diagnose, emitStructuredLog,
-  inSpan, markSent, modelLabel, observeModelCall, responseHeaders,
+  inSpan, markSent, observeModelCall, responseHeaders,
   safeFiniteNumber, safeUsageValue, transportResult,
   summarizeCacheUsage, summarizeEmbeddingRequest, summarizeEmbeddingResponse, summarizeRequestQuery,
   summarizeModelMetadata, summarizeResponsesCall, summarizeResponsesRequest, summarizeUsage,
@@ -338,7 +338,7 @@ function responsesContext(diagnostics: ResponsesDiagnostics) {
   const { kind, provider_call_id, transport, project_id, operation_id, request_number,
     attempt, request_message_count, timeout_ms, timeout_kind } = diagnostics;
   return {
-    event: "model_usage", provider: "openai", operation: "responses.create",
+    provider: "openai", operation: "responses.create",
     http_method: "POST", route_template: "/v1/responses", kind, provider_call_id,
     transport: transport ?? "openai_direct", project_id: project_id ?? null, operation_id: operation_id ?? null,
     request_number: request_number ?? null, attempt: attempt ?? null,
@@ -382,7 +382,7 @@ export async function observeResponsesCall(
           requestSummary?.request_byte_scan_truncated || response.byte_scan_truncated),
       };
       if (outcome !== "ok") span?.setStatus({ code: "error" });
-      span?.setAttributes(diagnostics.snapshot);
+      span?.setProviderCall(diagnostics.snapshot);
     }, diagnostics.requestTimedOut, diagnostics.signal);
   } finally {
     requestObservers.delete(request);
@@ -390,11 +390,26 @@ export async function observeResponsesCall(
   }
 }
 
+// Each physical attempt gets at most one supplemental snapshot, even if reasons overlap.
+function logProviderCall(
+  runtime: Runtime,
+  snapshot: Record<string, unknown>,
+  critical?: "usage_reconciliation" | "billing_debit",
+) {
+  diagnose(() => {
+    const failed = snapshot.outcome !== "ok" || snapshot.error_code || snapshot.span_capture_failed;
+    const retry = typeof snapshot.attempt === "number" && snapshot.attempt > 1;
+    if (failed || critical || retry || snapshot.span_fields_omitted || !runtime.tracing)
+      emitStructuredLog({ ...snapshot, event: "provider.call" }, failed ? "error" : "info");
+  });
+}
+
 export function emitResponsesObservationLog(
   runtime: Runtime,
   projectId: string,
   diagnostics: ResponsesDiagnostics,
   metadata?: ModelMetadata,
+  validationError?: string,
 ): void {
   diagnose(() => {
     if (diagnostics.logged) return;
@@ -405,11 +420,12 @@ export function emitResponsesObservationLog(
     };
     const fallback = summarizeModelMetadata(metadata);
     const missing = Object.fromEntries(Object.entries(fallback).filter(([key]) => fields[key] == null));
-    emitStructuredLog({
+    logProviderCall(runtime, {
       ...fields, ...missing,
+      ...(validationError && { error_code: validationError }),
       project_id: fields.project_id ?? projectId,
       operation_id: fields.operation_id ?? runtime.operationId ?? null,
-    });
+    }, "usage_reconciliation");
   });
 }
 
@@ -421,6 +437,7 @@ async function emitExternalBillingDebit(runtime: Runtime, projectId: string, tot
     route_template: "/api/v1/billing/project/:project_id", project_id: projectId,
     operation_id: operationId, timeout_ms: timeout, timeout_kind: "client_abort_signal",
   };
+  let snapshot: Record<string, unknown> | undefined;
   try {
     await inSpan(runtime.tracing, "memoia.billing", attrs, async (span) => {
       const capture: TransportCapture = {};
@@ -456,15 +473,17 @@ async function emitExternalBillingDebit(runtime: Runtime, projectId: string, tot
         });
         throw error;
       } finally {
-        const snapshot = { event: "external_billing", ...attrs, ...transportResult(capture, started, false), errno, outcome,
+        snapshot = { ...attrs, ...transportResult(capture, started, false), errno, outcome,
           trace_id: span?.ids.trace_id ?? null, span_id: span?.ids.span_id ?? null };
         if (outcome !== "ok") span?.setStatus({ code: "error" });
-        span?.setAttributes(snapshot);
-        emitStructuredLog(snapshot);
+        span?.setProviderCall(snapshot);
       }
     });
+    if (snapshot) logProviderCall(runtime, snapshot, "billing_debit");
   } catch {
-    emitStructuredLog({ event: "billing_debit_failed", project_id: projectId, outcome: "error" }, "warn");
+    logProviderCall(runtime, {
+      ...attrs, outcome: "error", ...snapshot, error_code: "billing_debit_failed",
+    });
   }
 }
 
@@ -504,8 +523,10 @@ export async function recordUsage(
     Number(total) >= 0 &&
     Number(total) === Number(input) + Number(output);
   const details = summarizeCacheUsage(usage);
+  const tooLong = !malformed && kind === "agent_loop" && output != null && Number(output) > 32768;
+  const validationError = malformed ? "maintenance_usage_invalid" : tooLong ? "maintenance_completion_length" : undefined;
   if (diagnostics) {
-    emitResponsesObservationLog(runtime, projectId, diagnostics, providerMetadata);
+    emitResponsesObservationLog(runtime, projectId, diagnostics, providerMetadata, validationError);
   } else {
     diagnose(() => emitStructuredLog({
       event: "model_usage",
@@ -517,8 +538,9 @@ export async function recordUsage(
       ...(kind === "fact_extraction" ? { request_message_count: null } : {}),
       ...summarizeModelMetadata(providerMetadata),
       ...summarizeUsage(usage),
+      error_code: validationError,
       trace_id: null, span_id: null,
-    }));
+    }, validationError ? "error" : "info"));
   }
   const userId = providerMetadata?.userId;
   if (userId && (kind === "fact_extraction" || kind === "agent_loop")) {
@@ -536,7 +558,7 @@ export async function recordUsage(
       });
     } catch {
       // Per-user export and the established project billing have independent write paths.
-      emitStructuredLog({ event: "model_usage_event_failed", kind, project_id: projectId, outcome: "error" }, "warn");
+      emitStructuredLog({ event: "model_usage_event_failed", kind, project_id: projectId, outcome: "error" }, "error");
     }
   }
   try {
@@ -551,7 +573,7 @@ export async function recordUsage(
         try {
           await debitBilling(runtime.db, projectId, Number(input), Number(output));
         } catch {
-          emitStructuredLog({ event: "billing_debit_failed", project_id: projectId, outcome: "error" }, "warn");
+          emitStructuredLog({ event: "billing_debit_failed", project_id: projectId, outcome: "error" }, "error");
         }
       }
       if (runtime.env.ADMIN_URL) {
@@ -572,7 +594,7 @@ export async function recordUsage(
       "Provider returned invalid token usage",
       502,
     );
-  if (kind === "agent_loop" && output != null && Number(output) > 32768)
+  if (tooLong)
     throw new SourceError(
       "maintenance_completion_length",
       "Provider exceeded the single-response output budget",
@@ -762,37 +784,20 @@ async function embed(
       config.embedding_dim,
       providerName !== "ollama",
     );
+    // Vector validation runs after the physical Span and metering. Decide once,
+    // including for a 200 with invalid vectors or a retry that also overflowed.
+    const snapshot = result.snapshot;
     if (typeof validated === "string") {
-      diagnose(() => {
-        const snapshot = result.snapshot;
-        emitStructuredLog({
-          event: "embedding_validation_failed",
-          provider_call_id: result.providerCallId,
-          kind: "embedding",
-          provider: providerName,
-          transport,
-          phase,
-          project_id: projectId,
-          operation_id: runtime.operationId ?? null,
-          batch_index: batchIndex,
-          batch_count: batchCount,
-          attempt: snapshot?.attempt ?? 1,
-          requested_model: modelLabel(config.embedding_model),
-          model: snapshot?.model ?? modelLabel(result.model),
-          http_status: snapshot?.http_status ?? null,
-          outcome: "validation_error",
-          trace_id: snapshot?.trace_id ?? null,
-          span_id: snapshot?.span_id ?? null,
-          validation_reason: validated,
-          error_code: "embedding_configuration_rejected",
-          input_count: slice.length,
-          requested_dimensions: safeUsageValue(config.embedding_dim),
-          output_vector_count: snapshot?.output_vector_count ?? null,
-          output_dimensions: snapshot?.output_dimensions ?? null,
-        });
+      logProviderCall(runtime, {
+        ...snapshot,
+        provider_call_id: result.providerCallId,
+        kind: "embedding", provider: providerName, phase, project_id: projectId,
+        transport_outcome: "ok", outcome: "validation_error",
+        validation_reason: validated, error_code: "embedding_configuration_rejected",
       });
       embeddingConfigError();
     }
+    if (snapshot) logProviderCall(runtime, snapshot);
     vectors.push(...validated);
   }
   try {
@@ -800,7 +805,7 @@ async function embed(
       embedding_tokens: countTokens(texts.join("\n")),
     });
   } catch {
-    emitStructuredLog({ event: "embedding_usage_record_failed", project_id: projectId, outcome: "error" }, "warn");
+    emitStructuredLog({ event: "embedding_usage_record_failed", project_id: projectId, outcome: "error" }, "error");
   }
   return vectors;
 }
@@ -860,7 +865,7 @@ async function observeEmbeddingCall<T>(
     const { outcome, transport } = result;
     snapshot = {
       ...request, ...response, ...transport, provider_call_id: providerCallId,
-      event: "model_usage", provider: ctx.provider, kind: "embedding", operation: "embeddings.create",
+      provider: ctx.provider, kind: "embedding", operation: "embeddings.create",
       transport: ctx.transport, http_method: "POST", route_template: ctx.routeTemplate,
       phase: ctx.phase, project_id: ctx.projectId, operation_id: ctx.runtime.operationId ?? null,
       batch_index: ctx.batchIndex, batch_count: ctx.batchCount, attempt: ctx.attempt,
@@ -871,9 +876,12 @@ async function observeEmbeddingCall<T>(
         request?.request_byte_scan_truncated || response.byte_scan_truncated),
     };
     if (outcome !== "ok") span?.setStatus({ code: "error" });
-    span?.setAttributes(snapshot);
-    emitStructuredLog(snapshot);
-  }, ctx.requestTimedOut, ctx.signal);
+    if (span) span.setProviderCall(snapshot);
+    else if (ctx.runtime.tracing) snapshot.span_capture_failed = true;
+  }, ctx.requestTimedOut, ctx.signal).catch((error) => {
+    if (snapshot) logProviderCall(ctx.runtime, snapshot);
+    throw error;
+  });
   return { value, providerCallId, snapshot };
 }
 
@@ -1075,7 +1083,7 @@ async function recordEmbeddingUsage(
       output_tokens: 0,
     });
   } catch {
-    emitStructuredLog({ event: "embedding_usage_event_failed", project_id: scope.projectId, outcome: "error" }, "warn");
+    emitStructuredLog({ event: "embedding_usage_event_failed", project_id: scope.projectId, outcome: "error" }, "error");
   }
 }
 

@@ -38,6 +38,7 @@ type Env = {
   };
 };
 type C = any;
+export const HEALTH_PATH = "/api/healthcheck";
 type Validator = (value: unknown) => boolean;
 const validators = generated as unknown as Record<string, Validator>;
 const invalid = (): never => {
@@ -231,8 +232,7 @@ function observeResponse(c: Context<Env>, route: string, requestId: string, star
   }));
 
   const error = c.error;
-  const conflict = status === 409 && (error instanceof SourceError || error instanceof LeaseLostError);
-  if (status < 500 && status !== 408 && status !== 429 && !conflict) return;
+  if (status < 400 && c.req.path !== HEALTH_PATH) return;
   const errorName = error instanceof pg.DatabaseError ? "DatabaseError"
     : error instanceof SourceError ? "SourceError"
     : error instanceof LeaseLostError ? "LeaseLostError"
@@ -255,7 +255,7 @@ function observeResponse(c: Context<Env>, route: string, requestId: string, star
     user_id: observation.userId,
     operation_id: observation.operationId,
     ...observation.query,
-  }, status >= 500 ? "error" : "warn");
+  }, "error");
 }
 
 export function createApp(
@@ -278,6 +278,7 @@ export function createApp(
     )?.path) ?? "unknown";
     const requestId = responseRequestId(c, route);
     c.header("X-Request-Id", requestId);
+    if (c.req.path === HEALTH_PATH && c.res.status === 200) return;
     diagnose(() => observeResponse(c, route, requestId, startedAt));
   });
   app.use("/api/*", async (c, next) => {
@@ -297,7 +298,7 @@ export function createApp(
         runtime.deadline = Math.min(runtime.deadline, Date.now() + value);
       }
       c.set("runtime", runtime);
-      if (c.req.path !== "/api/healthcheck") {
+      if (c.req.path !== HEALTH_PATH) {
         const principal = await authenticate(
           runtime.db,
           c.req.header("Authorization") ?? null,
@@ -349,9 +350,12 @@ export function createApp(
   });
   const runtime = (c: C): Runtime => c.get("runtime");
   const principal = (c: C): Principal => c.get("principal");
-  app.get("/api/healthcheck", async (c) => {
+  app.get(HEALTH_PATH, async (c) => {
     const { db, env, tracing } = runtime(c);
-    if (env.MEMOIA_HEALTHCHECK_DB_TRACE === "true" && tracing) {
+    // The optional Test diagnostic annotates an existing trace without opening a Span.
+    const diagnosticTrace = env.MEMOIA_HEALTHCHECK_DB_TRACE === "true"
+      ? tracing ?? diagnose(() => (c.executionCtx as ExecutionContext).tracing) : undefined;
+    if (diagnosticTrace) {
       const {
         rows: [backend],
       } = await db.query<{
@@ -367,7 +371,7 @@ export function createApp(
       );
       if (backend) {
         try {
-          tracing.getActiveSpan()?.setAttributes({
+          diagnosticTrace.getActiveSpan()?.setAttributes({
             "memoia.db.backend_pid": backend.pid,
             "memoia.db.backend_started_at_ms": Math.trunc(
               backend.started_at_ms,

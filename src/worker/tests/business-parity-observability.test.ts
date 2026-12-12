@@ -109,13 +109,13 @@ test("model log fragments share the model Span IDs and tolerate missing or broke
 
 test("invocation log budget skips whole snapshots, emits one summary, and resets across invocations", async (t) => {
   const lines: string[] = [];
-  for (const level of ["info", "warn"] as const)
+  for (const level of ["info", "error"] as const)
     t.mock.method(console, level, (raw: string) => lines.push(raw));
   const fields = Object.fromEntries(Array.from({ length: 120 }, (_, i) => [`field_${i}`, "界".repeat(75)]));
   const run = withInvocationLogBudget(async () => {
     for (let i = 0; i < 10; i++) {
       await Promise.resolve();
-      emitStructuredLog({ event: "model_usage", provider_call_id: `call-${i}`, outcome: "ok", ...fields });
+      emitStructuredLog({ event: "provider.call", provider_call_id: `call-${i}`, outcome: "ok", ...fields });
     }
   });
   await run();
@@ -124,7 +124,7 @@ test("invocation log budget skips whole snapshots, emits one summary, and resets
   const events = initial.map((line) => JSON.parse(line));
   const summaries = events.filter((event) => event.log_budget_exhausted);
   assert.equal(summaries.length, 1);
-  assert.equal(summaries[0].event, "model_usage");
+  assert.equal(summaries[0].event, "provider.call");
   assert.equal(summaries[0].outcome, "ok");
   assert.ok(summaries[0].dropped_bytes > 16_384);
   assert.ok(!events.some((event) => event.part_index && event.provider_call_id === summaries[0].provider_call_id));
@@ -142,11 +142,15 @@ test("invocation log budget skips whole snapshots, emits one summary, and resets
   assert.deepEqual(JSON.parse(lines.at(-1)!), { event: "deep", truncated_for_log_budget: true });
 });
 
-test("per-user usage and billing warnings survive an exhausted model log budget", async (t) => {
+test("provider errors, per-user usage and billing failures survive an exhausted model log budget", async (t) => {
   const { recordUsage } = await import("../src/models");
-  const logs: Array<{ event: string; log_budget_exhausted?: boolean }> = [];
-  for (const level of ["info", "warn"] as const) {
-    t.mock.method(console, level, (line: string) => logs.push(JSON.parse(line)));
+  const logs: Record<string, unknown>[] = [];
+  let bytes = 0;
+  for (const level of ["info", "error"] as const) {
+    t.mock.method(console, level, (line: string) => {
+      bytes += Buffer.byteLength(line) + 1;
+      logs.push({ ...JSON.parse(line), level });
+    });
   }
   const failures: string[] = [];
   const runtime = {
@@ -165,20 +169,38 @@ test("per-user usage and billing warnings survive an exhausted model log budget"
 
   await withInvocationLogBudget(async () => {
     for (const size of [16_000, 1000, 64, 0]) {
-      const snapshot = { event: "model_usage", fields: "x".repeat(size) };
+      const snapshot = { event: "provider.call", fields: "x".repeat(size) };
       let count: number;
       do {
         count = logs.length;
         emitStructuredLog(snapshot);
       } while (logs.length > count);
     }
-    assert.ok(logs.some((event) => event.log_budget_exhausted));
+    const infoDrops = logs.filter((l) => l.log_budget_exhausted);
     logs.length = 0;
+    const receipt = {
+      event: "provider.call", provider_call_id: "wide-failure", trace_id: "123abc", span_id: "def456",
+      operation_id: "operation-1", provider: "openai", operation: "responses.create", attempt: 2,
+      outcome: "http_error", http_status: 503, provider_error_code: "server_error", error_code: "model_unavailable",
+    };
+    const wide = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`ext_${i}`, "界".repeat(75)]));
+    emitStructuredLog({ ...receipt, ...wide }, "error");
+    assert.deepEqual(logs.splice(0), [{ ...receipt, level: "error", truncated_for_log_budget: true }]);
+    assert.deepEqual(infoDrops.map((l) => l.dropped_level), ["info"]);
+    emitStructuredLog({ event: "provider.call", outcome: "timeout" }, "error");
     await recordUsage(runtime, "project", { input_tokens: 2, output_tokens: 1, total_tokens: 3 },
       "fact_extraction", { userId: "user" });
+    assert.deepEqual(logs.splice(0).map((log) => log.event), ["provider.call", "model_usage_event_failed", "billing_debit_failed"]);
+    for (let i = 0; i < 100; i++)
+      emitStructuredLog({ ...receipt, provider_call_id: `failure-${i}`, detail: "x".repeat(4000) }, "error");
+    const dropped = logs.filter((l) => l.log_budget_exhausted);
+    assert.equal(dropped.length, 1);
+    assert.equal(dropped[0].dropped_level, "error");
+    assert.equal(dropped[0].level, "error");
+    assert.equal(dropped[0].outcome, "http_error");
+    assert.ok(bytes <= 192 * 1024);
   })();
   assert.deepEqual(failures, ["usage_events", "billings"]);
-  assert.deepEqual(logs.map((log) => log.event), ["model_usage_event_failed", "billing_debit_failed"]);
 });
 
 test("spans preserve results and report only controlled error codes", async () => {
@@ -500,13 +522,11 @@ test("embedding spans cover physical OpenAI, Jina and Ollama requests without re
       vector,
     ]);
     const span = spans.at(-1)!;
-    const log = JSON.parse(String(logs.at(-1)?.[0]));
+    assert.equal(logs.length, 0);
+    assert.equal(span.attributes.span_fields_omitted, undefined);
     assert.equal(span.name, "memoia.model");
     assert.equal(typeof span.attributes.provider_call_id, "string");
-    assert.equal(log.provider_call_id, span.attributes.provider_call_id);
     assert.equal(typeof span.attributes.duration_ms, "number");
-    assert.equal(log.duration_ms, span.attributes.duration_ms);
-    assert.equal(log.event, "model_usage");
     const expectedCommon: Record<string, unknown> = {
       kind: "embedding",
       operation: "embeddings.create",
@@ -544,30 +564,28 @@ test("embedding spans cover physical OpenAI, Jina and Ollama requests without re
     };
     for (const [key, value] of Object.entries(expectedCommon)) {
       assert.equal(span.attributes[key], value, `${provider} span ${key}`);
-      assert.equal(log[key], value, `${provider} log ${key}`);
     }
     if (provider === "openai") {
       assert.equal(span.attributes.encoding_format, "float");
-      assert.equal(log.has_user, false);
-      assert.equal(log.prompt_tokens, 9);
-      assert.equal(log.total_tokens, 9);
+      assert.equal(span.attributes.has_user, false);
+      assert.equal(span.attributes.prompt_tokens, 9);
+      assert.equal(span.attributes.total_tokens, 9);
       assert.equal(span.attributes["usage.extra_embed_tokens"], 2);
-      assert.equal(log.task, null);
+      assert.equal(span.attributes.task, undefined);
     } else if (provider === "jina") {
       assert.equal(span.attributes.task, "retrieval.query");
       assert.equal(span.attributes.truncate, true);
-      assert.equal(log.normalized, null);
-      assert.equal(log.late_chunking, null);
-      assert.equal(log.embedding_type, null);
-      assert.ok(!("normalized" in span.attributes));
-      assert.equal(log.total_tokens, 9);
+      assert.equal(span.attributes.normalized, undefined);
+      assert.equal(span.attributes.late_chunking, undefined);
+      assert.equal(span.attributes.embedding_type, undefined);
+      assert.equal(span.attributes.total_tokens, 9);
     } else {
       assert.equal(span.attributes.truncate, true);
       assert.equal(span.attributes.prompt_eval_count, 9);
       assert.equal(span.attributes.total_duration_ns, 12_345_678);
       assert.equal(span.attributes.load_duration_ns, 1_500_000);
-      assert.equal(log.keep_alive, null);
-      assert.equal(log.options, null);
+      assert.equal(span.attributes.keep_alive, undefined);
+      assert.equal(span.attributes.options, undefined);
     }
     assert.ok(!("upstream.request_id" in span.attributes));
   }
@@ -592,7 +610,7 @@ test("Jina and Ollama failure spans close before failure metering and keep HTTP 
     const timeline: string[] = [];
     const logs: Array<Record<string, unknown>> = [];
     const spans: Array<{ name: string; attributes: Record<string, unknown>; status?: unknown }> = [];
-    t.mock.method(console, "info", (raw: unknown) => {
+    t.mock.method(console, "error", (raw: unknown) => {
       logs.push(JSON.parse(String(raw)));
     });
     const tracing = {
@@ -675,7 +693,7 @@ test("Jina and Ollama failure spans close before failure metering and keep HTTP 
     );
     assert.equal(spans[0].attributes.project_id, "proj-1");
     assert.deepEqual(spans[0].status, { code: "error" });
-    const usageLog = logs.find((l) => l.event === "model_usage")!;
+    const usageLog = logs.find((l) => l.event === "provider.call")!;
     assert.equal(usageLog.provider_call_id, spans[0].attributes.provider_call_id);
     assert.equal(usageLog.http_status, status);
     assert.equal(usageLog.upstream_request_id, reqId);
@@ -692,7 +710,7 @@ test("Jina and Ollama failure spans close before failure metering and keep HTTP 
 test("HTTP 200 embedding vector shape failure emits correlated validation_error without extending model span", async (t) => {
   const { embeddings } = await import("../src/models");
   const logs: Array<Record<string, unknown>> = [];
-  t.mock.method(console, "info", (raw: unknown) => {
+  t.mock.method(console, "error", (raw: unknown) => {
     logs.push(JSON.parse(String(raw)));
   });
   const badVector = [0.99112233, 0.44556677];
@@ -727,12 +745,13 @@ test("HTTP 200 embedding vector shape failure emits correlated validation_error 
     embeddings(runtime, "proj-v", ["hello"], "query"),
     (e: any) => e.code === "embedding_configuration_rejected",
   );
-  const usageLog = logs.find((l) => l.event === "model_usage")!;
-  const valLog = logs.find((l) => l.event === "embedding_validation_failed")!;
-  assert.equal(usageLog.http_status, 200);
-  assert.equal(usageLog.outcome, "ok");
-  assert.equal(usageLog.transport, "jina_direct");
-  assert.equal(valLog.provider_call_id, usageLog.provider_call_id);
+  assert.equal(logs.length, 1);
+  const [valLog] = logs;
+  assert.equal(valLog.event, "provider.call");
+  assert.equal(valLog.http_status, 200);
+  assert.equal(valLog.transport_outcome, "ok");
+  assert.equal(valLog.transport, "jina_direct");
+  assert.equal(typeof valLog.provider_call_id, "string");
   assert.equal(valLog.outcome, "validation_error");
   assert.equal(valLog.validation_reason, "dimension_mismatch");
   assert.equal(valLog.output_dimensions, 2);
@@ -1197,7 +1216,7 @@ test("structured format schema and prompt_cache_key stay stripped while echoed g
     chunks.push(JSON.parse(String(raw)));
   });
   const wide: Record<string, unknown> = {
-    event: "model_usage",
+    event: "provider.call",
     provider_call_id: "call-wide-1",
     kind: "agent_loop",
     project_id: "p",
@@ -1244,4 +1263,68 @@ test("structured format schema and prompt_cache_key stay stripped while echoed g
   }
   for (let i = 0; i < 120; i++) assert.equal(merged[`field_${i}`], "v".repeat(200));
   assert.deepEqual(mergedDetails, details);
+});
+
+test("embedding logs follow the final Span attribute count and encoded byte budget", async (t) => {
+  const { embeddings } = await import("../src/models");
+  const logs: Record<string, unknown>[] = [];
+  const spans: Record<string, unknown>[] = [];
+  t.mock.method(console, "info", (raw: string) => logs.push(JSON.parse(raw)));
+  const tracing = {
+    enterSpan: (_name: string, work: (span: unknown) => unknown) => work({
+      setAttributes: (values: Record<string, unknown>) => spans.push(values),
+    }),
+  } as unknown as Tracing;
+  let extra: Record<string, unknown> = {};
+  const runtime = {
+    db: { query: async () => ({ rows: [{ profile_config: null }] }) },
+    env: { OPENAI_API_KEY: "secret-canary" },
+    deadline: Date.now() + 30_000,
+    tracing,
+    modelFetch: async () => Response.json({
+      ...extra, data: [{ index: 0, embedding: Array(1536).fill(0.123456789) }],
+      usage: { prompt_tokens: 7, total_tokens: 7, future_tokens: 0 },
+    }),
+  } as unknown as Runtime;
+  const run = async (fields: Record<string, unknown>) => {
+    extra = fields;
+    await embeddings(runtime, "p", ["private-canary"], "document");
+    return spans.at(-1)!;
+  };
+  const spare = 64 - Object.keys(await run({})).length;
+  const additions = (count: number, value: unknown) =>
+    Object.fromEntries(Array.from({ length: count }, (_, i) => [`field_${i}`, value]));
+  const exact = await run(additions(spare, false));
+  assert.equal(Object.keys(exact).length, 64);
+  assert.equal(exact.span_fields_omitted, undefined);
+  assert.equal(logs.length, 0);
+  const bytes = additions(16, '"'.repeat(256));
+  assert.ok(Object.keys(bytes).length <= spare);
+  for (const fields of [additions(spare + 1, 0), bytes, { ["界".repeat(44)]: true }]) {
+    const span = await run(fields);
+    assert.equal(span.span_fields_omitted, true);
+    assert.equal(logs.length, 1);
+    const log = logs.pop()!;
+    assert.equal(log.event, "provider.call");
+    assert.equal(log.span_fields_omitted, true);
+    assert.equal(log.provider_call_id, span.provider_call_id);
+    assert.deepEqual(log.response_extra, fields);
+    assert.deepEqual(log.usage_extra, { future_tokens: 0 });
+    assert.equal(log.requested_dimensions, 1536);
+    assert.ok(!/canary|0\.123456789/.test(JSON.stringify({ log, span })));
+  }
+  const errors: Record<string, unknown>[] = [];
+  t.mock.method(console, "error", (raw: string) => errors.push(JSON.parse(raw)));
+  runtime.tracing = {
+    enterSpan: (_name: string, work: (span: unknown) => unknown) => work({
+      setAttributes() { throw new Error("private-canary"); },
+    }),
+  } as unknown as Tracing;
+  extra = {};
+  const result = await embeddings(runtime, "p", ["private-canary"], "query");
+  assert.equal(result[0].length, 1536);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].span_capture_failed, true);
+  assert.equal(errors[0].outcome, "ok");
+  assert.ok(!JSON.stringify(errors).includes("canary"));
 });

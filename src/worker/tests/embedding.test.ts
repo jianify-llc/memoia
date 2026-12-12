@@ -173,9 +173,9 @@ test("complete input budget and malformed embeddings fail before acceptance", as
   let calls = 0;
   let responseBody = "";
   const validationReasons: unknown[] = [];
-  t.mock.method(console, "info", (raw: unknown) => {
+  t.mock.method(console, "error", (raw: unknown) => {
     const log = JSON.parse(String(raw));
-    if (log.event === "embedding_validation_failed") validationReasons.push(log.validation_reason);
+    if (log.event === "provider.call" && log.outcome === "validation_error") validationReasons.push(log.validation_reason);
   });
   globalThis.fetch = async () => {
     calls++;

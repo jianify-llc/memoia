@@ -115,8 +115,8 @@ test("idle pool error is observed and does not log connection details", async ()
   const db = new Database("postgres://unused");
   const pool = (db as unknown as { pool: EventEmitter }).pool;
   const messages: unknown[] = [];
-  const originalWarn = console.warn;
-  console.warn = (...args: unknown[]) => {
+  const originalError = console.error;
+  console.error = (...args: unknown[]) => {
     messages.push(...args);
   };
   try {
@@ -139,7 +139,7 @@ test("idle pool error is observed and does not log connection details", async ()
       { event: "database_idle_connection_error", closing: true, errorType: "error", code: "ECONNRESET" },
     ]);
   } finally {
-    console.warn = originalWarn;
+    console.error = originalError;
     if (!(pool as pg.Pool).ending) await db.close();
   }
 });

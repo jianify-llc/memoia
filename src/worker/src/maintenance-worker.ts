@@ -25,7 +25,7 @@ export function startMaintenanceWorker(
       await consume(createRuntime(env, undefined, database), message);
     } catch {
       // Preserve the original database state on an unknown result; the normal lease recovery owns retry.
-      console.warn(
+      console.error(
         JSON.stringify({
           event: "maintenance_execution_unconfirmed",
           operation_id:
@@ -46,7 +46,7 @@ export function startMaintenanceWorker(
           try {
             await purgeExpiredInputs(runtime);
           } catch {
-            console.warn(
+            console.error(
               JSON.stringify({ event: "maintenance_cleanup_failed" }),
             );
           }
@@ -55,7 +55,7 @@ export function startMaintenanceWorker(
               await purgeExpiredUsage(database);
               nextUsageCleanup = Date.now() + 24 * 60 * 60_000;
             } catch {
-              console.warn(
+              console.error(
                 JSON.stringify({ event: "maintenance_usage_cleanup_failed" }),
               );
             }
@@ -69,7 +69,7 @@ export function startMaintenanceWorker(
           void task.finally(() => active.delete(task));
         }
       } catch {
-        console.warn(JSON.stringify({ event: "maintenance_poll_failed" }));
+        console.error(JSON.stringify({ event: "maintenance_poll_failed" }));
       }
       if (stopping) break;
       await new Promise<void>((resolve) => {

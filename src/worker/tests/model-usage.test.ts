@@ -190,7 +190,7 @@ test("incomplete, inconsistent and invalid counts never become known or billed",
 
 test("external billing uses ADMIN_TOKEN and never replays model or counters on rejection", async () => {
   const oldFetch = globalThis.fetch,
-    oldWarn = console.warn,
+    oldError = console.error,
     oldInfo = console.info;
   try {
     for (const mode of [
@@ -227,14 +227,9 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
       let billingCalls = 0,
         authCorrect = false,
         sentRequestId = "";
-      const warnings: string[] = [];
       const infos: Array<Record<string, unknown>> = [];
-      console.warn = (value?: unknown) => {
-        warnings.push(String(value));
-      };
-      console.info = (value?: unknown) => {
-        infos.push(JSON.parse(String(value)));
-      };
+      for (const level of ["info", "error"] as const)
+        console[level] = (value?: unknown) => { infos.push({ ...JSON.parse(String(value)), level }); };
       globalThis.fetch = async (input, init) => {
         const req = input instanceof Request ? input : new Request(input, init);
         if (new URL(req.url).host === "billing.invalid") {
@@ -270,10 +265,11 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
         calls.some((c) => c.sql.includes("UPDATE memoia.billings")),
         false,
       );
-      assert.equal(warnings.length, mode === "ok" ? 0 : 1);
+      assert.equal(infos.filter((e) => e.level === "error").length, mode === "ok" ? 0 : 1);
       assert.equal(spans.length, 1);
       const span = spans[0];
-      const billingLog = infos.find((e) => e.event === "external_billing")!;
+      const billingLog = infos.find((e) => e.event === "provider.call" && e.operation === "billing_debit")!;
+      assert.equal(billingLog.level, mode === "ok" ? "info" : "error");
       assert.equal(span.name, "memoia.billing");
       assert.equal(span.attributes.provider, "admin_billing");
       assert.equal(span.attributes.operation, "billing_debit");
@@ -309,7 +305,7 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
         if (mode === "business-error") assert.equal(span.attributes.errno, 17);
         else assert.equal(billingLog.errno, null);
       }
-      const leaked = JSON.stringify({ warnings, infos, spans });
+      const leaked = JSON.stringify({ infos, spans });
       assert.equal(leaked.includes("synthetic-local-token"), false);
       assert.equal(leaked.includes("private admin response"), false);
       assert.equal(leaked.includes("billing.invalid"), false);
@@ -318,17 +314,17 @@ test("external billing uses ADMIN_TOKEN and never replays model or counters on r
     }
   } finally {
     globalThis.fetch = oldFetch;
-    console.warn = oldWarn;
+    console.error = oldError;
     console.info = oldInfo;
   }
 });
 
-test("document embedding meters a failed physical response before retrying", async () => {
+test("document embedding meters a failed physical response before retrying", async (t) => {
   const { runtime, calls } = fixture();
-  const oldInfo = console.info;
   const logs: Array<Record<string, unknown>> = [];
   const spans: Array<Record<string, unknown>> = [];
-  console.info = (raw?: unknown) => logs.push(JSON.parse(String(raw)));
+  for (const level of ["info", "error"] as const)
+    t.mock.method(console, level, (raw: string) => logs.push({ ...JSON.parse(raw), level }));
   runtime.tracing = {
     enterSpan<T>(_name: string, work: (span: unknown) => T): T {
       const attrs: Record<string, unknown> = {};
@@ -343,8 +339,9 @@ test("document embedding meters a failed physical response before retrying", asy
     },
   } as unknown as Tracing;
   let requests = 0;
+  let overflow = false;
   runtime.modelFetch = async () =>
-    ++requests === 1
+    ++requests % 2 === 1
       ? Response.json(
           { error: { code: "temporary" }, usage: { prompt_tokens: 7 } },
           {
@@ -356,42 +353,48 @@ test("document embedding meters a failed physical response before retrying", asy
           data: [{ index: 0, embedding: Array(1536).fill(0.1) }],
           model: "text-embedding-3-large",
           usage: { prompt_tokens: 9, total_tokens: 9 },
+          ...(overflow && { ["x".repeat(129)]: 42 }),
         });
-  try {
-    await embeddings(runtime, "p", ["document"], "document", crypto.randomUUID());
-    assert.equal(requests, 2);
-    const events = calls.filter((c) =>
-      c.sql.includes("INSERT INTO memoia.usage_events"),
-    );
-    assert.deepEqual(
-      events.map((c) => JSON.parse(String(c.values[3])).input_tokens),
-      [7, 9],
-    );
-    assert.notEqual(events[0].values[4], events[1].values[4]);
-    const usageLogs = logs.filter((l) => l.event === "model_usage");
-    assert.equal(usageLogs.length, 2);
-    assert.equal(usageLogs[0].project_id, "p");
-    assert.equal(usageLogs[0].batch_index, 0);
-    assert.equal(usageLogs[0].batch_count, 1);
-    assert.equal(usageLogs[0].attempt, 1);
-    assert.equal(usageLogs[0].http_status, 503);
-    assert.equal(usageLogs[0].outcome, "http_error");
-    assert.equal(usageLogs[0].prompt_tokens, 7);
-    assert.equal(usageLogs[0].input_tokens, 7);
-    assert.equal(usageLogs[0].usage_known, true);
-    assert.equal(usageLogs[0].upstream_request_id, "req_Embed503");
-    assert.equal(spans[0].prompt_tokens, 7);
-    assert.equal(spans[0].input_tokens, 7);
-    assert.equal(usageLogs[1].batch_index, 0);
-    assert.equal(usageLogs[1].attempt, 2);
-    assert.equal(usageLogs[1].http_status, 200);
-    assert.equal(usageLogs[1].outcome, "ok");
-    assert.equal(usageLogs[1].prompt_tokens, 9);
-    assert.equal(usageLogs[1].total_tokens, 9);
-    assert.notEqual(usageLogs[0].provider_call_id, usageLogs[1].provider_call_id);
-  } finally {
-    console.info = oldInfo;
-  }
+  await embeddings(runtime, "p", ["document"], "document", crypto.randomUUID());
+  assert.equal(requests, 2);
+  const events = calls.filter((c) =>
+    c.sql.includes("INSERT INTO memoia.usage_events"),
+  );
+  assert.deepEqual(
+    events.map((c) => JSON.parse(String(c.values[3])).input_tokens),
+    [7, 9],
+  );
+  assert.notEqual(events[0].values[4], events[1].values[4]);
+  const usageLogs = logs.filter((l) => l.event === "provider.call");
+  assert.equal(usageLogs.length, 2);
+  assert.deepEqual(usageLogs.map((l) => l.level), ["error", "info"]);
+  assert.equal(usageLogs[0].project_id, "p");
+  assert.equal(usageLogs[0].batch_index, 0);
+  assert.equal(usageLogs[0].batch_count, 1);
+  assert.equal(usageLogs[0].attempt, 1);
+  assert.equal(usageLogs[0].http_status, 503);
+  assert.equal(usageLogs[0].outcome, "http_error");
+  assert.equal(usageLogs[0].prompt_tokens, 7);
+  assert.equal(usageLogs[0].input_tokens, 7);
+  assert.equal(usageLogs[0].usage_known, true);
+  assert.equal(usageLogs[0].upstream_request_id, "req_Embed503");
+  assert.equal(spans[0].prompt_tokens, 7);
+  assert.equal(spans[0].input_tokens, 7);
+  assert.equal(usageLogs[1].batch_index, 0);
+  assert.equal(usageLogs[1].attempt, 2);
+  assert.equal(usageLogs[1].http_status, 200);
+  assert.equal(usageLogs[1].outcome, "ok");
+  assert.equal(usageLogs[1].prompt_tokens, 9);
+  assert.equal(usageLogs[1].total_tokens, 9);
+  assert.notEqual(usageLogs[0].provider_call_id, usageLogs[1].provider_call_id);
+  assert.equal(usageLogs[1].span_fields_omitted, undefined);
+  overflow = true;
+  logs.length = 0;
+  await embeddings(runtime, "p", ["document"], "document", crypto.randomUUID());
+  assert.equal(requests, 4);
+  assert.deepEqual(logs.map((l) => [l.level, l.attempt]), [["error", 1], ["info", 2]]);
+  assert.equal(logs[1].span_fields_omitted, true);
+  assert.deepEqual(logs[1].response_extra, { ["x".repeat(129)]: 42 });
 });
 
 test("query embeddings return while known usage waits for the database", async () => {

@@ -85,7 +85,7 @@ test("deep 503 SDK usage preserves project counters, per-user metering, and debi
     remaining_review: context.remaining(),
   });
   const oldFetch = globalThis.fetch,
-    oldInfo = console.info;
+    oldError = console.error;
   const logs: string[] = [];
   const tiers: string[] = [];
   globalThis.fetch = async (_input, init) => {
@@ -97,7 +97,7 @@ test("deep 503 SDK usage preserves project counters, per-user metering, and debi
       "cache_write_tokens_details":{"ttl_30m_tokens":1,"ttl_12h_tokens":2}}}}`,
       { status: 503, headers: { "content-type": "application/json" } });
   };
-  console.info = (value?: unknown) => {
+  console.error = (value?: unknown) => {
     logs.push(String(value));
   };
   try {
@@ -132,7 +132,7 @@ test("deep 503 SDK usage preserves project counters, per-user metering, and debi
     }
     const recorded = logs
       .map((s) => JSON.parse(s))
-      .filter((v) => v.event === "model_usage");
+      .filter((v) => v.event === "provider.call");
     assert.equal(recorded.length, requests);
     assert.ok(recorded.every((v) => v.total_tokens === 24 && v.usage_fields_truncated && v.usage_extra.future_tokens === 4));
     assert.ok(
@@ -145,12 +145,14 @@ test("deep 503 SDK usage preserves project counters, per-user metering, and debi
     assert.equal(logs.join("").includes("sensitive-response"), false);
   } finally {
     globalThis.fetch = oldFetch;
-    console.info = oldInfo;
+    console.error = oldError;
     await db.close();
   }
 });
 
-test("malformed maintenance usage stops before tools, fallback or commit", async () => {
+test("malformed maintenance usage stops before tools, fallback or commit", async (t) => {
+  const errors: Record<string, unknown>[] = [];
+  t.mock.method(console, "error", (raw: string) => errors.push(JSON.parse(raw)));
   const oldFetch = globalThis.fetch;
   try {
     for (const status of [200, 503])
@@ -250,6 +252,11 @@ test("malformed maintenance usage stops before tools, fallback or commit", async
               .map(({ values }) => [values[1], values[2]]),
             [[["llm_usage_unknown"], [1]]],
           );
+          assert.equal(errors.length, 1);
+          const [receipt] = errors.splice(0);
+          assert.equal(receipt.event, "provider.call");
+          assert.equal(receipt.error_code, usage.output_tokens > 32768
+            ? "maintenance_completion_length" : "maintenance_usage_invalid");
           assert.equal(calls.length, 2, "only the usage detail and unknown counter are written");
           assert.ok(calls.every(({ sql }) => sql.includes("INSERT INTO memoia.usage_")));
         } finally {
@@ -498,7 +505,7 @@ test("physical Fact and maintenance attempts report safe request and response su
             ? [JSON.parse(line)]
             : [],
         )
-        .filter((entry) => entry.event === "model_usage");
+        .filter((entry) => entry.event === "provider.call");
     const usageLogs = usage();
     assert.deepEqual(
       usageLogs.map((entry) => ({
@@ -593,6 +600,7 @@ test("physical Fact and maintenance attempts report safe request and response su
     assert.equal(spans[0].attributes.non_reasoning_output_tokens_source, "derived");
     assert.equal(spans[0].attributes["prompt_cache_diagnostics.type"], "cache_hit");
     assert.equal(spans[0].attributes.span_fields_omitted, true);
+    assert.equal(usageLogs[0].span_fields_omitted, true);
     assert.ok(!("function_call_names" in spans[0].attributes));
     assert.deepEqual(usageLogs[0].function_call_names, []);
     assert.equal(usageLogs[0].output_text_bytes, Buffer.byteLength(canaries.output));
@@ -1009,7 +1017,7 @@ test("HTTP 200 invalid JSON produces both span and observation log without chang
   const { db, calls } = usageDatabase();
   const { spans, tracing } = captureSpans();
   const logs: Array<Record<string, unknown>> = [];
-  t.mock.method(console, "info", (raw: unknown) => {
+  t.mock.method(console, "error", (raw: unknown) => {
     logs.push(JSON.parse(String(raw)));
   });
   const runtime = {
@@ -1077,7 +1085,7 @@ test("HTTP 200 invalid JSON produces both span and observation log without chang
       "gw-json-550e8400-e29b-41d4-a716-446655440088",
     );
     assert.deepEqual(spans[0].status, { code: "error" });
-    const maintLogs = logs.filter((l) => l.event === "model_usage");
+    const maintLogs = logs.filter((l) => l.event === "provider.call");
     assert.equal(maintLogs.length, 1);
     assert.equal(
       maintLogs[0].provider_call_id,
@@ -1116,7 +1124,7 @@ test("HTTP 200 invalid JSON produces both span and observation log without chang
     assert.equal(spans.length, 2);
     assert.equal(spans[1].attributes.http_status, 200);
     assert.equal(spans[1].attributes.outcome, "parse_error");
-    const allUsageLogs = logs.filter((l) => l.event === "model_usage");
+    const allUsageLogs = logs.filter((l) => l.event === "provider.call");
     assert.equal(allUsageLogs.length, 2);
     assert.equal(
       allUsageLogs[1].provider_call_id,

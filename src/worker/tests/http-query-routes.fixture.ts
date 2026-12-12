@@ -235,9 +235,14 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
     const invalid = await request("/api/project/identity", projectToken, id);
     assert.match(String(invalid.attrs["memoia.request_id"]), serverId);
   }
-  const health = await request("/api/healthcheck", projectToken);
-  assert.equal(health.response.status, 200);
-  assert.match(String(health.attrs["memoia.request_id"]), serverId);
+  const beforeProbe = spans.length;
+  const health = await worker.fetch(new Request("https://fixture.example/api/healthcheck", {
+    headers: { Authorization: `Bearer ${projectToken}`, "X-Request-Id": upstreamId },
+  }), env, ctx);
+  assert.equal(health.status, 200);
+  assert.match(String(health.headers.get("X-Request-Id")), serverId);
+  assert.equal(spans.length, beforeProbe);
+  assert.equal(logs.length, 0);
   const head = await request("/api/project/identity", projectToken, upstreamId, "HEAD");
   assert.equal(head.response.status, 200);
   assert.equal(head.attrs.method, "HEAD");
@@ -268,6 +273,7 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
     ["/api/unmatched", projectToken, "GET", 404, "not_found", "unknown"],
     ["/api/users/bad-user-canary", rootToken, "GET", 422, "invalid_request", "/api/users/:user_id"],
   ] as const) {
+    const beforeError: number = logs.length;
     const id = status === 401 || !token ? "anonymous-header-canary" : upstreamId;
     const { response, attrs } = await request(path, token, id, method);
     assert.equal(response.status, status);
@@ -277,8 +283,12 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
     assert.equal(attrs["memoia.user_id"], undefined);
     if (status === 422) assert.equal(attrs["memoia.request_id"], upstreamId);
     else assert.match(String(attrs["memoia.request_id"]), serverId);
+    assert.equal(logs.length, beforeError + 1);
+    assert.equal(logs.at(-1)?.level, "error");
+    assert.equal(JSON.parse(logs.at(-1)!.raw).error_code, code);
   }
-  assert.equal(logs.length, 0);
+  assert.doesNotMatch(JSON.stringify(logs), /canary|bearer|project_slug-secret/);
+  logs.length = 0;
 
   failure = pgError;
   const search = await request("/api/users?search=email-canary%40example.com&limit=7&offset=0&order_by=event_count&order_desc=false&unknown=unknown-query-canary", projectToken);
@@ -345,13 +355,13 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
     assert.equal(attrs["error.code"], code);
     assert.equal(attrs["memoia.request_id"], upstreamId);
     assert.equal(logs.length, before + 1);
-    assert.equal(logs.at(-1)?.level, "warn");
+    assert.equal(logs.at(-1)?.level, "error");
     const log = JSON.parse(logs.at(-1)!.raw);
     assert.equal(log.error_code, code);
     assert.equal(log.request_id, attrs["memoia.request_id"]);
   }
 
-  t.mock.method(console, "warn", () => { throw new Error("log annotation broken"); });
+  t.mock.method(console, "error", () => { throw new Error("log annotation broken"); });
   const brokenContext = { tracing: { enterSpan(_name: string, work: (span: unknown) => unknown) {
     return work({ spanContext() { throw new Error("context unavailable"); }, setAttributes() { throw new Error("span annotation broken"); } });
   } } } as unknown as ExecutionContext;
@@ -365,10 +375,10 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
   assert.equal(queries, before + 1);
 });
 
-test("Worker Queue warns immediately before retry and skips forgotten ACK", async (t) => {
-  const warnings: string[] = [];
+test("Worker Queue logs an error immediately before retry and skips forgotten ACK", async (t) => {
+  const errors: string[] = [];
   const seen: string[] = [];
-  t.mock.method(console, "warn", (raw: string) => { warnings.push(raw); seen.push("warn"); });
+  t.mock.method(console, "error", (raw: string) => { errors.push(raw); seen.push("error"); });
   t.mock.method(console, "info", () => {});
   const { ctx } = captureTracing();
   const pgError = new pg.DatabaseError("pg-queue-canary", 0, "error");
@@ -384,23 +394,23 @@ test("Worker Queue warns immediately before retry and skips forgotten ACK", asyn
   }] } as unknown as Parameters<typeof worker.queue>[0], env, ctx);
   const wakeup = { kind: "user", user_id: user, project_id: "project_slug" };
   await run(wakeup, 3);
-  assert.deepEqual(seen.splice(0), ["warn", "retry"]);
-  assert.deepEqual(JSON.parse(warnings[0]!), {
+  assert.deepEqual(seen.splice(0), ["error", "retry"]);
+  assert.deepEqual(JSON.parse(errors[0]!), {
     event: "queue_message_retry", outcome: "retry", kind: "user", attempt: 3,
     project_id: "project_slug", user_id: user, operation_id: null, error_code: "internal_error",
     sqlstate: "40001", trace_id: traceId, span_id: spanId,
   });
   failure = new SourceError("database_unavailable", "queue-source-canary", 503);
   await run({ ...wakeup, kind: "flush", operation_id: append }, 0);
-  assert.deepEqual(seen.splice(0), ["warn", "retry"]);
-  const log = JSON.parse(warnings[1]!);
+  assert.deepEqual(seen.splice(0), ["error", "retry"]);
+  const log = JSON.parse(errors[1]!);
   assert.equal(log.operation_id, append);
   assert.equal(log.attempt, null);
   assert.equal(log.error_code, "database_unavailable");
-  assert.doesNotMatch(warnings.join("\n"), /canary/);
+  assert.doesNotMatch(errors.join("\n"), /canary/);
 
   failure = new InactiveUserError();
   await run(wakeup, 4);
   assert.deepEqual(seen, ["ack"]);
-  assert.equal(warnings.length, 2);
+  assert.equal(errors.length, 2);
 });
