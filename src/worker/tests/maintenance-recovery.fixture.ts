@@ -2316,7 +2316,7 @@ try {
     let modelCalls = 0;
     t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
       return ++modelCalls === 1 ? toolResponse("stage_profile", {
-        changes: [{ action: "upsert", content: "Enjoys library visits", topic: "interests_preferences", sub_topic: "reading", fact_ids: ["f1"] }],
+        changes: [{ action: "upsert", content: "Enjoys library visits", topic: "interests_hobbies", sub_topic: "reading", fact_ids: ["f1"] }],
       }) : response();
     });
     await raceWithdrawal(t, configured, scope, op.operation_id, "user_profiles");
@@ -2345,7 +2345,7 @@ try {
       t.mock.method(globalThis, "fetch", async () => ++calls === 1
         ? toolResponse(kind === "profile" ? "stage_profile" : "stage_event", {
             changes: [kind === "profile"
-              ? { action: "upsert", content: "Enjoys library visits", topic: "interests_preferences", sub_topic: "reading", fact_ids: ["f1"] }
+              ? { action: "upsert", content: "Enjoys library visits", topic: "interests_hobbies", sub_topic: "reading", fact_ids: ["f1"] }
               : { action: "upsert", content: "Visited a library", fact_ids: ["f1"] }],
           })
         : response());
@@ -2954,7 +2954,7 @@ try {
             {
               action: "upsert",
               content: "Enjoys reading",
-              topic: "interests_preferences",
+              topic: "interests_hobbies",
               sub_topic: "reading",
               fact_ids: ["f1"],
             },

@@ -115,19 +115,19 @@ Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和�
 
 必处理集合复用本轮准备时查到的保守影响范围，不因普通搜索或额外读取扩大。工具条目的 `review_required` 标明该范围；首轮变化页、后续读取和暂存回执中的 `remaining_review` 按 Profile/Event 返回剩余 count 和至多 20 个 ID，接受决定后列表推进，无需额外游标或任务状态。短引用仍由同一映射生成；清单只有身份，不代表正文或支撑已读，模型对已有条目做决定前必须读取目标（必处理项为定位与支撑）及所需有效 Fact。已接受的重写或移除（包括已知全部失去支撑的自动删除）退出剩余清单，被拒绝的重提仍保持未完成。结束时先检查本轮剩余项，发布前再检查当前数据库范围与版本；并发新增影响不能被旧清单掩盖。
 
-## 默认画像目录与三类初始背景
+## 默认画像目录与两层初始背景
 
 维护工具向模型声明与执行检查一致的读取范围：目录／变更页 1–200、搜索 1–20、精确读取最多 200 个 ID、查询最多 500 字符。超限仍失败，不静默放宽；容量诊断只记录工具名、数量及长度，不记录查询正文或 ID。Schema 声明不保证模型永不超限，真实模型失败须保留原操作证据。
 
-默认一级分类为 `user_profile`、`personal_background`、`work`、`education`、`interests_preferences`、`lifestyle`、`goals_values`、`relationships`。中英文使用相同英文标识，描述与画像正文按项目语言输出；详细边界由 `src/worker/src/default-topics.json` 的双语目录统一维护。二级分类仍由现有 Loop 创建和复用，不新增人物表或单例约束。
+默认一级分类固定为 12 个维度：`family_of_origin`（原生家庭）、`growth_experiences`（成长经历）、`interests_hobbies`（兴趣爱好）、`friends_social`（朋友交际）、`education`（求学经历）、`spending_habits`（消费习惯）、`career_work`（职业选择）、`life_ideals`（人生理想）、`future_plans`（未来规划）、`daily_routine`（生活规律）、`family_marriage`（家庭婚姻）、`current_situation`（近期处境）。中英文使用相同英文标识，描述与画像正文按项目语言输出；各维度的收录范围、分析线索与边界由 `src/worker/src/default-topics.json` 双语目录统一维护。二级分类仍由现有 Loop 按需创建和复用，不新增表结构、迁移或数据库单例锁。
 
-`user_profile` 仅保存本人重要稳定背景和长期重点的简短概况，不拼接全部详细分类；`interests_preferences` 保存稳定兴趣和喜好，与助手相处的偏好统一使用 `sub_topic=interaction_preferences`（不再作为独立一级分类），记录偏好的沟通风格、称呼与边界，以及对助手回应方式表达过的满意点与不满／雷区，排除仅限当次任务的临时指令和无依据的助手推测；`lifestyle` 保存持续日常习惯、作息和生活方式，不将一次经历断言为长期习惯。三类可以各有多条简短、非重复的 Profile，并保留有意义的二级分类。Loop 根据相关 Fact 增删和证据变化更新，优先查找并修改已有条目；明确更正也是新增历史陈述，不回写旧 Fact。所有画像均直接关联有效 Fact，不互相作为证据，也不为每次聊天重新生成全部概况。偏好是参考资料，调用方的显式设置与当前要求优先。
+一级与二级采用两层约定：每个有事实支撑的一级维度至多维护一条保留子主题 `sub_topic="overview"`（中英文共用英文标识），作为该维度的紧凑常驻概览（通常 2–4 句，约 300–600 字节 UTF-8），只提炼核心背景、稳定模式与有据推断，并只关联支撑总览的核心 `fact_ids`；信息尚零散时直接写入 `overview`，不硬拆成重复的一级与二级。具体人物或群体、持续兴趣、细分习惯或计划等细节在同 `topic` 下按自由 `sub_topic` 展开，供下游按需检索。与助手相处的偏好统一挂在 `topic="interests_hobbies"`、`sub_topic="interaction_preferences"`（中英文共用英文标识），记录偏好的沟通风格、称呼、边界与对助手回应的满意点及雷区，排除仅限当次任务的临时指令和无依据猜测。`current_situation` 记录当前阶段持续面对的状态、压力源与约束，随变化更新或转入历史；单次具体经历仍留 Event。本人姓名、籍贯、母语等基础身份归入 `growth_experiences`，长期忌口与过敏归入 `daily_routine`，现居状态归入 `current_situation`。Loop 根据相关 Fact 增删和证据变化更新，优先查重并修改已有条目；明确更正也是新增历史陈述，不回写旧 Fact。所有画像均直接关联有效 Fact，不互相作为证据，也不为每次聊天重新生成全部概况。偏好是参考资料，调用方的显式设置与当前要求优先。
 
-Luvel 默认分别调用既有 `queryProfiles`，读取 `user_profile`、`interests_preferences`、`lifestyle`（query 省略或 null，不能用空字符串），保留二级分类标签，在共享总预算内选择完整条目；其它分类按需检索。没有条目就返回空，不拼接或回填旧分类。不新增 API、SDK 方法、模型调用或调度器。
+下游聊天（如 Luvel）的首屏常驻读取契约：分别调用既有 `queryProfiles` 拉取 `{ sub_topic: "overview" }`（一次获取全部已有一级维度概览）与 `{ topic: "interests_hobbies", sub_topic: "interaction_preferences" }`（保障助手互动偏好常驻不被稀释），query 省略或为 null（不用空字符串），在共享总预算内选择完整条目；其它二级明细按需通过 `queryProfiles({ topic })` 或 `search` 检索。检索去重须通过 `exclude_profile_ids` 排除已加载的一级概览和互动偏好 ID，不再用 `exclude_profile_topics` 整类屏蔽，避免误伤未加载的二级明细。没有条目就返回空，不拼接或回填旧分类。不新增 API、SDK 方法、模型调用或调度器。
 
-只替换系统默认模板，保留项目 overwrite/additional 配置；不修改已存的自定义目录，不建立旧默认映射或迁移／重建工具。修改模板不意味着历史画像被重新整理。Test 旧画像清理需独立定界和授权，且须等新 API/Worker 发布、排除旧在途写入后执行；不隐式清理 Fact/Event/Source/聊天或画像历史。
+只替换系统默认模板，保留项目 overwrite/additional 配置；不修改已存的自定义目录，不建立旧默认映射或迁移／重建工具。修改模板不意味着历史画像被重新整理。维护新链首条 Developer 消息依次设置公共分隔块 `---` 与稳定项目配置 `<project_context>`（`profile_topics`、`event_tag_definitions`、`language`）两处 `12h` 显式缓存断点，跨用户与跨自然日共享；按次／按天变化的 `reference_time` 与 Fact 变更留在后续 User 消息 `<maintenance_batch>` 走默认 `30m` 隐式缓存。Test 旧画像清理需独立定界和授权，且须等新 API/Worker 发布、排除旧在途写入后执行；不隐式清理 Fact/Event/Source/聊天或画像历史。
 
-本地验证目录一致、实际请求提示词、现有查询隔离、二级分类与删除后增量维护；这不能证明模型语义。真实模型首轮验收应区分“今天简短一点”（不存长期偏好）与“通常喜欢简洁解释”（可存），以及“今天走路上班”（不认定长期习惯）与“通常走路上班”（可存生活方式），验证他人职业只进关系人物、详细工作背景不全量复制入概况，以及删除偏好证据后只更新受影响条目。
+本地验证目录一致、实际请求提示词、现有查询隔离、二级分类与删除后增量维护；这不能证明模型语义。真实模型首轮验收应验证：单次熬夜或偶尔运动不入 `daily_routine`；多条持续作息、绑定习惯或微习惯可提炼“可能／倾向于”模式推断并结合职业与近况保留替代解释，严禁临床或武断标签；“今天简短一点”不存长期偏好、“通常喜欢简洁解释”归 `interests_hobbies / interaction_preferences`；仅有零散事实时不硬拆重复的 `overview` 与二级明细；近期处境变化时更新而不写成 Event 流水账；他人背景按关系归入对应维度不串人；删除支撑 Fact 后同步重审受影响的 `overview` 与二级条目。
 
 ## 删除与派生中间状态
 
@@ -173,7 +173,7 @@ POST search 的 `query` 保留在请求正文：并行计算查询向量和文�
 
 `exclude_fact_ids`、`exclude_event_ids`、`exclude_profile_ids` 各最多 500 个 UUID。三类输出独立按 ID 排除，不改变数据库，也不新增 revision 协议。已注入 Fact 不再独立输出，但仍可导航到未注入的关联 Event/Profile，包括异步维护后来生成、或上次预算未容纳的条目。候选只保留未见 Fact，或仍关联允许返回的未见派生对象的已见 Fact；两类各有独立候选池，共用本次查询向量。融合沿用原排名窗口，默认每路 250 条，融合后每类最多读取 50 条候选详情。关联内容和完整证据仍计入响应总预算。调用方在整个 Dialog 内保留实际已注入的 ID：同 ID 后续文本更新仍被该会话排除，新会话自行重置。本人的每轮画像读取仍是独立调用，不因检索排除消失。现有 `include_events=false` 可以明确关闭故事扩展，旧 `event_max_tokens` 可进一步限制故事子预算，但不能突破总预算。临时 query embedding 故障保留词法召回，输入/配置拒绝仍失败。不承诺精确时间过滤或穷尽列举。
 
-`exclude_profile_topics` 接收最多 50 个一级 Topic 名称（每个 1–256 字符），只排除这些分类的关联画像，不排除 Fact/Event。调用方按项目定义选择本人分类；服务端不猜人物归属。默认目录的关系人物 Topic 是 `relationships`，其它预设分类用于本人，项目自定义目录不能套用这一默认假设。超出 ID/Topic 上限明确拒绝；调用方可降级当前可选检索，不能截断集合后重搜或清空整个 Dialog 的去重记录。
+`exclude_profile_topics` 接收最多 50 个一级 Topic 名称（每个 1–256 字符），只排除这些分类的关联画像，不排除 Fact/Event。调用方按项目定义选择排除集合；服务端不猜人物归属。默认 12 维目录中涉及身边人物的维度按关系拆分为 `family_of_origin`、`friends_social`、`family_marriage` 及职场 `career_work`，且两层首屏场景应改用 `exclude_profile_ids` 排除已加载的一级 `overview` 与 `interaction_preferences`，避免屏蔽未加载的二级明细。超出 ID/Topic 上限明确拒绝；调用方可降级当前可选检索，不能截断集合后重搜或清空整个 Dialog 的去重记录。
 
 原 context 的有序完整 entries 和 entries.join("\\n\\n") 契约保留；结构化检索及 ID 排除使用 search，避免在两个入口复制不同格式的检索协议。query=null 使用近期记录列表，语义检索不按记录年龄排除旧事。无来源的旧手工事件保留明确的 fallback，不伪装成新 Fact 支撑。画像直接读 PostgreSQL，没有 Memoia 或 Luvel 画像缓存。
 

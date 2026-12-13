@@ -269,8 +269,20 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
       assert.equal(body.prompt_cache_options.mode, "implicit");
       assert.equal(body.prompt_cache_options.ttl, "30m");
     }
+    assert.equal(requests[0].input.length, 2);
+    assert.equal(requests[0].input[0].role, "developer");
+    assert.equal(requests[0].input[0].content.length, 2);
     assert.equal(requests[0].input[0].content[0].text, "---");
     assert.deepEqual(requests[0].input[0].content[0].prompt_cache_breakpoint, {
+      mode: "explicit",
+      ttl: "12h",
+    });
+    assert.match(
+      requests[0].input[0].content[1].text,
+      /^<project_context source="memoia">/,
+    );
+    assert.ok(!requests[0].input[0].content[1].text.includes("reference_time"));
+    assert.deepEqual(requests[0].input[0].content[1].prompt_cache_breakpoint, {
       mode: "explicit",
       ttl: "12h",
     });
@@ -293,7 +305,12 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
       "resp_tool",
     );
     assert.equal(requests[0].input[1].role, "user");
-    assert.equal(requests[0].input[2].role, "user");
+    const batchText =
+      typeof requests[0].input[1].content === "string"
+        ? requests[0].input[1].content
+        : requests[0].input[1].content[0].text;
+    assert.match(batchText, /^<maintenance_batch source="memoia">/);
+    assert.ok(batchText.includes('"reference_time"'));
     assert.ok(requests[0].tools.some((t: any) => t.name === "stage_profile"));
     assert.ok(requests[0].tools.some((t: any) => t.name === "stage_event"));
     assert.equal(spans.length, 3);
@@ -320,7 +337,7 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
     assert.equal(spans[2].previous_response_id, "resp_tool");
     assert.equal(spans[2].has_comparison_response_id, true);
     assert.equal(spans[2].comparison_response_id, "resp_tool");
-    assert.equal(spans[0].prompt_cache_breakpoint_count, 1);
+    assert.equal(spans[0].prompt_cache_breakpoint_count, 2);
     assert.equal(spans[0].requested_compact_threshold, 256000);
     assert.equal(spans[2].prompt_cache_breakpoint_count, 0);
     assert.equal(spans[2].input_item_count, 4);
@@ -340,7 +357,7 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
     assert.equal(usageLogs[2].has_previous_response_id, true);
     assert.equal(usageLogs[2].previous_response_id, "resp_tool");
     assert.equal(usageLogs[2].comparison_response_id, "resp_tool");
-    assert.deepEqual(usageLogs[0].prompt_cache_breakpoints_by_ttl, { "12h": 1 });
+    assert.deepEqual(usageLogs[0].prompt_cache_breakpoints_by_ttl, { "12h": 2 });
     assert.equal(usageLogs[0].requested_truncation, "disabled");
     assert.equal(usageLogs[0].requested_stream, false);
     assert.equal(usageLogs[0].requested_parallel_tool_calls, true);
@@ -984,5 +1001,36 @@ test("cache diagnostics preserve non-content fields verbatim, strip forbidden pr
   } finally {
     globalThis.fetch = original;
     console.info = info;
+  }
+});
+
+test("project_context stays in the opening developer message without breakpoints when explicit caching is disabled", async () => {
+  const original = globalThis.fetch;
+  const ctx = localContext();
+  ctx.runtime.env = {
+    ...ctx.runtime.env,
+    MEMOIA_CONFIG: '{"llm_prompt_cache_options":false}',
+  };
+  const requests: any[] = [];
+  globalThis.fetch = async (_input, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    return modelResponse("resp_done", done);
+  };
+  try {
+    await runMaintenance(ctx);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].prompt_cache_options, undefined);
+    assert.equal(requests[0].input.length, 2);
+    assert.equal(requests[0].input[0].role, "developer");
+    assert.equal(requests[0].input[0].content.length, 1);
+    assert.match(
+      requests[0].input[0].content[0].text,
+      /^<project_context source="memoia">/,
+    );
+    assert.equal(requests[0].input[0].content[0].prompt_cache_breakpoint, undefined);
+    assert.equal(requests[0].input[1].role, "user");
+  } finally {
+    globalThis.fetch = original;
+    await ctx.runtime.db.close();
   }
 });

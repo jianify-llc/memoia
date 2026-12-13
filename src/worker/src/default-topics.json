@@ -1,85 +1,125 @@
 {
   "en": [
     {
-      "topic": "user_profile",
-      "description": "Brief overview of the user's important stable identity, life context and long-term priorities; not a copy of every detailed profile or another person's biography.",
+      "topic": "family_of_origin",
+      "description": "The user's parents, siblings, childhood home atmosphere, upbringing style, and ongoing contact frequency, financial or caregiving ties, and interaction patterns. Look at closeness, boundaries, and responsibility to ground careful inferences about how much the user values family duty, security, or independence. Exclude romantic partners, spouses, and children (use family_marriage).",
       "sub_topics": []
     },
     {
-      "topic": "personal_background",
-      "description": "The user's basic identity, residence and family background, only as supported and relevant; do not solicit or infer sensitive fields to complete a template.",
+      "topic": "growth_experiences",
+      "description": "The user's basic identity (name, hometown, native language), upbringing places, relocation trajectory, and formative turning points or setbacks from childhood into adulthood. Look at stability versus change and how the user responds to and recovers from disruption to ground inferences about adaptability, resilience, and lasting habits of judgment. Do not duplicate formal schooling (education) or job history (career_work).",
       "sub_topics": []
     },
     {
-      "topic": "work",
-      "description": "The user's occupation, working environment, skills and sustained projects.",
+      "topic": "interests_hobbies",
+      "description": "The user's sustained interests, tastes (books, media, music, sports, food), aesthetics, and ways of unwinding. Look at depth of engagement (long-term craft vs broad exploration) and solo immersion vs shared community to infer sources of recharge and resonance; a single try is not an interest. Always use sub_topic=\"interaction_preferences\" for how the user likes to interact with the assistant (preferred tone, pacing, warmth, humor, forms of address, boundaries, and appreciated or disliked reply habits); exclude one-off task commands and unsupported guesses.",
+      "sub_topics": []
+    },
+    {
+      "topic": "friends_social",
+      "description": "Evidence-backed friends, close confidants, and social circles with their context, plus how the user maintains friendships, balances socializing with solitude, and handles friction. Keep distinct people and groups cleanly separated and never merge by name alone. Look at circle shape (few deep ties, broad circles, or solitude-leaning) and interpersonal boundaries to infer social energy patterns and trust pace. Primarily workplace colleagues or managers belong in career_work; relatives and partners belong in family_of_origin or family_marriage.",
       "sub_topics": []
     },
     {
       "topic": "education",
-      "description": "The user's educational history and learning background.",
+      "description": "The user's schools, majors, degrees, academic choices (study direction, further study, studying abroad), learning habits, and ongoing courses or certifications. Look at choice drivers (intrinsic interest, pragmatism, or external expectations) and learning style (systematic depth, hands-on, or self-directed cross-domain) to infer problem-solving habits and how they prefer to take in new information or advice. Job trajectories and workplace skills belong in career_work.",
       "sub_topics": []
     },
     {
-      "topic": "interests_preferences",
-      "description": "The user's stable interests, tastes, activities and likes. Use sub_topic=interaction_preferences for how the user likes to interact with the assistant: preferred tone, pacing, forms of address and boundaries, as well as what kinds of replies they have appreciated or disliked/pushed back on; exclude purely one-off task commands and unsupported assistant guesses. Keep other preferences in meaningful subtopics.",
+      "topic": "spending_habits",
+      "description": "The user's recurring spending patterns, areas they gladly invest in or deliberately save on, decision pace (deliberate research vs spontaneous), saving or investing attitudes, and view of money. Look at spending priorities (long-term value and practical tools, emotional experience and ritual, or financial safety cushions) to infer value rankings and how they weigh certainty against immediate enjoyment. Ignore isolated routine purchases.",
       "sub_topics": []
     },
     {
-      "topic": "lifestyle",
-      "description": "The user's sustained daily habits, routines and lifestyle; a single episode is not a habit.",
+      "topic": "career_work",
+      "description": "The user's industry, occupation, role, working environment, core skills, sustained projects, job or career-switch choices, and key colleagues, managers, and workplace dynamics. Look at career criteria (stability, growth, reward, autonomy, or meaning) and collaboration role to infer strengths, sources of work security, and feedback preferences. Short-term job loss, transitions, or acute workload spikes belong in current_situation.",
       "sub_topics": []
     },
     {
-      "topic": "goals_values",
-      "description": "The user's long-term goals and explicitly expressed values and trade-offs; do not infer personality labels.",
+      "topic": "life_ideals",
+      "description": "The user's explicitly expressed long-term life vision, core values, non-negotiable principles, and recurring trade-offs in major choices. Look at orientation (outward impact and achievement vs inward freedom and peace) and real tensions between ideals and constraints (describe neutrally without judging) to infer their underlying yardstick for major decisions. Concrete, time-bound steps belong in future_plans.",
       "sub_topics": []
     },
     {
-      "topic": "relationships",
-      "description": "Evidence-backed relatives, friends and colleagues and their attributes; distinguish subjects and do not merge uncertain identities.",
+      "topic": "future_plans",
+      "description": "The user's medium- to long-term goals (months to years), concrete roadmaps, and plans for skills, finances, relocation, family, or career transitions, plus execution pace. Look at granularity, follow-through on important-not-urgent goals, and flexibility when plans shift to infer needs for control or certainty and whether structured breakdown or encouragement helps more. Update when completed or dropped; immediate short-term constraints belong in current_situation.",
+      "sub_topics": []
+    },
+    {
+      "topic": "daily_routine",
+      "description": "The user's sustained sleep/wake rhythm, diet (including lasting restrictions or allergies), living or desk order, long-term core habits (fitness, reading), bundled habits (e.g., coffee plus daily planning), micro-habits (expense logging, check-ins), time ownership (self-directed vs obligation vs passive), and work-recovery rhythm. Analyze structure, habit patterns, and time autonomy: highly regular routines often suggest rationality, control, and long-term value orientation; chronic non-work late nights need cross-checking with job and current situation (creative rhythm vs stress or compensation); bundled habits suggest planning awareness; micro-habits often anchor small-domain control and pride; protected self-directed time blocks often signal personal growth priority and clear boundaries. One-off episodes are not habits.",
+      "sub_topics": []
+    },
+    {
+      "topic": "family_marriage",
+      "description": "The user's dating or marital status, partner/spouse and children, partner preferences, intimacy expectations, household division of labor, and day-to-day relationship dynamics. Look at core relational priorities (emotional resonance, teamwork, certainty, or mutual space) and how disagreements and responsibilities are handled to infer what matters most and sensitive points. Stay neutral on unresolved disputes and never use attachment-style or clinical labels. Parents and siblings belong in family_of_origin.",
+      "sub_topics": []
+    },
+    {
+      "topic": "current_situation",
+      "description": "The user's current life or work stage (including current city or living situation) and ongoing recent shifts, stressors, bottlenecks, or transitions (job search, exams, moving, caregiving, intense projects, sustained low or sprint phases) and practical constraints. Look at what currently occupies their bandwidth, sense of control, and energy level to infer what support fits best right now (certainty and relief, listening space, or practical ideas) and sensitivities to respect. Time-sensitive: update or move into history when circumstances change; concrete single episodes stay in Events, not an activity log.",
       "sub_topics": []
     }
   ],
   "zh": [
     {
-      "topic": "user_profile",
-      "description": "用户本人的简短长期概况：重要稳定身份、生活背景及长期重点；不拼接所有详细画像，不写成他人的传记。",
+      "topic": "family_of_origin",
+      "description": "用户本人的原生家庭成员（父母、兄弟姐妹等）、童年家庭氛围、教养方式，以及当下与家人的联系频率、经济或照护往来与相处模式。重点观察关系紧密程度、互动边界与独立承担的责任，在有持续依据时可谨慎推断用户对家庭责任、安全感或独立边界的重视。不放入恋爱、配偶或子女（归 family_marriage）。",
       "sub_topics": []
     },
     {
-      "topic": "personal_background",
-      "description": "用户本人的基本身份、居住和家庭背景，只保留有依据且相关的信息；不为填模板主动补全或推断敏感字段。",
+      "topic": "growth_experiences",
+      "description": "用户本人的基础身份（如姓名、籍贯、母语）、成长地域与迁徙轨迹，以及童年到成年期的关键转折、挫折与塑形经历。重点观察生活轨迹的稳定与变动、面对变化或挫折时的应对方式与恢复力，在有依据时可推断适应力、抗压倾向及过往经历留下的行事底色。不重复罗列学历专业（归 education）或工作履历（归 career_work）。",
       "sub_topics": []
     },
     {
-      "topic": "work",
-      "description": "用户本人的职业、工作环境、技能和持续项目。",
+      "topic": "interests_hobbies",
+      "description": "用户本人的持续兴趣、阅读/影视/音乐/运动/美食等口味、审美偏好与休闲放松方式。重点观察投入深度（长期深耕还是广泛尝鲜）、偏独处沉浸还是同好共鸣，推断其精神滋养来源、能量补给方式与易共鸣话题；一次偶然体验不等于兴趣。与助手相处的偏好统一使用二级分类 interaction_preferences，记录用户偏好的沟通风格、语气、温度、幽默、称呼、边界及对助手回应的满意点与雷区（排除仅限当次任务的临时指令和无依据猜测）。",
+      "sub_topics": []
+    },
+    {
+      "topic": "friends_social",
+      "description": "用户身边有证据的朋友、挚友、社交圈及其背景，以及维系关系、聚会与独处取舍、人际冲突处理方式。按不同人物或群体清晰分条，严禁张冠李戴或仅凭同名合并。重点观察圈层结构（少数深交、多圈活跃或偏独处）与交往分寸，推断社交能量消耗方式、信任节奏与人际边界。纯工作往来的同事或上级主归 career_work，家人与伴侣分别归 family_of_origin、family_marriage。",
       "sub_topics": []
     },
     {
       "topic": "education",
-      "description": "用户本人的教育经历和学习背景。",
+      "description": "用户本人的学校、专业、学历阶段、升学/选专业/留学取舍，以及在校关键经历、学习方式与工作后的持续进修考证。重点观察选择动机（自主兴趣、实用稳妥或外部期待）与学习形态（体系深研、实践导向或跨界自学），在有依据时推断其思考拆解习惯与接受新信息、新建议的偏好。由学历延伸出的职场路径与岗位技能归 career_work。",
       "sub_topics": []
     },
     {
-      "topic": "interests_preferences",
-      "description": "用户本人的稳定兴趣、口味、活动及喜好。与助手相处的偏好统一使用二级分类 interaction_preferences，记录用户偏好的沟通风格、称呼与边界，以及对助手回应方式表达过的满意点（哪种接话、安慰、打趣或建议方式受用）与不满或雷区；排除仅限当次任务的临时指令和无依据的助手推测。其它喜好保留有意义的二级分类。",
+      "topic": "spending_habits",
+      "description": "用户本人的持续花销偏好、愿意投入与刻意节省的领域、消费决策节奏（审慎比价做功课或即兴）、储蓄理财态度及金钱观。重点观察资金优先级（长期复利与实用工具、情绪体验与仪式感，还是安全垫储备），推断其价值排序、对确定性与即时愉悦的权衡及判断“值不值”的标准。忽略无模式意义的单次零散消费。",
       "sub_topics": []
     },
     {
-      "topic": "lifestyle",
-      "description": "用户本人的持续日常习惯、作息及生活方式；一次经历不等于习惯。",
+      "topic": "career_work",
+      "description": "用户本人的行业、职业、岗位、工作环境、核心技能、持续项目，历次求职/跳槽/转行/创业的取舍，以及重要同事、上级与职场相处方式。重点观察择业标尺（稳定、成长、回报、自主权或意义感）与协作定位，推断能力锚点、职业安全感来源及面对任务与反馈的偏好。短期裁员、待业或项目高压等阶段波动归 current_situation。",
       "sub_topics": []
     },
     {
-      "topic": "goals_values",
-      "description": "用户本人的长期目标、明确表达的价值观与取舍；不推断人格标签。",
+      "topic": "life_ideals",
+      "description": "用户明确表达的长期人生愿景、核心价值观、底线原则，以及在重大选择中反复体现的价值取向。重点观察愿景指向（向外追求成就影响还是向内追求自由自洽），以及理想与现实张力下的真实取舍（客观呈现不评判），推断其做重要决定时的底层标尺与真正能触动用户的方向。有具体步骤和时间线的计划归 future_plans。",
       "sub_topics": []
     },
     {
-      "topic": "relationships",
-      "description": "有证据的家人、朋友、同事及其背景；明确区分事实主体，不合并身份不确定的人物。",
+      "topic": "future_plans",
+      "description": "用户本人的中长期目标（半年至数年）、具体行动安排、技能/财务/移居/婚育/职业跃迁计划及其推进节奏。重点观察规划颗粒度、落地持续性（是否持续跟进重要但不紧急的事项）与遇变故时的调整弹性，推断对可控感与确定性的需求，以及推进目标时更受用结构拆解还是情绪支持。计划完成或放弃时及时更新；眼前应付的短期现实局势归 current_situation。",
+      "sub_topics": []
+    },
+    {
+      "topic": "daily_routine",
+      "description": "用户本人的持续作息、饮食习惯（含长期忌口与过敏）、居家/工位秩序、长期有益的核心习惯（健身、读书等）、绑定习惯（如喝咖啡时列清单）、微习惯（记账、打卡等）、时间支配结构（自主/责任/被动时间）与工作-恢复节律。重点从结构、习惯形态与时间主权分析：极度规律常体现偏理性、重可控与长期价值；非工作原因长期熬夜失律需结合职业与近况判断，可能反映创造性节律或阶段压力/补偿心理；绑定习惯常体现规划意识，微习惯常对应小领域的掌控感与成就感，固定大块自主时间往往体现重视自我成长与清晰边界。单次熬夜或偶尔运动不等于规律。",
+      "sub_topics": []
+    },
+    {
+      "topic": "family_marriage",
+      "description": "用户本人的恋爱、婚姻状态、伴侣/配偶与子女情况、择偶观、亲密关系期待、家庭分工与磨合相处方式。重点观察亲密关系中的核心需求（情绪共鸣、并肩协作、确定感或各自空间）及面对分歧的沟通与分担模式，推断关系中的看重点与敏感点。保持客观中性，不替未决矛盾站队，禁用依恋类型或诊断标签。父母与兄弟姐妹归 family_of_origin。",
+      "sub_topics": []
+    },
+    {
+      "topic": "current_situation",
+      "description": "用户当前所处的人生/工作/生活阶段（含现居状态）、近期持续面对的变化、压力源、瓶颈或过渡期（如求职、备考、搬家、照顾家人、高压项目、情绪持续低谷或冲刺期）及现实约束。重点观察当下牵动精力的核心主线、可控感与能量水位，推断此时最需要的支持方式（确定感与减负、倾听缓冲还是实操思路）与需体谅的敏感点。强调时效性：处境变化或结束后须及时更新或转入历史；单次具体经历仍留 Event，不写成流水账。",
       "sub_topics": []
     }
   ]

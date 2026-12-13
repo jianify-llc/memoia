@@ -972,7 +972,7 @@ export async function consume(runtime: Runtime, message: Wakeup) {
             const prompt = await maintenancePromptHash();
             const contextIdentity = () => digest({
               version: MAINTENANCE_CHECKPOINT_VERSION,
-              inputProtocolVersion: 3,
+              inputProtocolVersion: 4,
               prompt,
               config: context.config,
               ...(context.effortOverride === undefined

@@ -217,20 +217,33 @@ export class MaintenanceModel extends OpenAIResponsesModel {
           ? { comparison_response_id: body.previous_response_id }
           : {}),
       };
-    if (cacheEnabled && !body.previous_response_id)
+    if (!body.previous_response_id) {
+      const projectContext = xml("project_context", {
+        profile_topics: this.context.config.profile_topics,
+        event_tag_definitions: this.context.config.event_tag_definitions,
+        language: this.context.config.language,
+      });
       body.input = [
         {
           role: "developer",
-          content: [
-            {
-              type: "input_text",
-              text: "---",
-              prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" },
-            },
-          ],
+          content: cacheEnabled
+            ? [
+                {
+                  type: "input_text",
+                  text: "---",
+                  prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" },
+                },
+                {
+                  type: "input_text",
+                  text: projectContext,
+                  prompt_cache_breakpoint: { mode: "explicit", ttl: "12h" },
+                },
+              ]
+            : [{ type: "input_text", text: projectContext }],
         },
         ...(body.input ?? []),
       ];
+    }
     observeResponsesRequest(request, body);
     return built;
   }
@@ -771,16 +784,8 @@ export async function runMaintenance(
   const input = continuation?.resume?.input ?? [
     {
       role: "user" as const,
-      content: xml("project_context", {
-        profile_topics: context.config.profile_topics,
-        event_tag_definitions: context.config.event_tag_definitions,
-        language: context.config.language,
-        reference_time,
-      }),
-    },
-    {
-      role: "user" as const,
       content: xml("maintenance_batch", {
+        reference_time,
         change_count: context.claim.changes.length,
         ...first,
       }),

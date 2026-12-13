@@ -98,7 +98,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           {
             action: "upsert",
             content: "Enjoys reading",
-            topic: "interests_preferences",
+            topic: "interests_hobbies",
             sub_topic: "reading",
             fact_ids: [factId],
           },
@@ -113,7 +113,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
         if (conflict === "profile-edit-during-publication") {
           const target = await addProfile(db, scope, {
             content: "Original",
-            topic: "interests_preferences",
+            topic: "interests_hobbies",
             sub_topic: "reading_style",
           });
           await db.query(
@@ -123,7 +123,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           await ctx.read("profiles", [target.id]);
           await ctx.stage("profiles", [{
             action: "upsert", id: target.id, content: "Stale profile proposal",
-            topic: "interests_preferences", sub_topic: "reading_style", fact_ids: [factId],
+            topic: "interests_hobbies", sub_topic: "reading_style", fact_ids: [factId],
           }]);
           let edited = false;
           db.transaction = ((fn, options) => originalTransaction.call(db, (tx) => fn({
@@ -131,7 +131,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
               if (!edited && sql.includes("INSERT INTO memoia.user_profiles")) {
                 edited = true;
                 await updateProfile(db, scope, target.id, {
-                  content: "Manual edit", topic: "interests_preferences", sub_topic: "reading_style",
+                  content: "Manual edit", topic: "interests_hobbies", sub_topic: "reading_style",
                 });
               }
               return tx.query(sql, values);
@@ -162,7 +162,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           await resumed.read("profiles", profile.ids);
           await resumed.stage("profiles", [{
             action: "upsert", id: profile.ids[0], content: "Enjoys reading books",
-            topic: "interests_preferences", sub_topic: "reading", fact_ids: [factId],
+            topic: "interests_hobbies", sub_topic: "reading", fact_ids: [factId],
           }]);
           await resumed.commit();
           const { rows: [updatedHistory] } = await db.query(

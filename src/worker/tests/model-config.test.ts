@@ -111,9 +111,38 @@ test("English and Chinese defaults follow project language and remain isolated",
     runtime({ language: "en" }, { language: "zh" }),
     "p",
   );
-  assert.equal(en.profile_topics[0].topic, zh.profile_topics[0].topic);
+  const expectedTopics = [
+    "family_of_origin",
+    "growth_experiences",
+    "interests_hobbies",
+    "friends_social",
+    "education",
+    "spending_habits",
+    "career_work",
+    "life_ideals",
+    "future_plans",
+    "daily_routine",
+    "family_marriage",
+    "current_situation",
+  ];
+  assert.deepEqual(
+    en.profile_topics.map((t) => t.topic),
+    expectedTopics,
+  );
+  assert.deepEqual(
+    zh.profile_topics.map((t) => t.topic),
+    expectedTopics,
+  );
   assert.match(en.profile_topics[0].description!, /user/i);
   assert.match(zh.profile_topics[0].description!, /用户/);
+  assert.match(
+    en.profile_topics.find((t) => t.topic === "interests_hobbies")!.description!,
+    /interaction_preferences/,
+  );
+  assert.match(
+    zh.profile_topics.find((t) => t.topic === "interests_hobbies")!.description!,
+    /interaction_preferences/,
+  );
   assert.equal(
     (
       await getConfig(
