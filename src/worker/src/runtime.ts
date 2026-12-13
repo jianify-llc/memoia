@@ -1,5 +1,5 @@
 /** Workers own invocation pools; Node injects its process pool. Model waits hold no SQL transaction. */
-import { Database } from "./db.js";
+import { Database, type Sql } from "./db.js";
 import { SourceError } from "./errors.js";
 import { readServiceConfig } from "./config.js";
 
@@ -43,6 +43,10 @@ export interface Runtime {
   maintenanceWakeup?: MaintenanceWakeup;
   waitUntil?: (work: Promise<void>) => void;
   modelFetch?: typeof fetch;
+  // Check the prepared request before releasing the database connection.
+  startModelRequest?: (tx: Sql) => Promise<boolean>;
+  // Read-only checks own their database query and finish after its connection returns.
+  checkModelRequest?: () => Promise<boolean>;
   env: RuntimeEnv;
   deadline: number;
   signal?: AbortSignal;

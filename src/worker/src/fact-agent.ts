@@ -22,6 +22,8 @@ import {
   getConfig,
   isProviderQuotaError,
   observeResponsesCall,
+  unsentResponsesAbort,
+  rethrowDispatchError,
   observeResponsesRequest,
   provider,
   recordUsage,
@@ -147,7 +149,8 @@ class FactModel extends OpenAIResponsesModel {
           () => super._fetchResponse(attempt, stream),
         );
       } catch (error) {
-        await recordUsage(
+        rethrowDispatchError(error);
+        if (!unsentResponsesAbort(error, this.runtime, diagnostics)) await recordUsage(
           this.runtime,
           this.scope.projectId,
           errorUsage(error),

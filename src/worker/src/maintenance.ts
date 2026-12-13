@@ -32,6 +32,7 @@ import {
 import { z } from "zod";
 import {
   maintenanceTasks,
+  startLeasedRequest,
   claimTask,
   taskHeartbeat,
   publishTaskResult,
@@ -226,16 +227,17 @@ export const scoped = (scope: UserScope): unknown[] => [
 function linked(
   kind: "profiles" | "events",
   parameter: string,
-  unknown = true,
+  mode: "all" | "known" | "direct" = "all",
 ): string {
   const data = kind === "profiles" ? "attributes" : "event_data";
   const array = (field: string) =>
     `COALESCE(NULLIF(${data}->'${field}','null'::jsonb),'[]'::jsonb)`;
   const conditions = [
     `EXISTS(SELECT 1 FROM jsonb_array_elements_text(${array("fact_ids")}) f WHERE f=ANY(${parameter}::text[]))`,
-    `EXISTS(SELECT 1 FROM jsonb_array_elements_text(${array("_impact_fact_ids")}) f WHERE f=ANY(${parameter}::text[]))`,
   ];
-  if (unknown) conditions.push(`${data}->>'_impact_fact_ids' IS NULL`);
+  if (mode !== "direct")
+    conditions.push(`EXISTS(SELECT 1 FROM jsonb_array_elements_text(${array("_impact_fact_ids")}) f WHERE f=ANY(${parameter}::text[]))`);
+  if (mode === "all") conditions.push(`${data}->>'_impact_fact_ids' IS NULL`);
   if (kind === "events")
     conditions.push(
       `EXISTS(SELECT 1 FROM jsonb_array_elements(${array("evidence")}) e WHERE e->>'fact_id'=ANY(${parameter}::text[]))`,
@@ -358,6 +360,78 @@ export async function recordChanges(
       );
     }
 }
+
+/** Drop only proven dependencies. A missing impact set alone says nothing about ownership. */
+export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) {
+  const args = [...scoped(scope), ids];
+  const invalidate = async (kind: "profiles" | "events") => {
+    const table = TABLES[kind];
+    const removed = await tx.query(
+      `DELETE FROM memoia.${table} WHERE user_id=$1 AND project_id=$2
+         AND ${linked(kind, "$3", "direct")} RETURNING id`,
+      args,
+    );
+    // The whole read set travels with each output. Fence old readers, but keep
+    // independent content and stop future snapshots inheriting obsolete revisions.
+    const data = kind === "profiles" ? "attributes" : "event_data";
+    const fields = kind === "profiles" ? ["_impact_fact_ids", "_fact_revisions"] : ["_impact_fact_ids"];
+    const matches = (key: string) => `${data}->'${key}' ?| $3::text[]`;
+    const prune = fields.map((key) =>
+      `CASE WHEN ${matches(key)} THEN jsonb_build_object('${key}', (${data}->'${key}') - $3::text[]) ELSE '{}'::jsonb END`);
+    const retained = await tx.query(
+      `UPDATE memoia.${table} SET version=version+1, ${data}=${data} || ${prune.join(" || ")}
+       WHERE user_id=$1 AND project_id=$2 AND (${fields.map(matches).join(" OR ")}) RETURNING id`,
+      args,
+    );
+    return [...removed.rows, ...retained.rows].map((r) => r.id);
+  };
+  const profiles = await invalidate("profiles");
+  const events = await invalidate("events");
+
+  // A seal moves a page from the Blob to the Operation using the Blob's xmin.
+  // Update the Blob first so a concurrent winner is visible to the next statement.
+  const remaining = (field: string) => `COALESCE((SELECT jsonb_agg(item ORDER BY pos)
+    FROM jsonb_array_elements(${field}) WITH ORDINALITY AS list(item,pos)
+    WHERE item->>'fact_id' IS NULL OR NOT (item->>'fact_id'=ANY($3::text[]))), '[]'::jsonb)`;
+  const affected = (field: string) => `EXISTS (SELECT 1 FROM jsonb_array_elements(${field}) item
+    WHERE item->>'fact_id'=ANY($3::text[]))`;
+  const fixed = await tx.query(
+    `UPDATE memoia.memory_blobs b SET fact_changes=${remaining("b.fact_changes")},
+       fact_completed_at=CASE WHEN flush_operation_id IS NOT NULL OR EXISTS (
+         SELECT 1 FROM jsonb_array_elements(b.fact_changes) item
+         WHERE item->>'fact_id' IS NULL OR NOT (item->>'fact_id'=ANY($3::text[]))
+       ) THEN fact_completed_at END
+     WHERE user_id=$1 AND project_id=$2 AND fact_completed_at IS NOT NULL
+       AND (flush_operation_id IS NULL OR NOT EXISTS (
+         SELECT 1 FROM memoia.queue_tasks t WHERE t.id=b.flush_operation_id AND t.status='succeeded'))
+       AND ${affected("b.fact_changes")} RETURNING flush_operation_id`,
+    args,
+  );
+  const pages = await tx.query(
+    `UPDATE memoia.memory_operations o
+     SET request=jsonb_set(o.request,'{legacy_changes}',${remaining("o.request->'legacy_changes'")})
+     WHERE o.user_id=$1 AND o.project_id=$2 AND o.kind='flush'
+       AND NOT EXISTS (SELECT 1 FROM memoia.queue_tasks t WHERE t.id=o.id AND t.status='succeeded')
+       AND ${affected("o.request->'legacy_changes'")} RETURNING id`,
+    args,
+  );
+  const operations = [...fixed.rows.map((r) => r.flush_operation_id).filter(Boolean), ...pages.rows.map((r) => r.id)];
+  // A different page may already have read the withdrawn entry through a tool.
+  // Clear its continuation too, without cancelling the remaining changes.
+  const invalid = await tx.query(
+    `UPDATE memoia.queue_tasks SET execution_state=NULL,updated_at=clock_timestamp()
+     WHERE user_id=$1 AND biz_params->>'project_id'=$2 AND type='maintenance_flush'
+       AND status<>'succeeded' AND (id=ANY($4::uuid[])
+         OR execution_state#>'{refs,facts}' ?| $3::text[]
+         OR execution_state#>'{refs,profiles}' ?| $5::text[]
+         OR execution_state#>'{refs,events}' ?| $6::text[])
+     RETURNING id,lease_id`,
+    [...args, operations, profiles, events],
+  );
+  for (const row of invalid.rows)
+    if (row.lease_id) await maintenanceTasks.yieldInTx(tx, row.id, row.lease_id, null);
+}
+
 async function sendWakeup(
   runtime: Runtime,
   message: Wakeup,
@@ -703,6 +777,7 @@ export interface Claim extends UserScope {
   owner: string;
   blobIds: string[];
   changes: Change[];
+  initialVersion?: string;
   task?: TaskRecord<string>;
 }
 async function claim(
@@ -711,7 +786,10 @@ async function claim(
 ): Promise<Claim | null> {
   const scope = { userId: message.user_id, projectId: message.project_id };
   const { rows: [row] } = await runtime.db.query(
-    "SELECT id,request FROM memoia.memory_operations WHERE user_id=$1 AND project_id=$2 AND id=$3 AND kind='flush'",
+    `SELECT o.id,o.request->'blob_ids' AS blob_ids,COALESCE(s.version,0) AS version
+     FROM memoia.memory_operations o LEFT JOIN memoia.memory_user_states s
+       ON s.user_id=o.user_id AND s.project_id=o.project_id
+     WHERE o.user_id=$1 AND o.project_id=$2 AND o.id=$3 AND o.kind='flush'`,
     [...scoped(scope), message.operation_id],
   );
   if (!row) {
@@ -722,8 +800,8 @@ async function claim(
   if (!task?.leaseId) return null;
   return {
     ...scope, id: row.id, owner: task.leaseId, task,
-    blobIds: row.request.blob_ids,
-    changes: row.request.legacy_changes ?? [],
+    blobIds: row.blob_ids,
+    changes: [], initialVersion: row.version,
   };
 }
 
@@ -865,17 +943,23 @@ export async function consume(runtime: Runtime, message: Wakeup) {
         ...taskHeartbeat(runtime.db, c.id, c.owner),
         execute: async (budget) => {
           try {
-            const sliceRuntime = {
+            const sliceRuntime: Runtime = {
               ...runtime,
               operationId: c.id,
               deadline: Infinity,
+              startModelRequest: startLeasedRequest(c.id, c.owner, (tx) => context.checkModelInput(tx)),
             };
+            // A withdrawal can trim either representation before this lease is won.
             const batches = await sliceRuntime.db.query(
-              "SELECT fact_changes FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND flush_operation_id=$3 AND external_id IS NULL ORDER BY fact_completed_at,id",
+              `SELECT fact_changes,fact_completed_at,id FROM memoia.memory_blobs
+                 WHERE user_id=$1 AND project_id=$2 AND flush_operation_id=$3 AND external_id IS NULL
+               UNION ALL SELECT COALESCE(request->'legacy_changes','[]'::jsonb),NULL,id
+                 FROM memoia.memory_operations WHERE user_id=$1 AND project_id=$2 AND id=$3
+               ORDER BY fact_completed_at NULLS LAST,id`,
               [...scoped(c), c.id],
             );
             budget.assertActive();
-            c.changes = [...batches.rows.flatMap((batch) => batch.fact_changes), ...c.changes];
+            c.changes = batches.rows.flatMap((batch) => batch.fact_changes);
             const makeContext = async () => {
               const result = new MaintenanceContext(
                 sliceRuntime, c, () => budget.assertActive(),
@@ -918,13 +1002,30 @@ export async function consume(runtime: Runtime, message: Wakeup) {
                   time_zone_source: "service_default",
                 };
             const persist = async (value: Json) => {
-              const next = await maintenanceTasks.saveCheckpointInTx(
-                runtime.db,
-                c.id,
-                c.owner,
-                saved,
-                value,
-              );
+              const next = await runtime.db.transaction(async (tx) => {
+                // Deletion updates this same user version before invalidating
+                // checkpoints. Hold it until the checkpoint CAS has committed.
+                const parent = await tx.query(
+                  "SELECT 1 FROM memoia.users WHERE id=$1 AND project_id=$2 FOR KEY SHARE", scoped(c),
+                );
+                if (!parent.rowCount) throw new TaskLeaseLost();
+                let { rows: [current] } = await tx.query(
+                  "SELECT version FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2 FOR SHARE", scoped(c),
+                );
+                if (!current) {
+                  const initialized = await tx.query(
+                    `INSERT INTO memoia.memory_user_states AS state(user_id,project_id,version)
+                     VALUES ($1,$2,0) ON CONFLICT (user_id,project_id)
+                     DO UPDATE SET version=state.version RETURNING version`, scoped(c),
+                  );
+                  current = initialized.rows[0];
+                }
+                if (!(await context.checkModelInput(tx, current.version))) {
+                  await maintenanceTasks.yieldInTx(tx, c.id, c.owner, null);
+                  return null;
+                }
+                return maintenanceTasks.saveCheckpointInTx(tx, c.id, c.owner, saved, value);
+              });
               if (!next) throw new TaskLeaseLost();
               saved = next.executionState;
             };
@@ -1175,7 +1276,17 @@ export class MaintenanceContext {
     return (await this.readSet(publishing)) !== null;
   }
 
-  private async readSet(publishing: boolean) {
+  async checkModelInput(tx: Sql, lockedVersion?: string) {
+    // A different batch can read withdrawn text before its next checkpoint.
+    const scope = scoped(this.claim);
+    const version = lockedVersion ?? (await tx.query(
+      "SELECT version FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2", scope,
+    )).rows[0]?.version ?? "0";
+    return version === this.claim.initialVersion || (await this.readSet(true, tx)) !== null;
+  }
+
+  private async readSet(publishing: boolean, dispatchTx?: Sql) {
+    const sql = dispatchTx ?? this.runtime.db;
     const current: Record<Collection, Map<string, QueryResultRow>> = {
       facts: new Map(),
       profiles: new Map(),
@@ -1193,7 +1304,7 @@ export class MaintenanceContext {
             ? ",event_data AS data,embedding IS NOT NULL AS has_embedding"
             : "";
       const rows = (
-        await this.runtime.db.query(
+        await sql.query(
           `SELECT id,${kind === "facts" ? "revision AS version" : "version"}${data} FROM memoia.${TABLES[kind]} WHERE user_id=$1 AND project_id=$2 AND id=ANY($3::uuid[])`,
           [...scoped(this.claim), [...reads.keys()]],
         )
@@ -1205,6 +1316,9 @@ export class MaintenanceContext {
         if (
           publishing &&
           kind !== "facts" &&
+          // This task only removes rows after its last model call. A missing
+          // removal target before dispatch was withdrawn by a different writer.
+          (!dispatchTx || row) &&
           alreadyPublished(this.staged[kind].get(id), version, row)
         ) {
           if (!row) missingRemoval = true;
@@ -1388,7 +1502,7 @@ export class MaintenanceContext {
           : ` AND ${linked(
               kind,
               `$${values.length}`,
-              this.claim.changes.some((c) => c.fact_id && c.kind !== "added"),
+              this.claim.changes.some((c) => c.fact_id && c.kind !== "added") ? "all" : "known",
             )}`;
     }
     const rows = (

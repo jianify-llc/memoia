@@ -790,6 +790,8 @@ export interface components {
         };
         /** DeleteMessages */
         DeleteMessages: {
+            /** @description Defaults to true. Set false to withdraw evidence without model calls or follow-up generation for this deletion. Replaying a completed request returns its original receipt regardless of this flag. */
+            allow_model_calls?: boolean;
             /** Idempotency Key */
             idempotency_key: string;
             /** Message Ids */

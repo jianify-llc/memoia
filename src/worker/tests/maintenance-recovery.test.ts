@@ -4,6 +4,7 @@ import { unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 test("Worker health and scheduled handlers (offline)", () => runFixture("worker-entry"));
+test("model-free message withdrawal (offline)", () => runFixture("withdrawal"));
 test("maintenance recovery PostgreSQL integration", {
   skip: !process.env.MEMOIA_TEST_DATABASE_URL,
 }, () => runFixture("maintenance-recovery"));

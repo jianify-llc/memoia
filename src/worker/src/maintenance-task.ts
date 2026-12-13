@@ -5,6 +5,25 @@ import type { Database, Sql } from "./db.js";
 const taskPolicy = { finishAfterHeartbeatExpiry: true } as const;
 export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid", taskPolicy);
 const leaseMs = 180_000;
+export const inputWithdrawn = { code: "input_withdrawn", retryable: false } as const;
+
+// Check ownership for each physical provider attempt.
+export function startLeasedRequest(
+  id: string, owner: string, validate?: (tx: Sql) => Promise<boolean>,
+) {
+  return async (tx: Sql) => {
+    if (validate && !(await validate(tx))) {
+      // Commit the discarded checkpoint before reporting the lost lease.
+      await maintenanceTasks.yieldInTx(tx, id, owner, null);
+      return false;
+    }
+    const current = await tx.query(
+      "SELECT 1 FROM memoia.queue_tasks WHERE id=$1 AND lease_id=$2", [id, owner],
+    );
+    if (!current.rowCount) throw new TaskLeaseLost();
+    return true;
+  };
+}
 
 export function taskHeartbeat(sql: Sql, id: string, owner: string) {
   return {
@@ -57,7 +76,7 @@ export async function claimTask(sql: Sql, id: string, type: "fact_flush" | "main
 /** Operation is the public identity; task state is the sole execution truth. */
 export function projectFlush(
   row: QueryResultRow,
-  task: Pick<TaskRecord<string>, "status" | "result" | "lastFailure" | "runAttempts" | "leaseId" | "leaseExpiresAt" | "nextRunAt">,
+  task: Pick<TaskRecord<string>, "status" | "result" | "resultCode" | "lastFailure" | "runAttempts" | "leaseId" | "leaseExpiresAt" | "nextRunAt">,
 ): QueryResultRow {
   const stored = task.status === "succeeded" ? task.result : row.result;
   const result =
@@ -70,7 +89,9 @@ export function projectFlush(
       : task.status === "failed" || task.status === "manual"
         ? "failed"
         : "processing";
-  const failure = task.lastFailure;
+  // A domain cancellation keeps the old failure log, including retryable attempts.
+  const failure = task.resultCode === inputWithdrawn.code
+    ? { resultCode: inputWithdrawn.code, retryable: false } : task.lastFailure;
   return {
     ...row,
     status,
@@ -98,7 +119,7 @@ export const operationReceiptQuery = `
     CASE WHEN o.kind='flush' THEN
       jsonb_build_object('public_blob_ids',o.request->'public_blob_ids','blob_ids',o.request->'blob_ids')
     END AS request,
-    t.status AS task_status,t.result AS task_result,
+    t.status AS task_status,t.result AS task_result,t.result_code AS task_result_code,
     jsonb_build_object('resultCode',t.fail_reasons->-1->'resultCode','retryable',t.fail_reasons->-1->'retryable') AS task_last_failure,
     t.run_attempts AS task_attempts,t.lease_id AS task_lease_id,
     t.lease_expires_at AS task_lease_until,t.next_run_at AS task_next_run_at,
@@ -115,6 +136,7 @@ export function projectReceipt(row: QueryResultRow): QueryResultRow {
   if (row.task_status == null) throw new Error("Flush execution task is missing");
   const projected = projectFlush(row, {
     status: row.task_status,
+    resultCode: row.task_result_code,
     result: row.task_result,
     lastFailure: row.task_last_failure,
     runAttempts: Number(row.task_attempts),

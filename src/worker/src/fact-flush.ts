@@ -12,13 +12,18 @@ import {
 import { ExpiredAppendInputs, SourceError } from "./errors.js";
 import { commitFactFlush, getOperation, prepareFactAppend, publicOperation } from "./facts.js";
 import { dispatch } from "./maintenance.js";
-import { claimTask, factFlushRetryPolicy, maintenanceTasks, projectFlush, projectOperation, taskHeartbeat } from "./maintenance-task.js";
+import { claimTask, factFlushRetryPolicy, inputWithdrawn, maintenanceTasks, projectFlush, projectOperation, taskHeartbeat } from "./maintenance-task.js";
 import { getConfig } from "./models.js";
 import type { Runtime, Wakeup } from "./runtime.js";
 
 const MAX_FLUSH_APPENDS = 32;
 
 type FlushInput = { idempotency_key: string; append_operation_ids: string[] };
+
+function rejectWithdrawn(rows: { error_code?: string }[]) {
+  if (rows.some((row) => row.error_code === inputWithdrawn.code))
+    throw new SourceError(inputWithdrawn.code, "A withdrawn append cannot be sealed", 409);
+}
 
 export async function flushBlob(
   runtime: Runtime,
@@ -57,12 +62,13 @@ export async function flushBlob(
       return projectOperation(tx, { ...existing, external_id: blobId });
     }
     const staged = await tx.query(
-      `SELECT a.id,a.fact_flush_id,a.status,b.id AS internal_id,b.source_id
+      `SELECT a.id,a.fact_flush_id,a.status,a.generation,a.error->>'code' AS error_code,b.id AS internal_id,b.source_id
          FROM memoia.memory_operations a JOIN memoia.memory_blobs b ON b.id=a.blob_id
         WHERE a.user_id=$1 AND a.project_id=$2 AND b.external_id=$3 AND a.kind='append'
           AND a.id=ANY($4::uuid[]) ORDER BY a.created_at,a.id`,
       [scope.userId, scope.projectId, blobId, appendIds],
     );
+    if (staged.rowCount === appendIds.length) rejectWithdrawn(staged.rows);
     if (
       staged.rowCount !== appendIds.length ||
       staged.rows.some(
@@ -96,19 +102,33 @@ export async function flushBlob(
       )
     ).rows[0];
     const assigned = await tx.query(
-      `UPDATE memoia.memory_operations
+      `UPDATE memoia.memory_operations a
        SET fact_flush_id=$1,status=CASE WHEN status='staged' THEN 'processing' ELSE status END
-       WHERE id=ANY($2::uuid[]) AND fact_flush_id IS NULL AND status IN ('staged','failed')
+       FROM unnest($2::uuid[],$3::bigint[]) AS picked(id,generation)
+       WHERE a.id=picked.id AND a.generation IS NOT DISTINCT FROM picked.generation
+         AND fact_flush_id IS NULL AND status IN ('staged','failed')
          AND input_expires_at>clock_timestamp()`,
-      [id, appendIds],
+      [id, staged.rows.map((a) => a.id), staged.rows.map((a) => a.generation)],
     );
     if (assigned.rowCount !== appendIds.length) {
-      const expired = await tx.query<{ id: string }>(
-        `SELECT id FROM memoia.memory_operations WHERE id=ANY($1::uuid[])
-           AND (input_expires_at IS NULL OR input_expires_at<=clock_timestamp()) ORDER BY id`,
+      // A withdrawal can remove the whole append or leave a newer staged input.
+      const latest = await tx.query(
+        `SELECT id,error->>'code' AS error_code,status,fact_flush_id,generation,
+                (input_expires_at IS NULL OR input_expires_at<=clock_timestamp()) AS expired
+           FROM memoia.memory_operations WHERE id=ANY($1::uuid[]) ORDER BY id`,
         [appendIds],
       );
-      if (expired.rowCount) throw new ExpiredAppendInputs(expired.rows.map(({ id }) => id));
+      rejectWithdrawn(latest.rows);
+      const expired = latest.rows.filter((a) => a.expired);
+      if (expired.length) throw new ExpiredAppendInputs(expired.map((a) => a.id));
+      // Our own partial assignments roll back with this transaction. Every other
+      // member must still be free and changed before the caller can recheck.
+      const previous = new Map(staged.rows.map((a) => [a.id, a.generation]));
+      const missed = latest.rows.filter((a) => a.fact_flush_id !== id);
+      if (latest.rowCount === appendIds.length && missed.length && missed.every((a) =>
+        a.fact_flush_id === null && a.status === "staged" && a.generation !== previous.get(a.id),
+      ))
+        throw new SourceError("write_conflict", "Append input changed before the Fact flush was accepted", 409, true);
       throw new SourceError("invalid_fact_flush", "Append receipt already belongs to a flush", 409);
     }
     const task = await maintenanceTasks.createInTx(tx, {
@@ -147,7 +167,8 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
     );
     if (!op) throw new SourceError("operation_not_found", "Operation not found", 404);
     const task = await maintenanceTasks.readInTx(tx, id);
-    if (!task || !["failed", "manual"].includes(task.status) || task.lastFailure?.retryable !== true) return op;
+    if (!task || task.resultCode === inputWithdrawn.code ||
+        !["failed", "manual"].includes(task.status) || task.lastFailure?.retryable !== true) return op;
     const { rows: [range] } = await tx.query(
       `SELECT bool_or(input_expires_at IS NULL OR input_expires_at<=clock_timestamp()) AS expired,
               bool_or(status='failed' AND error->>'retryable' IS DISTINCT FROM 'true') AS rejected
@@ -190,6 +211,35 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
   const receipt = await getOperation(runtime, scope, { operationId: id });
   if (result && receipt.status === "processing") await dispatch(runtime, result);
   return receipt;
+}
+
+// The sweeper clears a payload without changing the lease. Any member could
+// have contributed to the in-memory draft, including a different append's text.
+class FactRangeChanged extends Error {}
+
+function startFactRequest(runtime: Runtime, id: string, owner: string, appendIds: string[], revision: string): NonNullable<Runtime["checkModelRequest"]> {
+  return async () => {
+    const before = performance.now();
+    const { rows } = await runtime.db.query(
+      `SELECT a.id,a.status,coalesce(f.request->>'input_revision','0') AS input_revision,
+              extract(epoch FROM (a.input_expires_at-clock_timestamp()))*1000 AS remaining_ms
+         FROM memoia.queue_tasks t
+         JOIN memoia.memory_operations f ON f.id=t.id
+         LEFT JOIN memoia.memory_operations a ON a.fact_flush_id=t.id
+        WHERE t.id=$1 AND t.lease_id=$2
+        ORDER BY a.id`,
+      [id, owner],
+    );
+    if (!rows.length) throw new TaskLeaseLost();
+    // Charge the whole round trip against the DB's remaining lifetime. This
+    // also covers a delayed positive reply without comparing two wall clocks.
+    if (rows.length !== appendIds.length || rows.some((row, index) =>
+      row.id !== appendIds[index] || row.status !== "processing" || row.input_revision !== revision,
+    )) throw new FactRangeChanged();
+    const remaining = Math.min(...rows.map((row) => Number(row.remaining_ms)));
+    if (!(remaining > performance.now() - before)) throw new FactRangeChanged();
+    return true;
+  };
 }
 
 export async function consumeFactFlush(
@@ -238,7 +288,7 @@ export async function consumeFactFlush(
           );
           for (const { id: appendId } of ready.rows) {
             budget.assertCanStartWork();
-            const outputLimited = await prepareFactAppend(
+            const stop = await prepareFactAppend(
               slice,
               scope,
               id,
@@ -246,8 +296,14 @@ export async function consumeFactFlush(
               appendId,
               budget,
               readConfig,
-            );
-            if (outputLimited) break;
+              (revision) => startFactRequest(slice, id, owner, appendIds, revision),
+            ).catch((error) => {
+              // Reuse the original range settlement below, including permanent
+              // rejection codes and input_required. Never retry an expired draft.
+              if (error instanceof FactRangeChanged) return true;
+              throw error;
+            });
+            if (stop) break;
           }
           // The normal path checks ownership and inputs in the publication transaction.
           const { rows } = await db.query(

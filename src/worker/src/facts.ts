@@ -15,8 +15,8 @@ import {
   type Sql,
 } from "./db";
 import { embeddings, getConfig } from "./models";
-import { recordChanges, notifyUser, progress } from "./maintenance";
-import { operationReceiptQuery, projectReceipt, maintenanceRetryPolicy, maintenanceTasks, publishTaskResult } from "./maintenance-task";
+import { recordChanges, notifyUser, progress, withdrawDerived } from "./maintenance";
+import { operationReceiptQuery, projectReceipt, maintenanceRetryPolicy, maintenanceTasks, publishTaskResult, inputWithdrawn } from "./maintenance-task";
 import { FACT_EVIDENCE_ID_LIMIT, runFactAgent, type Draft as FactDraft } from "./fact-agent";
 import {
   evidenceTime,
@@ -342,7 +342,7 @@ export type ImportInput = {
   metadata?: Record<string, unknown>;
   maintenance_reasoning_effort?: ReasoningEffort;
 };
-type DeleteInput = { idempotency_key: string; message_ids: string[] };
+type DeleteInput = { idempotency_key: string; message_ids: string[]; allow_model_calls?: boolean };
 const canonical = (v: any): any =>
   Array.isArray(v)
     ? v.map(canonical)
@@ -456,9 +456,11 @@ async function submitFactChange(
   try {
     return publicOperation(await write(prior));
   } catch (error) {
-    if (error instanceof SourceError && [
-      "fact_not_found", "fact_revision_conflict", "write_conflict", "idempotency_conflict",
-    ].includes(error.code)) {
+    // A model-free duplicate may finish while the first caller awaits a vector.
+    if (error instanceof SourceError && (
+      ["fact_not_found", "fact_revision_conflict", "write_conflict", "idempotency_conflict"].includes(error.code) ||
+      (change.kind === "retract" && error.code.startsWith("embedding_"))
+    )) {
       const receipt = await read();
       if (receipt?.status === "completed") return publicOperation(receipt);
     }
@@ -673,6 +675,7 @@ export async function prepareFactAppend(
   appendId: string,
   budget: SliceBudget,
   readConfig: () => ReturnType<typeof getConfig>,
+  requestCheck?: (revision: string) => NonNullable<Runtime["checkModelRequest"]>,
 ): Promise<boolean> {
   // Load the checkpoint and its primary input together. A reviewed revision
   // only needs its candidate, and a prepared revision needs no input at all.
@@ -751,7 +754,8 @@ export async function prepareFactAppend(
     if (!changed.rowCount) throw new TaskYield();
   };
   try {
-    const operationRuntime = { ...runtime, operationId: appendId };
+    const operationRuntime = { ...runtime, operationId: appendId,
+      ...(requestCheck && { checkModelRequest: requestCheck(op.input_revision) }) };
     const stored = op.reviewed;
     const staged = op.draft;
     const usableDraft = staged?.input_revision === op.input_revision ? staged : null;
@@ -895,7 +899,7 @@ export async function commitFactFlush(
   if (output.fact_ids.length) await notifyUser(runtime, scope);
 }
 
-async function scrubHistory(tx: Sql, scope: UserScope, changed: Set<string>) {
+async function scrubHistory(tx: Sql, scope: UserScope, changed: Set<string>, directOnly = false) {
   if (!changed.size) return;
   const { rows } = await tx.query(
     "SELECT id,profiles,added,removed FROM memoia.memory_profile_revisions WHERE user_id=$1 AND project_id=$2",
@@ -903,17 +907,30 @@ async function scrubHistory(tx: Sql, scope: UserScope, changed: Set<string>) {
   );
   for (const row of rows) {
     const original = [row.profiles, row.added, row.removed];
+    let dirty = false;
+    const affected = (id: string) => changed.has(id);
     const fields = original.map((entries) =>
-      (entries ?? []).filter(
-        (p: any) =>
-          Array.isArray(p._impact_fact_ids) &&
-          ![...(p.fact_ids ?? []), ...p._impact_fact_ids].some((id) =>
-            changed.has(id),
-          ),
-      ),
+      (entries ?? []).flatMap((p: any) => {
+        const impact = p._impact_fact_ids;
+        const direct = (p.fact_ids ?? []).some(affected);
+        if (direct || (!directOnly && (!Array.isArray(impact) || impact.some(affected)))) {
+          dirty = true;
+          return [];
+        }
+        // History reads validate every stored revision. A candidate that was
+        // merely read must not hide a snapshot supported by other Facts.
+        const revisions = p._fact_revisions ?? {};
+        if (!directOnly || (!impact?.some(affected) && !Object.keys(revisions).some(affected))) return [p];
+        dirty = true;
+        const retained = { ...p };
+        if (impact) retained._impact_fact_ids = impact.filter((id: string) => !changed.has(id));
+        if (p._fact_revisions) {
+          retained._fact_revisions = Object.fromEntries(Object.entries(revisions).filter(([id]) => !changed.has(id)));
+        }
+        return [retained];
+      }),
     );
-    if (fields.every((entries, i) => entries.length === (original[i]?.length ?? 0)))
-      continue;
+    if (!dirty) continue;
     const updated = await tx.query(
       `UPDATE memoia.memory_profile_revisions SET profiles=$2::jsonb,added=$3::jsonb,removed=$4::jsonb
        WHERE id=$1 AND profiles IS NOT DISTINCT FROM $5::jsonb
@@ -932,7 +949,9 @@ export async function deleteMessages(
   input: DeleteInput,
 ) {
   validateDelete(input);
-  const payload = { source_id: sourceId, ...input };
+  // Delivery policy is not part of the original operation identity.
+  const { allow_model_calls: allow = true, ...identity } = input;
+  const payload = { source_id: sourceId, ...identity };
   const change = { kind: "retract" as const, key: input.idempotency_key, digest: await hash({ kind: "retract", request: payload }) };
   return submitFactChange(runtime, scope, change, async (prior) => {
     const previousVersion = await memoryVersion(runtime.db, scope);
@@ -989,10 +1008,25 @@ export async function deleteMessages(
     }
     const reindex = surviving.filter((fact) => fact.refreshEmbedding);
     const vectors = new Map<string, string>();
-    if (reindex.length) {
+    if (allow && reindex.length) {
       const config = await getConfig(runtime, scope.projectId);
       if (config.enable_event_embedding) {
-        const generated = await embeddings(runtime, scope.projectId,
+        // A concurrent model-free request may have committed during SDK setup
+        // or between batches. Check again before each physical request.
+        const indexRuntime: Runtime = {
+          ...runtime,
+          async startModelRequest(tx) {
+            const source = await tx.query(
+              "SELECT 1 FROM memoia.memory_sources WHERE user_id=$1 AND project_id=$2 AND source_id=$3",
+              [scope.userId, scope.projectId, sourceId],
+            );
+            if (!source.rowCount || await memoryVersion(tx, scope) !== previousVersion ||
+                (await readRegistration(tx, scope, change.key, change.kind, change.digest))?.status === "completed")
+              throw new SourceError("write_conflict", "Fact state changed before reindexing", 409, true);
+            return true;
+          },
+        };
+        const generated = await embeddings(indexRuntime, scope.projectId,
           reindex.map((fact) => fact.searchText), "document", scope.userId, config);
         reindex.forEach(({ id }, index) => vectors.set(id, JSON.stringify(generated[index])));
       }
@@ -1024,13 +1058,29 @@ export async function deleteMessages(
             AND o.request->'messages' IS NOT NULL
             AND EXISTS (SELECT 1 FROM jsonb_array_elements(o.request->'messages') m
               WHERE m->>'message_id'=ANY($4::text[]))
-          RETURNING o.blob_id, o.fact_flush_id`,
+          RETURNING o.id, o.fact_flush_id, o.request->'messages'='[]'::jsonb AS empty`,
         [scope.userId, scope.projectId, sourceId, input.message_ids],
       );
       // Extraction can read any evidence in its fixed range. A later unsealed append
       // cannot invalidate that range, even when it uses the same session Blob.
       const flushes = [...new Set(retracted.rows.map((r) => r.fact_flush_id).filter(Boolean))];
-      if (flushes.length) {
+      if (!allow) {
+        // Every append in a sealed range could read the withdrawn message. Release
+        // the remaining input for an explicitly new seal, never for the old retry.
+        const empty = retracted.rows.filter((r) => r.empty).map((r) => r.id);
+        if (flushes.length || empty.length) await tx.query(
+          `UPDATE memoia.memory_operations SET fact_flush_id=NULL,attempts=0,available_at=NULL,
+             generation=coalesce(generation,0)+1,
+             request=request-'fact_draft'-'fact_review_candidate'-'fact_prepared',
+             status=CASE WHEN id=ANY($2::uuid[]) THEN 'failed' ELSE 'staged' END,
+             error=CASE WHEN id=ANY($2::uuid[]) THEN $3::jsonb END,
+             input_expires_at=CASE WHEN NOT (id=ANY($2::uuid[])) THEN input_expires_at END
+           WHERE (fact_flush_id=ANY($1::uuid[]) OR id=ANY($2::uuid[]))
+             AND status IN ('staged','processing','failed') AND input_expires_at IS NOT NULL`,
+          [flushes, empty, JSON.stringify(inputWithdrawn)],
+        );
+        for (const id of flushes) await maintenanceTasks.cancelInTx(tx, id, inputWithdrawn.code);
+      } else if (flushes.length) {
         await tx.query(
           `UPDATE memoia.memory_operations
             SET request=jsonb_set(request,'{input_revision}',
@@ -1045,6 +1095,9 @@ export async function deleteMessages(
           [flushes],
         );
       }
+      const changedIds = rows.map((f) => f.id);
+      // Event support rows cascade when the last Fact is removed.
+      if (!allow && changedIds.length) await withdrawDerived(tx, scope, changedIds);
       if (removed.length)
         await tx.query(
           "DELETE FROM memoia.memory_facts WHERE user_id=$1 AND project_id=$2 AND id=ANY($3::uuid[])",
@@ -1063,7 +1116,7 @@ export async function deleteMessages(
             vectors.get(f.id) ?? null,
           ],
         );
-      await scrubHistory(tx, scope, new Set(rows.map((f) => f.id)));
+      await scrubHistory(tx, scope, new Set(changedIds), !allow);
       await tx.query(
         `UPDATE memoia.memory_blobs b SET status=CASE WHEN EXISTS (
             SELECT 1 FROM memoia.memory_messages m
@@ -1076,15 +1129,17 @@ export async function deleteMessages(
       const result = {
         event_ids: [],
         profile_ids: [],
-        fact_ids: rows.map((f) => f.id),
+        fact_ids: changedIds,
         memory_version: version,
       };
       assertRunning(runtime);
       return completeFactChange(tx, scope, change, {
-        prior, sourceId, messageIds: input.message_ids, audit: payload, result, changes,
+        prior, sourceId, messageIds: input.message_ids,
+        audit: allow ? payload : { ...payload, allow_model_calls: false },
+        result, changes: allow ? changes : [],
       });
     });
-    if (changes.length) await notifyUser(runtime, scope);
+    if (allow && changes.length) await notifyUser(runtime, scope);
     return completed;
   });
 }
@@ -1397,6 +1452,7 @@ function validateImport(input: ImportInput) {
 function validateDelete(input: DeleteInput) {
   if (
     !input ||
+    (input.allow_model_calls !== undefined && typeof input.allow_model_calls !== "boolean") ||
     !validKey(input.idempotency_key) ||
     !Array.isArray(input.message_ids) ||
     !input.message_ids.length ||

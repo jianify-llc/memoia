@@ -470,6 +470,12 @@ describe("fixed source identity and acknowledgement", () => {
     assert.equal(calls[1].url, `https://memoia.example/api/users/${user}/sources/messages/by-id?source_id=dialog-1`);
     assert.equal(calls[1].init.method, "DELETE");
     assert.deepEqual(JSON.parse(calls[1].init.body), deletion);
+    const local = { ...deletion, allow_model_calls: false };
+    assert.equal((await api.deleteMessages(user, "dialog-1", local)).source_id, "dialog-1");
+    assert.deepEqual(JSON.parse(calls[2].init.body), local);
+    assert.throws(() => api.deleteMessages(user, "dialog-1", { ...deletion, allow_model_calls: "false" }),
+      { code: "INVALID_INPUT" });
+    assert.equal(calls.length, 3);
   });
 
   it("preserves exact Source and Blob IDs across detail and deletion requests", async () => {

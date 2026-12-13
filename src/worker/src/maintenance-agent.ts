@@ -30,6 +30,8 @@ import {
   errorUsage,
   isProviderQuotaError,
   observeResponsesCall,
+  unsentResponsesAbort,
+  rethrowDispatchError,
   observeResponsesRequest,
   resolveOpenAITransport,
   supportsPromptCache,
@@ -393,7 +395,9 @@ export class MaintenanceModel extends OpenAIResponsesModel {
         });
         return response;
       } catch (error) {
-        if (error instanceof OpenAI.APIError) {
+        rethrowDispatchError(error);
+        const unsentTimeout = unsentResponsesAbort(error, this.context.runtime, diagnostics);
+        if (!unsentTimeout && error instanceof OpenAI.APIError) {
           await recordUsage(
             this.context.runtime,
             this.context.claim.projectId,
@@ -406,7 +410,7 @@ export class MaintenanceModel extends OpenAIResponsesModel {
             },
             diagnostics,
           );
-        } else {
+        } else if (!unsentTimeout) {
           // Pure observation log for non-APIError failures (e.g. HTTP 200 invalid JSON, build/network errors); metering stays unchanged.
           emitResponsesObservationLog(
             this.context.runtime,

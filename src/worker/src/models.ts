@@ -1,4 +1,5 @@
 /** Provider requests share fixed prompts and numerical usage; no model text enters logs. */
+import { TaskLeaseLost } from "@jianify/legato";
 import OpenAI, { type APIError } from "openai";
 import { setTimeout as delay } from "node:timers/promises";
 import { addUsage, debitBilling, type Sql, type UserScope } from "./db.js";
@@ -174,6 +175,7 @@ const capturedErrorUsage = new WeakMap<object, Record<string, unknown>>();
 
 const bodyCaptures = new WeakMap<object, TransportCapture>();
 const initCaptures = new WeakMap<RequestInit, TransportCapture>();
+const signalCaptures = new WeakMap<AbortSignal, TransportCapture>();
 const clientCaptures = new WeakMap<OpenAI, TransportCapture>();
 
 export function resolveOpenAITransport(
@@ -206,6 +208,62 @@ function resolveEmbeddingTransport(
   }
 }
 
+// OpenAI wraps errors from fetch. Keep pre-dispatch failures out of provider
+// usage, retry and tier fallback, and preserve the queue's original error.
+class DispatchError extends Error {}
+export function rethrowDispatchError(error: unknown) {
+  const failure = error instanceof OpenAI.APIConnectionError ? error.cause : error;
+  if (failure instanceof DispatchError) throw failure.cause;
+}
+
+async function dispatchModelRequest(
+  runtime: Runtime, send: () => Promise<Response>, capture: TransportCapture | undefined, body: unknown,
+  sdkTimeoutSignal?: AbortSignal,
+) {
+  const guard = runtime.startModelRequest;
+  const check = runtime.checkModelRequest;
+  if (guard || check) {
+    try {
+      const valid = check ? await check() : await runtime.db.transaction(guard!);
+      if (!valid) throw new TaskLeaseLost();
+    } catch (cause) {
+      throw new DispatchError("Model dispatch failed", { cause });
+    }
+  }
+  let pending: Promise<Response>;
+  try {
+    pending = send();
+  } catch (cause) {
+    // Let the SDK recognize its own expired fetch timer as a timeout.
+    if (sdkTimeoutSignal?.aborted && !runtime.signal?.aborted && cause === sdkTimeoutSignal.reason)
+      throw cause;
+    throw new DispatchError("Model dispatch failed", { cause });
+  }
+  const sentAt = performance.now();
+  if (capture) {
+    // Scan the encoded body outside the transaction, retaining the handoff time.
+    markSent(capture, body);
+    capture.sentAt = sentAt;
+  }
+  return pending;
+}
+
+// Run after the SDK has finished preparing each physical request. Both native
+// fetch and the VPC binding adapter hand off synchronously before their first await.
+function modelFetch(runtime: Runtime, transport: typeof fetch = fetch, sdkTimeout = false): typeof fetch {
+  return (url, init) => {
+    const capture = init?.signal ? signalCaptures.get(init.signal) : undefined;
+    // Encode the relay request before the final check. Its adapter forwards the stream.
+    const relay = (runtime.startModelRequest || runtime.checkModelRequest) && transport === runtime.modelFetch &&
+      resolveOpenAITransport(runtime) === "cloudflare_relay"
+      ? new Request(url, init) : undefined;
+    return dispatchModelRequest(runtime, () => {
+      init?.signal?.throwIfAborted();
+      return relay ? transport(relay) : transport(url, init);
+    }, capture, init?.body, sdkTimeout ? init?.signal ?? undefined : undefined);
+  };
+}
+
 /** Captures error-body numeric usage and transport metadata on the existing SDK path. */
 class UsageOpenAI extends OpenAI {
   protected override async prepareRequest(
@@ -236,7 +294,7 @@ class UsageOpenAI extends OpenAI {
       () =>
         (init ? initCaptures.get(init) : undefined) ?? clientCaptures.get(this),
     );
-    if (capture) markSent(capture, init?.body);
+    if (capture) signalCaptures.set(controller.signal, capture);
     const response = await super.fetchWithTimeout(url, init, ms, controller);
     if (capture) Object.assign(capture, responseHeaders(response.status, response.headers));
     return response;
@@ -274,7 +332,7 @@ export function provider(
     defaultQuery: base.llm_openai_default_query ?? undefined,
     maxRetries: 0,
     timeout: Math.max(1, Math.min(timeoutMs, runtime.deadline - Date.now())),
-    fetch: fetcher,
+    fetch: modelFetch(runtime, fetcher),
   });
 }
 export function supportsPromptCache(runtime: Runtime, model: string): boolean {
@@ -327,6 +385,7 @@ export type ResponsesDiagnostics = {
   response?: ReturnType<typeof summarizeResponsesCall>;
   snapshot?: Record<string, unknown> & { outcome: CallOutcome };
   logged?: boolean;
+  capture?: TransportCapture;
 };
 
 const requestObservers = new WeakMap<object, (body: object) => void>();
@@ -355,6 +414,7 @@ export async function observeResponsesCall(
 ) {
   diagnostics.provider_call_id = crypto.randomUUID();
   const capture: TransportCapture = {};
+  diagnostics.capture = capture;
   let observedBody: object | undefined;
   let requestSummary: ReturnType<typeof summarizeResponsesRequest> | undefined;
   requestObservers.set(request, (body) => {
@@ -388,6 +448,14 @@ export async function observeResponsesCall(
     requestObservers.delete(request);
     if (observedBody) bodyCaptures.delete(observedBody);
   }
+}
+
+export function unsentResponsesAbort(error: unknown, runtime: Runtime, diagnostics: ResponsesDiagnostics): boolean {
+  if (!(error instanceof OpenAI.APIUserAbortError) || !diagnostics.signal?.aborted ||
+      !diagnostics.capture || diagnostics.capture.sentAt !== undefined) return false;
+  emitResponsesObservationLog(runtime, diagnostics.project_id ?? "", diagnostics);
+  if (!diagnostics.requestTimedOut?.()) throw diagnostics.signal.reason;
+  return true;
 }
 
 // Each physical attempt gets at most one supplemental snapshot, even if reasons overlap.
@@ -772,6 +840,7 @@ async function embed(
       try {
         result = await httpEmbeddingBatch(batch, base!);
       } catch (error) {
+        rethrowDispatchError(error);
         // Failure accounting stays outside the provider span.
         await meter(null);
         throw error;
@@ -862,7 +931,10 @@ async function observeEmbeddingCall<T>(
       errorUsage: rawErrorUsage(result.apiError),
       apiError: result.apiError,
     });
-    const { outcome, transport } = result;
+    const { transport } = result;
+    const outcome = result.outcome === "build_error" && ctx.signal?.aborted &&
+      result.error instanceof DispatchError && result.error.cause === ctx.signal.reason
+      ? "aborted" : result.outcome;
     snapshot = {
       ...request, ...response, ...transport, provider_call_id: providerCallId,
       provider: ctx.provider, kind: "embedding", operation: "embeddings.create",
@@ -895,7 +967,7 @@ async function openAIEmbeddingBatch(
   const client = new UsageOpenAI({
     apiKey: key,
     baseURL: base,
-    fetch: usesOpenAIBaseUrl(base) ? runtime.modelFetch : undefined,
+    fetch: modelFetch(runtime, usesOpenAIBaseUrl(base) ? runtime.modelFetch : undefined, true),
     maxRetries: 0,
     timeout: timeoutMs,
   });
@@ -921,7 +993,8 @@ async function openAIEmbeddingBatch(
       const { value, providerCallId, snapshot } = await observeEmbeddingCall({
         ...batch, routeTemplate: "/v1/embeddings", attempt: attempt + 1,
         timeoutMs, timeoutKind: deadlineSignal ? "client_abort_signal" : "sdk_client_timeout",
-        payload, capture, signal, requestTimedOut: () => deadlineSignal?.aborted === true,
+        payload, capture, signal, requestTimedOut: () => deadlineSignal?.aborted === true ||
+          (runtime.signal?.aborted === true && read(runtime.signal.reason, "name") === "TimeoutError"),
       }, () => client.embeddings.create(payload, { signal }));
       return {
         rows: value?.data,
@@ -929,8 +1002,15 @@ async function openAIEmbeddingBatch(
         model: value?.model, providerCallId, snapshot,
       };
     } catch (error) {
-      const usage = errorUsage(error);
-      await meterFailure(usage?.input_tokens);
+      rethrowDispatchError(error);
+      if (capture.sentAt !== undefined) {
+        const usage = errorUsage(error);
+        await meterFailure(usage?.input_tokens);
+      }
+      if (runtime.signal?.aborted) {
+        if (read(runtime.signal.reason, "name") === "TimeoutError") throw embeddingError();
+        throw runtime.signal.reason;
+      }
       if (error instanceof SyntaxError) embeddingConfigError();
       const retry =
         phase === "document" &&
@@ -993,13 +1073,13 @@ async function httpEmbeddingBatch(batch: EmbeddingBatchContext, base: string): P
       {
         ...batch, routeTemplate, attempt: 1,
         timeoutMs: timeout, timeoutKind: "client_abort_signal", payload, capture,
-        signal, requestTimedOut: () => timeoutSignal.aborted,
+        signal, requestTimedOut: () => timeoutSignal.aborted ||
+          (runtime.signal?.aborted === true && read(runtime.signal.reason, "name") === "TimeoutError"),
       },
       async () => {
         const endpoint = new URL(path, `${base.replace(/\/+$/, "")}/`);
         const encoded = JSON.stringify(payload);
-        markSent(capture, encoded);
-        const response = await fetch(endpoint, {
+        const init = {
           method: "POST",
           headers: {
             Authorization: `Bearer ${key}`,
@@ -1007,7 +1087,11 @@ async function httpEmbeddingBatch(batch: EmbeddingBatchContext, base: string): P
           },
           body: encoded,
           signal,
-        });
+        };
+        const response = await dispatchModelRequest(runtime, () => {
+          signal.throwIfAborted();
+          return fetch(endpoint, init);
+        }, capture, encoded);
         Object.assign(capture, responseHeaders(response.status, response.headers));
         if (response.status !== 200) {
           throw embeddingError(response.status);
@@ -1016,6 +1100,16 @@ async function httpEmbeddingBatch(batch: EmbeddingBatchContext, base: string): P
       },
     );
   } catch (error) {
+    if (error instanceof DispatchError) {
+      if (signal.aborted && error.cause === signal.reason &&
+          (!runtime.signal?.aborted || read(runtime.signal.reason, "name") === "TimeoutError"))
+        throw new DispatchError("Model dispatch timed out", { cause: embeddingError() });
+      throw error;
+    }
+    if (runtime.signal?.aborted) {
+      if (read(runtime.signal.reason, "name") === "TimeoutError") throw embeddingError();
+      throw runtime.signal.reason;
+    }
     if (error instanceof SourceError) throw error;
     if (error instanceof SyntaxError) embeddingConfigError();
     throw embeddingError();

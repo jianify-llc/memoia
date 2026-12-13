@@ -3136,6 +3136,10 @@
       },
       "DeleteMessages": {
         "properties": {
+          "allow_model_calls": {
+            "type": "boolean",
+            "description": "Defaults to true. Set false to withdraw evidence without model calls or follow-up generation for this deletion. Replaying a completed request returns its original receipt regardless of this flag."
+          },
           "idempotency_key": {
             "type": "string",
             "maxLength": 255,

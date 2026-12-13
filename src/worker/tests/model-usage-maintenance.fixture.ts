@@ -859,7 +859,7 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   const id = crypto.randomUUID(), appendId = crypto.randomUUID(), laterId = crypto.randomUUID(), owner = crypto.randomUUID();
   const operation = {
     id, kind: "fact_flush", user_id: scope.userId, project_id: scope.projectId,
-    request: { append_operation_ids: [appendId, laterId].sort() },
+    request: { append_operation_ids: [appendId, laterId].sort(), input_revision: "0" },
   };
   const messages = [{
     message_id: "msg_stoploss", role: "user", content: "My trip is on Friday.",
@@ -869,7 +869,7 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   const request = { messages, fact_draft: { input_revision: "0", draft, evidenceIds: [] } };
   const inputExpires = new Date(Date.now() + 86_400_000);
   const append = {
-    id: appendId, status: "processing", error: null as { code: string; retryable: boolean } | null,
+    id: appendId, fact_flush_id: id, status: "processing", error: null as { code: string; retryable: boolean } | null,
     attempts: 0, generation: 0, available_at: null as Date | null, input_expires_at: inputExpires,
     request: request as { messages: typeof messages; fact_draft?: typeof request.fact_draft; fact_prepared?: unknown },
   };
@@ -884,6 +884,7 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   };
   const counters: unknown[][] = [];
   const queued: unknown[] = [];
+  const rangeChecks: { id: string; status: string; input_revision: string; remaining_ms: number | null }[][] = [];
   const query: Database["query"] = async (sql, values = []) => {
     let rows: unknown[] = [];
     let rowCount = 1;
@@ -896,13 +897,33 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
         task.run_attempts++;
         rows = [task];
       }
+    } else if (sql.startsWith("SELECT a.id,a.status,coalesce(f.request->>'input_revision','0') AS input_revision,")) {
+      assert.equal(sql, `SELECT a.id,a.status,coalesce(f.request->>'input_revision','0') AS input_revision,
+              extract(epoch FROM (a.input_expires_at-clock_timestamp()))*1000 AS remaining_ms
+         FROM memoia.queue_tasks t
+         JOIN memoia.memory_operations f ON f.id=t.id
+         LEFT JOIN memoia.memory_operations a ON a.fact_flush_id=t.id
+        WHERE t.id=$1 AND t.lease_id=$2
+        ORDER BY a.id`);
+      assert.deepEqual(values, [id, owner]);
+      if (task.id === values[0] && task.lease_id === values[1] && operation.id === task.id) {
+        const members = appends.filter((item) => item.fact_flush_id === task.id)
+          .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+          .map((item) => ({ id: item.id, status: item.status,
+            input_revision: operation.request.input_revision ?? "0",
+            remaining_ms: item.input_expires_at ? item.input_expires_at.getTime() - Date.now() : null }));
+        rows = members.length ? members : [{ id: null, status: null,
+          input_revision: operation.request.input_revision ?? "0", remaining_ms: null }];
+        rangeChecks.push(members);
+      }
+      rowCount = rows.length;
     } else if (sql.includes("SELECT a.id FROM")) rows = appends.map(({ id }) => ({ id }));
     else if (sql.startsWith("WITH append AS")) {
       const current = appends.find(({ id }) => id === values[1])!;
       // Simulate pendingInputs assigning a shared message to the first active append.
       const earlierIds = new Set(appends.slice(0, appends.indexOf(current))
         .filter((item) => item.status === "processing").flatMap((item) => item.request.messages.map((message) => message.message_id)));
-      rows = [{ attempts: current.attempts, generation: current.generation, input_revision: "0",
+      rows = [{ attempts: current.attempts, generation: current.generation, input_revision: operation.request.input_revision,
         reviewed: null, draft: current.request.fact_draft,
         messages: current.request.messages.filter((message) => !earlierIds.has(message.message_id)) }];
     }
@@ -1011,6 +1032,12 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   assert.ok(inputs[2].includes("msg_later") && !inputs[2].includes("msg_stoploss"));
   assert.ok(append.request.fact_prepared);
   assert.equal(later.error?.code, "fact_output_limit");
+  assert.equal(rangeChecks.length, 3);
+  for (const check of rangeChecks) {
+    assert.deepEqual(check.map(({ id }) => id), operation.request.append_operation_ids);
+    assert.ok(check.every((member) => member.status === "processing" &&
+      member.input_revision === operation.request.input_revision && member.remaining_ms !== null && member.remaining_ms > 0));
+  }
 });
 
 test("HTTP 200 invalid JSON produces both span and observation log without changing maintenance metering", async (t) => {

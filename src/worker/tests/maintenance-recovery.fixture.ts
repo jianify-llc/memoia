@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import type { QueryResultRow } from "pg";
 import { SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
@@ -2204,6 +2204,84 @@ try {
     assert.equal(calls, 2);
   });
 
+  async function raceWithdrawal(
+    t: TestContext, configured: Runtime, scope: Awaited<ReturnType<typeof user>>,
+    operationId: string, table: "user_events" | "user_profiles",
+  ) {
+    const withdrawDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+    const transaction = withdrawDb.transaction.bind(withdrawDb);
+    let held!: (pid: number) => void;
+    const holding = new Promise<number>((resolve) => { held = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let versionWrites = 0;
+    let publicationBlocked = false;
+    // A vector handoff can run in an earlier transaction on the same connection.
+    // Pause only the transaction that actually advanced the Fact version.
+    t.mock.method(withdrawDb, "transaction", (async (fn, options) =>
+      transaction(async (tx) => {
+        let advanced = false;
+        const result = await fn({
+          query: (async (sql, values) => {
+            const row = await tx.query(sql, values);
+            if (sql.includes("INSERT INTO memoia.memory_user_states") &&
+                sql.includes("SET version=old.version+1") && row.rowCount === 1) {
+              advanced = true;
+              versionWrites++;
+            }
+            return row;
+          }) as Sql["query"],
+        });
+        if (advanced) {
+          held((await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
+          await released;
+        }
+        return result;
+      }, options)) as typeof withdrawDb.transaction);
+    let withdrawing: ReturnType<typeof deleteMessages> | undefined;
+    const transactionWrite = db.transaction.bind(db);
+    t.mock.method(db, "transaction", ((fn, options) => transactionWrite((tx) => fn({
+      query: (async (sql, values) => {
+        if (!sql.includes(`INSERT INTO memoia.${table}`) || withdrawing) return tx.query(sql, values);
+        withdrawing = deleteMessages({ ...configured, db: withdrawDb }, scope, "s", {
+          idempotency_key: "withdraw-date", message_ids: ["withdrawn"],
+        });
+        const blocker = await Promise.race([holding, withdrawing.then(() => null)]);
+        assert.ok(blocker, "Withdrawal committed without pausing at its version write");
+        const writer = (await tx.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+        const writing = tx.query(sql, values);
+        try {
+          for (let i = 0; i < 50; i++) {
+            const wait = await db.query("SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked", [blocker, writer]);
+            if (wait.rows[0].blocked) {
+              publicationBlocked = true;
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          }
+        } finally {
+          release();
+          await writing.catch(() => undefined);
+        }
+        return writing;
+      }) as Sql["query"],
+    }), options)) as typeof db.transaction);
+    try {
+      await consume(configured, wake(scope, operationId));
+      // The consumer turns thrown errors into retries. Assert coordination outside it.
+      assert.equal(versionWrites, 1, "Withdrawal did not advance the version exactly once");
+      assert.ok(publicationBlocked, `${table} publication did not wait on the withdrawal transaction`);
+      assert.equal((await withdrawing)?.status, "completed");
+      const task = await maintenanceTasks.readInTx(db, operationId);
+      assert.equal(task?.status, "retry_wait");
+      assert.equal(task.lastFailure?.resultCode, "maintenance_read_conflict");
+    } finally {
+      release();
+      await withdrawing?.catch(() => undefined);
+      await withdrawDb.close();
+    }
+  }
+
   await test("a withdrawal committed after an Event statement began prevents stale publication", async (t) => {
     const scope = await user();
     const [factId] = await seedRetraction(scope, [{ content: "Went to a library", dated: true }]);
@@ -2220,61 +2298,10 @@ try {
         changes: [{ action: "upsert", content: "Went to the library on 2025-01-01", fact_ids: ["f1"] }],
       }) : response();
     });
-    const withdrawDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
-    const transaction = withdrawDb.transaction.bind(withdrawDb);
-    let held!: () => void;
-    const holding = new Promise<void>((resolve) => { held = resolve; });
-    let release!: () => void;
-    const released = new Promise<void>((resolve) => { release = resolve; });
-    t.mock.method(withdrawDb, "transaction", (async (fn, options) =>
-      transaction(async (tx) => {
-        const result = await fn(tx);
-        held();
-        await released;
-        return result;
-      }, options)) as typeof withdrawDb.transaction);
-    const query = db.query.bind(db);
-    let withdrawing: ReturnType<typeof deleteMessages> | undefined;
-    const transactionWrite = db.transaction.bind(db);
-    t.mock.method(db, "transaction", ((fn, options) => transactionWrite((tx) => fn({
-      query: (async (sql, values) => {
-      if (sql.includes("INSERT INTO memoia.user_events") && !withdrawing) {
-        withdrawing = deleteMessages({ ...configured, db: withdrawDb }, scope, "s", {
-          idempotency_key: "withdraw-date", message_ids: ["withdrawn"],
-        });
-        await Promise.race([holding, withdrawing]);
-        const writing = tx.query(sql, values);
-        // Confirm the Event statement is waiting on the same version row.
-        try {
-          for (let i = 0; i < 50; i++) {
-            const waiting = (await query(
-              "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%current_facts AS%'",
-            )).rowCount;
-            if (waiting) break;
-            if (i === 49) assert.fail("Event did not wait for the in-flight withdrawal");
-            await new Promise((resolve) => setTimeout(resolve, 5));
-          }
-        } finally {
-          release();
-          await writing.catch(() => undefined);
-        }
-        return writing;
-      }
-      return tx.query(sql, values);
-      }) as typeof tx.query,
-    }), options)) as typeof db.transaction);
-    try {
-      await consume(configured, wake(scope, op.operation_id));
-      assert.equal((await withdrawing)?.status, "completed");
-      assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "retry_wait");
-      assert.equal((await db.query(
-        "SELECT id FROM memoia.user_events WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
-      )).rowCount, 0);
-    } finally {
-      release();
-      await withdrawing?.catch(() => undefined);
-      await withdrawDb.close();
-    }
+    await raceWithdrawal(t, configured, scope, op.operation_id, "user_events");
+    assert.equal((await db.query(
+      "SELECT id FROM memoia.user_events WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
+    )).rowCount, 0);
   });
 
   await test("a withdrawal committed after a Profile statement began prevents stale Profile and history publication", async (t) => {
@@ -2292,64 +2319,13 @@ try {
         changes: [{ action: "upsert", content: "Enjoys library visits", topic: "interests_preferences", sub_topic: "reading", fact_ids: ["f1"] }],
       }) : response();
     });
-    const withdrawDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
-    const transaction = withdrawDb.transaction.bind(withdrawDb);
-    let held!: () => void;
-    const holding = new Promise<void>((resolve) => { held = resolve; });
-    let release!: () => void;
-    const released = new Promise<void>((resolve) => { release = resolve; });
-    t.mock.method(withdrawDb, "transaction", (async (fn, options) =>
-      transaction(async (tx) => {
-        const result = await fn(tx);
-        held();
-        await released;
-        return result;
-      }, options)) as typeof withdrawDb.transaction);
-    const query = db.query.bind(db);
-    let withdrawing: ReturnType<typeof deleteMessages> | undefined;
-    const transactionWrite = db.transaction.bind(db);
-    t.mock.method(db, "transaction", ((fn, options) => transactionWrite((tx) => fn({
-      query: (async (sql, values) => {
-      if (sql.includes("INSERT INTO memoia.user_profiles") && !withdrawing) {
-        withdrawing = deleteMessages({ ...configured, db: withdrawDb }, scope, "s", {
-          idempotency_key: "withdraw-date", message_ids: ["withdrawn"],
-        });
-        await Promise.race([holding, withdrawing]);
-        const writing = tx.query(sql, values);
-        // Confirm the Profile statement is waiting on the same version row.
-        try {
-          for (let i = 0; i < 50; i++) {
-            const waiting = (await query(
-              "SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND query LIKE '%current_facts AS%'",
-            )).rowCount;
-            if (waiting) break;
-            if (i === 49) assert.fail("Profile did not wait for the in-flight withdrawal");
-            await new Promise((resolve) => setTimeout(resolve, 5));
-          }
-        } finally {
-          release();
-          await writing.catch(() => undefined);
-        }
-        return writing;
-      }
-      return tx.query(sql, values);
-      }) as typeof tx.query,
-    }), options)) as typeof db.transaction);
-    try {
-      await consume(configured, wake(scope, op.operation_id));
-      assert.equal((await withdrawing)?.status, "completed");
-      assert.equal((await maintenanceTasks.readInTx(db, op.operation_id))?.status, "retry_wait");
-      assert.equal((await db.query(
-        "SELECT id FROM memoia.user_profiles WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
-      )).rowCount, 0);
-      assert.equal((await db.query(
-        "SELECT id FROM memoia.memory_profile_revisions WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
-      )).rowCount, 0);
-    } finally {
-      release();
-      await withdrawing?.catch(() => undefined);
-      await withdrawDb.close();
-    }
+    await raceWithdrawal(t, configured, scope, op.operation_id, "user_profiles");
+    assert.equal((await db.query(
+      "SELECT id FROM memoia.user_profiles WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
+    )).rowCount, 0);
+    assert.equal((await db.query(
+      "SELECT id FROM memoia.memory_profile_revisions WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId],
+    )).rowCount, 0);
   });
 
   for (const kind of ["profile", "event"] as const) {
@@ -2810,14 +2786,16 @@ try {
     const message = wake(scope, op.operation_id);
     const originalQuery = db.query.bind(db);
     let calls = 0;
+    const interrupted: (string | undefined)[] = [];
     globalThis.fetch = async () => {
       calls++;
       return response();
     };
     db.query = async (sql, values, operation) => {
-      if (sql.startsWith("SELECT fact_changes FROM memoia.memory_blobs")) {
+      if (sql.includes("FROM memoia.memory_blobs") && sql.includes("flush_operation_id=$3") &&
+          sql.includes("legacy_changes") && values?.[2] === op.operation_id) {
         const task = await maintenanceTasks.readInTx({ query: originalQuery }, op.operation_id);
-        assert.equal(task?.status, "running");
+        interrupted.push(task?.status);
         throw new DatabaseUnavailableError();
       }
       return originalQuery(sql, values, operation);
@@ -2827,6 +2805,7 @@ try {
     } finally {
       db.query = originalQuery;
     }
+    assert.deepEqual(interrupted, ["running"], "The fixed batch read must fail after claim");
     assert.equal(calls, 0);
     const waiting = await maintenanceTasks.readInTx(db, op.operation_id);
     assert.equal(waiting?.status, "retry_wait");
