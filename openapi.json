@@ -335,6 +335,60 @@
         }
       }
     },
+    "/api/users/{user_id}/profiles/batch": {
+      "post": {
+        "tags": [
+          "sources",
+          "profiles"
+        ],
+        "summary": "Batch Query Profiles",
+        "operationId": "queryProfilesBatch",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "User Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProfileBatchQuery"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileBatchResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/users/{user_id}": {
       "delete": {
         "tags": [
@@ -4984,6 +5038,203 @@
         "additionalProperties": false,
         "type": "object",
         "title": "ProfileQuery"
+      },
+      "ProfileBatchItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "topic": {
+            "type": "string",
+            "title": "Topic"
+          },
+          "sub_topic": {
+            "type": "string",
+            "title": "Sub Topic"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "truncated": {
+            "type": "boolean",
+            "const": true,
+            "title": "Truncated"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "id",
+          "topic",
+          "sub_topic",
+          "content",
+          "updated_at"
+        ],
+        "dependentSchemas": {
+          "truncated": {
+            "properties": {
+              "content": {
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "title": "ProfileBatchItem"
+      },
+      "ProfileBatchQueryGroup": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "title": "Key"
+          },
+          "topics": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Topics"
+          },
+          "sub_topics": {
+            "anyOf": [
+              {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 50,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sub Topics"
+          },
+          "exclude_ids": {
+            "type": "array",
+            "maxItems": 500,
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "title": "Exclude Ids"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100,
+            "default": 10,
+            "title": "Limit"
+          },
+          "max_token_size": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "Per-group token budget. Defaults to floor(8192 / queries.length). Effective total budget across all groups cannot exceed 10000.",
+            "title": "Max Token Size"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "not": {
+          "properties": {
+            "topics": {
+              "type": "null"
+            },
+            "sub_topics": {
+              "type": "null"
+            }
+          }
+        },
+        "title": "ProfileBatchQueryGroup"
+      },
+      "ProfileBatchQuery": {
+        "properties": {
+          "queries": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/ProfileBatchQueryGroup"
+            },
+            "title": "Queries"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "queries"
+        ],
+        "title": "ProfileBatchQuery"
+      },
+      "ProfileBatchResultGroup": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "title": "Key"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileBatchItem"
+            },
+            "title": "Profiles"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "key",
+          "profiles"
+        ],
+        "title": "ProfileBatchResultGroup"
+      },
+      "ProfileBatchResponse": {
+        "properties": {
+          "results": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/ProfileBatchResultGroup"
+            },
+            "title": "Results"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "title": "ProfileBatchResponse"
       },
       "Profiles": {
         "properties": {

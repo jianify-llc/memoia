@@ -40,7 +40,10 @@ export function isProviderQuotaError(error: unknown): boolean {
     (quotaErrors.has(error.code ?? "") || quotaErrors.has(error.type ?? ""));
 }
 
+const plainTextEncodeOptions = { disallowedSpecial: new Set<string>() };
 export const countTokens = (text: string): number => encode(text).length;
+export const countBudgetTokens = (text: string): number =>
+  encode(text, plainTextEncodeOptions).length;
 export function eventIndexText(event: Partial<Pick<
   components["schemas"]["EventData"],
   "title" | "summary" | "keywords" | "event_time" | "location" | "content"

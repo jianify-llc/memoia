@@ -85,6 +85,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/users/{user_id}/profiles/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Batch Query Profiles */
+        post: operations["queryProfilesBatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/users/{user_id}": {
         parameters: {
             query?: never;
@@ -1366,6 +1383,68 @@ export interface components {
             /** Sub Topic */
             sub_topic?: string | null;
         };
+        /** ProfileBatchItem */
+        ProfileBatchItem: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Topic */
+            topic: string;
+            /** Sub Topic */
+            sub_topic: string;
+            /** Content */
+            content: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /**
+             * Truncated
+             * @constant
+             */
+            truncated?: true;
+        };
+        /** ProfileBatchQueryGroup */
+        ProfileBatchQueryGroup: {
+            /** Key */
+            key: string;
+            /** Topics */
+            topics?: string[] | null;
+            /** Sub Topics */
+            sub_topics?: string[] | null;
+            /** Exclude Ids */
+            exclude_ids?: string[];
+            /**
+             * Limit
+             * @default 10
+             */
+            limit?: number;
+            /**
+             * Max Token Size
+             * @description Per-group token budget. Defaults to floor(8192 / queries.length). Effective total budget across all groups cannot exceed 10000.
+             */
+            max_token_size?: number;
+        };
+        /** ProfileBatchQuery */
+        ProfileBatchQuery: {
+            /** Queries */
+            queries: components["schemas"]["ProfileBatchQueryGroup"][];
+        };
+        /** ProfileBatchResultGroup */
+        ProfileBatchResultGroup: {
+            /** Key */
+            key: string;
+            /** Profiles */
+            profiles: components["schemas"]["ProfileBatchItem"][];
+        };
+        /** ProfileBatchResponse */
+        ProfileBatchResponse: {
+            /** Results */
+            results: components["schemas"]["ProfileBatchResultGroup"][];
+        };
         /** Profiles */
         Profiles: {
             /** Profiles */
@@ -2067,6 +2146,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    queryProfilesBatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProfileBatchQuery"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProfileBatchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestValidationError"];
                 };
             };
         };

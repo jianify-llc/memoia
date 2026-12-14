@@ -69,7 +69,7 @@ export function requiredScope(method: string, path: string): Scope {
   const read =
     ["GET", "HEAD", "OPTIONS"].includes(method) ||
     (method === "POST" &&
-      /\/(context|search|facts\/query|events\/query|profiles\/query)$/.test(
+      /\/(context|search|facts\/query|events\/query|profiles\/query|profiles\/batch)$/.test(
         path,
       ));
   if (read) return "read";

@@ -244,6 +244,143 @@ describe("independent read queries", () => {
     assert.deepEqual(await api.queryFacts(user), { facts: [] });
     assert.equal(attempts, 2);
   });
+
+  it("reads multiple profile groups in a single POST with ordered slim results and read retry semantics", async () => {
+    const calls = [];
+    const batchInput = {
+      queries: [
+        { key: "overviews", topics: ["daily_routine", "career_work"], sub_topics: ["overview"], limit: 24, max_token_size: 6000 },
+        { key: "interaction_preferences", topics: ["interests_hobbies"], sub_topics: ["interaction_preferences"], limit: 10, max_token_size: 2000 },
+      ],
+    };
+    const batchPayload = {
+      results: [
+        {
+          key: "overviews",
+          profiles: [{
+            id: eventId,
+            topic: "daily_routine",
+            sub_topic: "overview",
+            content: "Prefers early morning focused blocks.",
+            updated_at: "2026-10-08T00:00:00Z",
+          }],
+        },
+        { key: "interaction_preferences", profiles: [] },
+      ],
+    };
+    const api = client(async (url, init) => {
+      calls.push({ url, method: init.method, body: JSON.parse(init.body), redirect: init.redirect });
+      if (calls.length === 1) {
+        return json({ detail: { code: "database_unavailable", message: "Unavailable", retryable: true } }, 503);
+      }
+      return json(batchPayload);
+    }, { maxAttempts: 2 });
+    assert.deepEqual(await api.queryProfilesBatch(user, batchInput), batchPayload);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].method, "POST");
+    assert.equal(calls[0].url, `https://memoia.example/api/users/${user}/profiles/batch`);
+    assert.equal(calls[0].redirect, "manual");
+    assert.deepEqual(calls[0].body, batchInput);
+  });
+
+  it("propagates 401, 403, and 422 batch errors without retrying", async () => {
+    for (const [status, code] of [[401, "unauthorized"], [403, "scope_required"], [422, "query_budget_too_small"], [422, "invalid_request"]]) {
+      let calls = 0;
+      const api = client(async () => {
+        calls++;
+        return json({ detail: { code, message: code, retryable: false } }, status);
+      }, { maxAttempts: 3 });
+      await assert.rejects(
+        api.queryProfilesBatch(user, { queries: [{ key: "k", topics: ["daily_routine"] }] }),
+        (error) => error.code === code && error.status === status && error.retryable === false,
+      );
+      assert.equal(calls, 1);
+    }
+  });
+
+  it("validates queryProfilesBatch inputs and slim ordered responses strictly", async () => {
+    const noFetch = client(() => { throw new Error("Must not fetch"); });
+    const manyIds = Array.from({ length: 501 }, (_, i) => `11111111-1111-4111-8111-${String(i).padStart(12, "0")}`);
+    const manyTopics = Array.from({ length: 51 }, (_, i) => `topic_${i}`);
+    const elevenGroups = Array.from({ length: 11 }, (_, i) => ({ key: `g${i}`, topics: ["daily_routine"] }));
+    const invalidInputs = [
+      {},
+      { queries: [] },
+      { queries: elevenGroups },
+      { queries: [{ key: "a", topics: ["daily_routine"] }], extra: true },
+      { queries: [{ key: "", topics: ["daily_routine"] }] },
+      { queries: [{ key: "k".repeat(65), topics: ["daily_routine"] }] },
+      { queries: [{ key: "dup", topics: ["daily_routine"] }, { key: "dup", sub_topics: ["overview"] }] },
+      { queries: [{ key: "no-filter" }] },
+      { queries: [{ key: "both-null", topics: null, sub_topics: null }] },
+      { queries: [{ key: "empty-topics", topics: [] }] },
+      { queries: [{ key: "empty-sub", sub_topics: [] }] },
+      { queries: [{ key: "too-many-topics", topics: manyTopics }] },
+      { queries: [{ key: "empty-topic-item", topics: [""] }] },
+      { queries: [{ key: "long-topic-item", topics: ["x".repeat(257)] }] },
+      { queries: [{ key: "bad-exclude", topics: ["daily_routine"], exclude_ids: ["not-a-uuid"] }] },
+      { queries: [{ key: "too-many-exclude", topics: ["daily_routine"], exclude_ids: manyIds }] },
+      { queries: [{ key: "bad-limit-0", topics: ["daily_routine"], limit: 0 }] },
+      { queries: [{ key: "bad-limit-101", topics: ["daily_routine"], limit: 101 }] },
+      { queries: [{ key: "bad-budget-0", topics: ["daily_routine"], max_token_size: 0 }] },
+      { queries: [{ key: "bad-budget-null", topics: ["daily_routine"], max_token_size: null }] },
+      { queries: [{ key: "over-10000", topics: ["daily_routine"], max_token_size: 10001 }] },
+      { queries: [{ key: "a", topics: ["daily_routine"], max_token_size: 6000 }, { key: "b", sub_topics: ["overview"], max_token_size: 4001 }] },
+      // Default for 2 groups is floor(8192 / 2) = 4096; 6000 + 4096 = 10096 > 10000.
+      { queries: [{ key: "a", topics: ["daily_routine"], max_token_size: 6000 }, { key: "b", sub_topics: ["overview"] }] },
+      { queries: [{ key: "extra-field", topics: ["daily_routine"], query: "coffee" }] },
+    ];
+    for (const bad of invalidInputs) {
+      assert.throws(() => noFetch.queryProfilesBatch(user, bad), (error) => error.code === "INVALID_INPUT", JSON.stringify(bad));
+    }
+
+    // Valid edge cases: default budget sum <= 10000, topics-only with sub_topics: null, sub_topics-only with topics: null.
+    const validInput = {
+      queries: [
+        { key: "a", topics: ["daily_routine"], sub_topics: null, max_token_size: 5904 },
+        { key: "b", topics: null, sub_topics: ["overview"] },
+      ],
+    };
+    const validApi = client(async () => json({ results: [{ key: "a", profiles: [] }, { key: "b", profiles: [] }] }));
+    assert.deepEqual(await validApi.queryProfilesBatch(user, validInput), { results: [{ key: "a", profiles: [] }, { key: "b", profiles: [] }] });
+
+    const validItem = {
+      id: eventId,
+      topic: "daily_routine",
+      sub_topic: "overview",
+      content: "Full body text.",
+      updated_at: "2026-10-08T00:00:00Z",
+    };
+    const truncatedItem = { ...validItem, content: "Full", truncated: true };
+    const truncatedResponse = {
+      results: [{ key: "a", profiles: [validItem, truncatedItem] }, { key: "b", profiles: [] }],
+    };
+    assert.deepEqual(
+      await client(async () => json(truncatedResponse)).queryProfilesBatch(user, validInput),
+      truncatedResponse,
+    );
+
+    const badResponses = [
+      { results: [{ key: "b", profiles: [] }, { key: "a", profiles: [] }] },
+      { results: [{ key: "a", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, truncated: false }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, truncated: null }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, truncated: "true" }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, truncated: 1 }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, content: "", truncated: true }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, fact_ids: [] }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, source_ids: [] }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, created_at: "2026-10-08T00:00:00Z" }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ ...validItem, score: 0 }] }, { key: "b", profiles: [] }] },
+      { results: [{ key: "a", profiles: [{ id: eventId, topic: "daily_routine", sub_topic: "overview", content: "Missing updated_at" }] }, { key: "b", profiles: [] }] },
+    ];
+    for (const bad of badResponses) {
+      await assert.rejects(
+        client(async () => json(bad)).queryProfilesBatch(user, validInput),
+        (error) => error.code === "INVALID_RESPONSE",
+      );
+    }
+  });
 });
 
 describe("fixed Blob flush contract", () => {

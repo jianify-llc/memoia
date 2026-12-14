@@ -31,9 +31,11 @@ export type SearchOptions = RequestOptions & Partial<Omit<SearchInput, "query" |
 export type FactQuery = Partial<RequestBody<paths["/api/users/{user_id}/facts/query"]["post"]>>;
 export type EventQuery = Partial<RequestBody<paths["/api/users/{user_id}/events/query"]["post"]>>;
 export type ProfileQuery = Partial<RequestBody<paths["/api/users/{user_id}/profiles/query"]["post"]>>;
+export type ProfileBatchQuery = RequestBody<paths["/api/users/{user_id}/profiles/batch"]["post"]>;
 export type QueriedFacts = ResponseBody<paths["/api/users/{user_id}/facts/query"]["post"]>;
 export type QueriedEvents = ResponseBody<paths["/api/users/{user_id}/events/query"]["post"]>;
 export type QueriedProfiles = ResponseBody<paths["/api/users/{user_id}/profiles/query"]["post"]>;
+export type ProfileBatchResponse = ResponseBody<paths["/api/users/{user_id}/profiles/batch"]["post"]>;
 export type ProjectIdentity = ResponseBody<paths["/api/project/identity"]["get"]>;
 export type ContextInput = RequestBody<paths["/api/users/{user_id}/context"]["post"]>;
 export type Context = ResponseBody<paths["/api/users/{user_id}/context"]["post"]>;
@@ -91,6 +93,20 @@ const operationValidator: Validator = (value) => {
       ["flush", "fact_flush", "import", "append"].includes(operation.kind ?? "")));
 };
 const operationsValidator: Validator = (value) => validators.validateOperations(value) && (value as Operations).operations.every(operationValidator);
+const profileBatchQueryValidator: Validator = (value) => {
+  if (!validators.validateProfileBatchQuery(value)) return false;
+  const { queries } = value as ProfileBatchQuery;
+  const keys = new Set<string>();
+  const defaultBudget = Math.floor(8192 / queries.length);
+  let totalBudget = 0;
+  for (const group of queries) {
+    if (keys.has(group.key)) return false;
+    keys.add(group.key);
+    if (!(group.topics?.length || group.sub_topics?.length)) return false;
+    totalBudget += group.max_token_size ?? defaultBudget;
+  }
+  return totalBudget <= 10_000;
+};
 
 export type ClientOptions = {
   apiKey: string;
@@ -288,6 +304,22 @@ export class MemoiaClient {
   queryProfiles(userId: string, input: ProfileQuery = {}, options?: RequestOptions): Promise<QueriedProfiles> {
     if (!validators.validateProfileQuery(input)) throw new MemoiaError("INVALID_INPUT", null, false);
     return this.request("POST", `${this.userPath(userId)}/profiles/query`, validators.validateQueriedProfiles, options, input, undefined, true);
+  }
+
+  queryProfilesBatch(userId: string, input: ProfileBatchQuery, options?: RequestOptions): Promise<ProfileBatchResponse> {
+    if (!profileBatchQueryValidator(input)) throw new MemoiaError("INVALID_INPUT", null, false);
+    return this.request(
+      "POST",
+      `${this.userPath(userId)}/profiles/batch`,
+      (value) =>
+        validators.validateProfileBatchResponse(value) &&
+        (value as ProfileBatchResponse).results.length === input.queries.length &&
+        (value as ProfileBatchResponse).results.every((group, index) => group.key === input.queries[index].key),
+      options,
+      input,
+      undefined,
+      true,
+    );
   }
 
   getProjectIdentity(options?: RequestOptions): Promise<ProjectIdentity> {

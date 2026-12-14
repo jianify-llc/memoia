@@ -1,4 +1,4 @@
-import type { BlobImport, ClientOptions, Evidence, Events, FactTime, MemoiaClient, QueriedEvents, Search, UpdateFact, Usage } from "../dist/index.js";
+import type { BlobImport, ClientOptions, Evidence, Events, FactTime, MemoiaClient, ProfileBatchQuery, ProfileBatchResponse, QueriedEvents, Search, UpdateFact, Usage } from "../dist/index.js";
 
 declare const serviceBinding: { fetch: typeof fetch };
 const boundOptions: ClientOptions = { binding: serviceBinding, apiKey: "fixture" };
@@ -65,3 +65,52 @@ queriedEvent.time;
 searchEvent.time;
 // @ts-expect-error Event prose is not the structured FactTime evidence object.
 const invalidStory: Search["events"][number] = { ...searchEvent, event_time: factTime };
+
+const batchQuery: ProfileBatchQuery = {
+  queries: [
+    { key: "overviews", topics: ["daily_routine", "career_work"], sub_topics: ["overview"], limit: 24, max_token_size: 6000 },
+    { key: "interaction_preferences", topics: ["interests_hobbies"], sub_topics: ["interaction_preferences"], limit: 10, max_token_size: 2000 },
+    { key: "topics_only", topics: ["growth_experiences"], sub_topics: null, exclude_ids: [user] },
+    { key: "sub_topics_only", topics: null, sub_topics: ["overview"] },
+  ],
+};
+const batchPromise: Promise<ProfileBatchResponse> = client.queryProfilesBatch(user, batchQuery, { deadline: Date.now() + 5_000 });
+void batchPromise;
+declare const batchResponse: ProfileBatchResponse;
+const batchGroupKey: string = batchResponse.results[0].key;
+const batchItem = batchResponse.results[0].profiles[0];
+const batchItemSummary: { id: string; topic: string; sub_topic: string; content: string; updated_at: string; truncated?: true } = batchItem;
+const batchTruncated: true | undefined = batchItem.truncated;
+const completeBatchItem: ProfileBatchResponse["results"][number]["profiles"][number] = {
+  id: user,
+  topic: "daily_routine",
+  sub_topic: "overview",
+  content: "Complete overview.",
+  updated_at: "2026-10-08T00:00:00Z",
+};
+const truncatedBatchItem: ProfileBatchResponse["results"][number]["profiles"][number] = {
+  ...completeBatchItem,
+  truncated: true,
+};
+// @ts-expect-error Batch profile truncated flag only allows literal true when present, never false.
+const invalidTruncatedFalse: ProfileBatchResponse["results"][number]["profiles"][number] = { ...completeBatchItem, truncated: false };
+// @ts-expect-error Batch profile truncated flag cannot be null.
+const invalidTruncatedNull: ProfileBatchResponse["results"][number]["profiles"][number] = { ...completeBatchItem, truncated: null };
+void batchGroupKey;
+void batchItemSummary;
+void batchTruncated;
+void truncatedBatchItem;
+void invalidTruncatedFalse;
+void invalidTruncatedNull;
+// @ts-expect-error Batch profile items strictly omit fact_ids.
+batchItem.fact_ids;
+// @ts-expect-error Batch profile items strictly omit source_ids.
+batchItem.source_ids;
+// @ts-expect-error Batch profile items strictly omit created_at.
+batchItem.created_at;
+// @ts-expect-error Batch profile items strictly omit score.
+batchItem.score;
+// @ts-expect-error Batch query groups do not accept free-text query.
+client.queryProfilesBatch(user, { queries: [{ key: "bad", topics: ["daily_routine"], query: "coffee" }] });
+// @ts-expect-error Batch query requires queries array.
+client.queryProfilesBatch(user, {});

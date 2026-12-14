@@ -728,6 +728,15 @@ export function createApp(
       ),
     ),
   );
+  app.post("/api/users/:user_id/profiles/batch", async (c) =>
+    c.json(
+      await retrieval.queryProfilesBatch(
+        runtime(c),
+        scope(c),
+        body(c, "ProfileBatchQuery"),
+      ),
+    ),
+  );
   app.post("/api/users/:user_id/search", async (c) =>
     c.json(
       await retrieval.search(

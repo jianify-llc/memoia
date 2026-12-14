@@ -2,7 +2,8 @@ import type { Runtime } from "./runtime";
 import { USAGE_HISTORY_DAYS, type Sql, type UserScope } from "./db";
 import { SourceError } from "./errors";
 import { type SourceObservation, sourceObservations } from "./temporal";
-import { embeddings, countTokens, getConfig as getModelConfig } from "./models";
+import { embeddings, countBudgetTokens, getConfig as getModelConfig } from "./models";
+import { encode as encodePlainTokens, decode as decodePlainTokens } from "gpt-tokenizer/encoding/o200k_base";
 import { parse as parseYaml } from "yaml";
 import { TaskLeaseLost, TaskYield } from "@jianify/legato";
 
@@ -40,7 +41,7 @@ const validIds = (ids: unknown): string[] =>
         .map((id) => id.toLowerCase())
     : [];
 function fits(value: unknown, max: number): boolean {
-  return countTokens(JSON.stringify(value)) <= max;
+  return countBudgetTokens(JSON.stringify(value)) <= max;
 }
 async function complete(
   runtime: Runtime,
@@ -557,6 +558,510 @@ export async function queryEvents(
     return entries;
   });
 }
+export type ProfileBatchQueryGroup = {
+  key: string;
+  topics?: string[] | null;
+  sub_topics?: string[] | null;
+  exclude_ids?: string[];
+  limit?: number;
+  max_token_size?: number;
+};
+export type ProfileBatchQuery = {
+  queries: ProfileBatchQueryGroup[];
+};
+export type ProfileBatchItem = {
+  id: string;
+  topic: string;
+  sub_topic: string;
+  content: string;
+  updated_at: string;
+  truncated?: true;
+};
+export type ProfileBatchResponse = {
+  results: Array<{ key: string; profiles: ProfileBatchItem[] }>;
+};
+
+const plainTextEncodeOptions = { disallowedSpecial: new Set<string>() };
+const graphemeSegmenter = new Intl.Segmenter("und", { granularity: "grapheme" });
+
+function floorGrapheme(segments: Intl.Segments, rawEnd: number, length: number): number {
+  if (rawEnd <= 0) return 0;
+  if (rawEnd >= length) return length;
+  return segments.containing(rawEnd)?.index ?? rawEnd;
+}
+
+function nextGrapheme(segments: Intl.Segments, pos: number, length: number): number {
+  if (pos >= length) return length;
+  const hit = segments.containing(pos);
+  return hit ? hit.index + hit.segment.length : length;
+}
+
+function minValidPrefixEnd(text: string, segments: Intl.Segments): number | null {
+  const firstNonSpace = text.search(/\S/);
+  return firstNonSpace < 0 ? null : nextGrapheme(segments, firstNonSpace, text.length);
+}
+
+function unescapeJsonPrefix(escapedPrefix: string): string {
+  let safe = escapedPrefix;
+  let trailingSlashes = 0;
+  for (let i = safe.length - 1; i >= 0 && safe.charCodeAt(i) === 92; i--) trailingSlashes++;
+  if (trailingSlashes % 2 === 1) safe = safe.slice(0, -1);
+  else {
+    const partialUnicode = /(^|[^\\])(\\\\)*(\\u[0-9a-fA-F]{0,3})$/.exec(safe);
+    if (partialUnicode) safe = safe.slice(0, safe.length - partialUnicode[3].length);
+  }
+  try {
+    return JSON.parse(`"${safe}"`) as string;
+  } catch {
+    return "";
+  }
+}
+
+type EncodedContent = {
+  exact: boolean;
+  rawLen: number;
+  escaped: string;
+  hasEscapes: boolean;
+  ids: number[];
+};
+
+function encodeContentUpTo(
+  text: string,
+  segments: Intl.Segments,
+  cap: number,
+  previous?: EncodedContent,
+): EncodedContent {
+  const tokenTarget = cap + 4;
+  if (previous && (previous.exact || previous.ids.length >= tokenTarget)) return previous;
+  let len = Math.min(text.length, Math.max(512, tokenTarget * 2, previous ? previous.rawLen + 256 : 0));
+  if (len < text.length) {
+    const snapped = floorGrapheme(segments, len, text.length);
+    len = snapped > 0 ? snapped : nextGrapheme(segments, 0, text.length);
+  }
+  while (true) {
+    const rawSlice = len >= text.length ? text : text.slice(0, len);
+    const escaped = JSON.stringify(rawSlice).slice(1, -1);
+    const ids = encodePlainTokens(escaped, plainTextEncodeOptions);
+    const exact = len >= text.length;
+    if (exact || ids.length >= tokenTarget) {
+      return { exact, rawLen: len, escaped, hasEscapes: escaped !== rawSlice, ids };
+    }
+    const scaled = Math.ceil(len * (tokenTarget / Math.max(1, ids.length)) * 1.15);
+    const grown = Math.min(text.length, Math.max(len + 256, Math.min(len * 2, scaled)));
+    const next = floorGrapheme(segments, grown, text.length);
+    len = next > len ? next : text.length;
+  }
+}
+
+function tokenCountToLen(
+  text: string,
+  segments: Intl.Segments,
+  encoded: EncodedContent,
+  k: number,
+  minLen: number,
+  maxLen: number,
+): number {
+  let kk = Math.min(encoded.ids.length, Math.max(0, k));
+  let decoded = "";
+  // Step back at most 3 tokens for split multi-byte UTF-8 sequences (strictly O(1) bounded).
+  for (let back = 0; back < 4 && kk > 0; back++, kk--) {
+    const candidate = decodePlainTokens(encoded.ids.slice(0, kk));
+    if (encoded.escaped.startsWith(candidate)) {
+      decoded = candidate;
+      break;
+    }
+  }
+  const rawLen = encoded.hasEscapes ? unescapeJsonPrefix(decoded).length : decoded.length;
+  const clamped = Math.min(maxLen, rawLen);
+  const snapped = floorGrapheme(segments, clamped, text.length);
+  return Math.max(minLen, snapped);
+}
+
+function fitPrefixByTokens(
+  text: string,
+  segments: Intl.Segments,
+  encoded: EncodedContent,
+  startLen: number,
+  maxLen: number,
+  startTokenCount: number,
+  extraTokens: number,
+  targetGroupTokens: number,
+  evalGroupTokens: (len: number) => number,
+): number {
+  if (startLen >= maxLen) return startLen;
+
+  const evalCache = new Map<number, number>();
+  const measureLen = (len: number): number => {
+    let t = evalCache.get(len);
+    if (t === undefined) {
+      t = evalGroupTokens(len);
+      evalCache.set(len, t);
+    }
+    return t;
+  };
+
+  let bestLen = startLen;
+  let bestTokens = targetGroupTokens - extraTokens;
+  let k = Math.min(encoded.ids.length, Math.max(1, startTokenCount + extraTokens));
+  let kLo = 0;
+  let kHi = encoded.ids.length + 1;
+
+  // Step 1: Jump directly via the cached token sequence, adjusting in a small bounded number of steps.
+  for (let step = 0; step < 6; step++) {
+    const len = tokenCountToLen(text, segments, encoded, k, startLen, maxLen);
+    if (len <= bestLen && k <= kLo) break;
+    const tokens = measureLen(len);
+    if (tokens <= targetGroupTokens) {
+      if (len > bestLen) {
+        bestLen = len;
+        bestTokens = tokens;
+      }
+      kLo = Math.max(kLo, k);
+      const gap = targetGroupTokens - tokens;
+      if (gap <= 0 || k >= encoded.ids.length || len >= maxLen) break;
+      const nextK = Math.min(encoded.ids.length, kHi - 1, k + gap);
+      if (nextK <= k) break;
+      k = nextK;
+    } else {
+      kHi = Math.min(kHi, k);
+      const overshoot = tokens - targetGroupTokens;
+      const nextK = Math.max(kLo, k - overshoot);
+      if (nextK >= k) {
+        if (k - 1 <= kLo) break;
+        k = Math.floor((kLo + k) / 2);
+      } else {
+        k = nextK;
+      }
+    }
+  }
+
+  // Step 2: Bounded token-index binary search only when a real overshoot bracketed [kLo, kHi]
+  // and spare budget still remains (never probe above kLo once exact target is already reached).
+  for (
+    let iter = 0;
+    iter < 6 && kHi <= encoded.ids.length && kLo + 1 < kHi && bestTokens < targetGroupTokens && bestLen < maxLen;
+    iter++
+  ) {
+    const mid = Math.floor((kLo + kHi) / 2);
+    const len = tokenCountToLen(text, segments, encoded, mid, startLen, maxLen);
+    if (len <= bestLen) {
+      kLo = mid;
+      continue;
+    }
+    const tokens = measureLen(len);
+    if (tokens <= targetGroupTokens) {
+      bestLen = len;
+      bestTokens = tokens;
+      kLo = mid;
+    } else {
+      kHi = mid;
+    }
+  }
+
+  // Step 3: Local boundary adjustment (strictly bounded) for BPE merges across the closing JSON quote
+  // (e.g. "information" + " " merging with `"` at the exact same token count) without scanning huge strings.
+  if (bestLen < maxLen) {
+    const nextEnd = nextGrapheme(segments, bestLen, text.length);
+    if (nextEnd > bestLen && nextEnd <= maxLen) {
+      const nextGraphemeText = text.slice(bestLen, nextEnd);
+      if (bestTokens < targetGroupTokens || /^[\s.,;:!?'"()\[\]{}\-_/]$/.test(nextGraphemeText)) {
+        const t = measureLen(nextEnd);
+        if (t <= targetGroupTokens) {
+          bestLen = nextEnd;
+          bestTokens = t;
+        }
+      }
+    }
+    if (bestTokens < targetGroupTokens && kLo + 1 <= encoded.ids.length) {
+      const nextTokLen = tokenCountToLen(text, segments, encoded, kLo + 1, startLen, maxLen);
+      if (nextTokLen > bestLen && measureLen(nextTokLen) <= targetGroupTokens) {
+        bestLen = nextTokLen;
+      }
+    }
+  }
+
+  return bestLen;
+}
+
+function replaceAt<T>(items: T[], index: number, value: T): T[] {
+  const copy = items.slice();
+  copy[index] = value;
+  return copy;
+}
+
+function packBatchGroup(
+  groupKey: string,
+  candidates: ProfileBatchItem[],
+  groupLimit: number,
+  groupBudget: number,
+): ProfileBatchItem[] {
+  if (!candidates.length) return [];
+  const emptyTokens = countBudgetTokens(JSON.stringify({ key: groupKey, profiles: [] }));
+  if (emptyTokens >= groupBudget) return [];
+
+  const segmentsById = new Map<string, Intl.Segments>();
+  const contentById = new Map<string, EncodedContent>();
+  const metaTokensById = new Map<string, number>();
+
+  const getSegments = (item: ProfileBatchItem) => {
+    let seg = segmentsById.get(item.id);
+    if (!seg) {
+      seg = graphemeSegmenter.segment(item.content);
+      segmentsById.set(item.id, seg);
+    }
+    return seg;
+  };
+  const getMetaTokens = (item: ProfileBatchItem) => {
+    let meta = metaTokensById.get(item.id);
+    if (meta === undefined) {
+      meta = countBudgetTokens(JSON.stringify({ ...item, content: "" }));
+      metaTokensById.set(item.id, meta);
+    }
+    return meta;
+  };
+  const getEncodedContent = (item: ProfileBatchItem, cap: number): EncodedContent => {
+    const encoded = encodeContentUpTo(item.content, getSegments(item), cap, contentById.get(item.id));
+    contentById.set(item.id, encoded);
+    return encoded;
+  };
+  const estimateItem = (item: ProfileBatchItem, cap: number) => {
+    const meta = getMetaTokens(item);
+    const encoded = getEncodedContent(item, Math.max(0, cap - meta));
+    return { exact: encoded.exact, tokens: meta + encoded.ids.length };
+  };
+
+  // 1. Fast path: all top min(limit, candidates) fit verbatim without tokenizing huge tails.
+  const top = candidates.slice(0, groupLimit);
+  let fastSum = 0;
+  let fastOk = true;
+  for (const item of top) {
+    const m = estimateItem(item, groupBudget);
+    if (!m.exact || m.tokens > groupBudget) {
+      fastOk = false;
+      break;
+    }
+    fastSum += m.tokens;
+  }
+  if (
+    fastOk &&
+    emptyTokens + fastSum <= groupBudget + top.length * 2 &&
+    fits({ key: groupKey, profiles: top }, groupBudget)
+  )
+    return top;
+
+  // 2. Reserve minimum valid non-whitespace entry per candidate in priority order (up to limit).
+  type ActiveEntry = {
+    candidate: ProfileBatchItem;
+    segments: Intl.Segments;
+    maxTruncLen: number;
+    minTokens: number;
+  };
+  const active: ActiveEntry[] = [];
+  const profiles: ProfileBatchItem[] = [];
+  for (const candidate of candidates) {
+    if (active.length >= groupLimit) break;
+    const segments = getSegments(candidate);
+    const minEnd = minValidPrefixEnd(candidate.content, segments);
+    const maxTruncLen = floorGrapheme(segments, candidate.content.length - 1, candidate.content.length);
+    const canTruncate = minEnd !== null && minEnd <= maxTruncLen;
+    let minEntry: ProfileBatchItem = canTruncate
+      ? { ...candidate, content: candidate.content.slice(0, minEnd), truncated: true }
+      : candidate;
+    if (canTruncate && candidate.content.length <= 64) {
+      if (countBudgetTokens(JSON.stringify(candidate)) <= countBudgetTokens(JSON.stringify(minEntry)))
+        minEntry = candidate;
+    }
+    if (!canTruncate) {
+      const m = estimateItem(candidate, groupBudget);
+      if (!m.exact || m.tokens > groupBudget) continue;
+    }
+    const minTokens = countBudgetTokens(JSON.stringify(minEntry));
+    if (emptyTokens + minTokens > groupBudget + 4) continue;
+    const next = [...profiles, minEntry];
+    if (fits({ key: groupKey, profiles: next }, groupBudget)) {
+      active.push({ candidate, segments, maxTruncLen, minTokens });
+      profiles.push(minEntry);
+    }
+  }
+  if (!active.length) return [];
+
+  // 3. Promote complete items from shortest to longest while keeping original order.
+  let currentGroupTokens = countBudgetTokens(JSON.stringify({ key: groupKey, profiles }));
+  const promotable = active
+    .map((entry, idx) => ({ idx, measured: estimateItem(entry.candidate, groupBudget) }))
+    .filter(({ idx, measured }) => profiles[idx].truncated === true && measured.exact && measured.tokens <= groupBudget)
+    .sort((a, b) => a.measured.tokens - b.measured.tokens || a.idx - b.idx);
+  for (const { idx, measured } of promotable) {
+    if (currentGroupTokens + (measured.tokens - active[idx].minTokens) > groupBudget + 8) continue;
+    const withFull = replaceAt(profiles, idx, active[idx].candidate);
+    const nextTokens = countBudgetTokens(JSON.stringify({ key: groupKey, profiles: withFull }));
+    if (nextTokens <= groupBudget) {
+      profiles[idx] = active[idx].candidate;
+      currentGroupTokens = nextTokens;
+    }
+  }
+
+  // 4. Share remaining budget fairly across still-truncated items via cached token sequences.
+  const truncatedIndices = active
+    .map((_, idx) => idx)
+    .filter((idx) => profiles[idx].truncated === true);
+  for (let pos = 0; pos < truncatedIndices.length; pos++) {
+    const idx = truncatedIndices[pos];
+    const entry = active[idx];
+    const remainingSlots = truncatedIndices.length - pos;
+    const currentTokens = countBudgetTokens(JSON.stringify({ key: groupKey, profiles }));
+    const extra = Math.max(0, groupBudget - currentTokens);
+    const share = Math.floor(extra / remainingSlots) + (extra % remainingSlots > 0 ? 1 : 0);
+    const target = Math.min(groupBudget, currentTokens + share);
+    const startLen = profiles[idx].content.length;
+    const startContentTokens = countBudgetTokens(JSON.stringify(profiles[idx].content).slice(1, -1));
+    const encoded = getEncodedContent(entry.candidate, startContentTokens + share);
+    const bestLen = fitPrefixByTokens(
+      entry.candidate.content,
+      entry.segments,
+      encoded,
+      startLen,
+      entry.maxTruncLen,
+      startContentTokens,
+      share,
+      target,
+      (len) =>
+        countBudgetTokens(
+          JSON.stringify({
+            key: groupKey,
+            profiles: replaceAt(profiles, idx, {
+              ...entry.candidate,
+              content: entry.candidate.content.slice(0, len),
+              truncated: true,
+            }),
+          }),
+        ),
+    );
+    profiles[idx] = {
+      ...entry.candidate,
+      content: entry.candidate.content.slice(0, bestLen),
+      truncated: true,
+    };
+  }
+
+  return profiles;
+}
+export async function queryProfilesBatch(
+  runtime: Runtime,
+  scope: UserScope,
+  input: ProfileBatchQuery,
+): Promise<ProfileBatchResponse> {
+  const queries = input.queries;
+  const defaultBudget = Math.floor(8192 / queries.length);
+  const seenKeys = new Set<string>();
+  let totalBudget = 0;
+  const groups = queries.map((group) => {
+    if (seenKeys.has(group.key))
+      throw new SourceError("invalid_request", "Duplicate batch query key", 422, false);
+    seenKeys.add(group.key);
+    const topics = group.topics == null ? null : [...new Set(group.topics)];
+    const subTopics = group.sub_topics == null ? null : [...new Set(group.sub_topics)];
+    if (!topics?.length && !subTopics?.length)
+      throw new SourceError("invalid_request", "At least one topic or sub_topic filter is required", 422, false);
+    const groupLimit = group.limit ?? 10;
+    const groupBudget = group.max_token_size ?? defaultBudget;
+    totalBudget += groupBudget;
+    const excludeIds = group.exclude_ids?.length
+      ? [...new Set(group.exclude_ids.map((id) => id.toLowerCase()))]
+      : null;
+    return {
+      key: group.key,
+      topics,
+      subTopics,
+      excludeIds,
+      limit: groupLimit,
+      cap: rankingCap(groupLimit),
+      budget: groupBudget,
+    };
+  });
+  if (totalBudget > 10_000)
+    throw new SourceError("invalid_request", "Total batch token budget exceeds 10000", 422, false);
+  for (const group of groups) {
+    if (!fits({ key: group.key, profiles: [] }, group.budget))
+      throw new SourceError(
+        "query_budget_too_small",
+        "Query budget cannot fit an empty result",
+        422,
+        false,
+      );
+  }
+  const values: unknown[] = [...params(scope)];
+  const add = (value: unknown) => {
+    values.push(value);
+    return `$${values.length}`;
+  };
+  const candidateBranches: string[] = [];
+  const groupRows: string[] = [];
+  for (const [idx, group] of groups.entries()) {
+    const capParam = add(group.cap);
+    const topicsParam = add(group.topics);
+    const subTopicsParam = add(group.subTopics);
+    const excludeParam = add(group.excludeIds);
+    const predicates: string[] = [];
+    if (group.topics) predicates.push(`p.attributes->>'topic'=ANY(${topicsParam}::text[])`);
+    if (group.subTopics) predicates.push(`p.attributes->>'sub_topic'=ANY(${subTopicsParam}::text[])`);
+    if (group.excludeIds) predicates.push(`NOT (p.id=ANY(${excludeParam}::uuid[]))`);
+    candidateBranches.push(`(${predicates.join(" AND ")})`);
+    groupRows.push(
+      `(${idx},${capParam}::int,${topicsParam}::text[],${subTopicsParam}::text[],${excludeParam}::uuid[])`,
+    );
+  }
+  const rows = (
+    await runtime.db.query<{
+      idx: number;
+      id: string;
+      topic: string;
+      sub_topic: string;
+      content: string;
+      updated_at: string | Date;
+    }>(
+      `WITH candidates AS MATERIALIZED (
+        SELECT p.id,COALESCE(p.attributes->>'topic','') AS topic,COALESCE(p.attributes->>'sub_topic','') AS sub_topic,p.content,p.updated_at
+        FROM memoia.user_profiles p
+        WHERE p.user_id=$1 AND p.project_id=$2 AND (${candidateBranches.join(" OR ")})
+      ), groups AS (
+        SELECT * FROM (VALUES ${groupRows.join(",")}) AS g(idx,cap,topics,sub_topics,exclude_ids)
+      ), ranked AS (
+        SELECT g.idx,c.id,c.topic,c.sub_topic,c.content,c.updated_at,ROW_NUMBER() OVER (PARTITION BY g.idx ORDER BY c.updated_at DESC,c.id ASC) AS rn,g.cap
+        FROM groups g JOIN candidates c
+          ON (g.topics IS NULL OR c.topic=ANY(g.topics))
+         AND (g.sub_topics IS NULL OR c.sub_topic=ANY(g.sub_topics))
+         AND (g.exclude_ids IS NULL OR NOT (c.id=ANY(g.exclude_ids)))
+      )
+      SELECT idx,id,topic,sub_topic,content,updated_at
+      FROM ranked
+      WHERE rn<=cap
+      ORDER BY idx ASC,updated_at DESC,id ASC`,
+      values,
+    )
+  ).rows;
+  const byGroup: ProfileBatchItem[][] = groups.map(() => []);
+  for (const row of rows) {
+    const bucket = byGroup[Number(row.idx)];
+    if (!bucket) continue;
+    bucket.push({
+      id: row.id,
+      topic: row.topic,
+      sub_topic: row.sub_topic,
+      content: row.content,
+      updated_at:
+        row.updated_at instanceof Date
+          ? row.updated_at.toISOString()
+          : String(row.updated_at),
+    });
+  }
+  return {
+    results: groups.map((group, idx) => ({
+      key: group.key,
+      profiles: packBatchGroup(group.key, byGroup[idx], group.limit, group.budget),
+    })),
+  };
+}
 export async function queryProfiles(
   runtime: Runtime,
   scope: UserScope,
@@ -797,7 +1302,7 @@ export async function search(
   let eventTokens = 0;
   for (const candidate of associated) {
     const list = bundle[candidate.kind as "events" | "profiles"];
-    const size = countTokens(JSON.stringify(candidate.value));
+    const size = countBudgetTokens(JSON.stringify(candidate.value));
     if (
       list.length >= count ||
       (candidate.kind === "events" &&
@@ -945,7 +1450,7 @@ export async function context(
   const entries: string[] = [];
   for (const item of candidates) {
     const next = [...entries, item.entry].join("\n\n");
-    if (item.entry && countTokens(next) <= (input.max_token_size ?? 8192))
+    if (item.entry && countBudgetTokens(next) <= (input.max_token_size ?? 8192))
       entries.push(item.entry);
   }
   return { context: entries.join("\n\n"), entries };

@@ -2,9 +2,11 @@
 export function validateFactQuery(value: unknown): boolean;
 export function validateEventQuery(value: unknown): boolean;
 export function validateProfileQuery(value: unknown): boolean;
+export function validateProfileBatchQuery(value: unknown): boolean;
 export function validateQueriedFacts(value: unknown): boolean;
 export function validateQueriedEvents(value: unknown): boolean;
 export function validateQueriedProfiles(value: unknown): boolean;
+export function validateProfileBatchResponse(value: unknown): boolean;
 export function validateProjectIdentity(value: unknown): boolean;
 export function validateSearchInput(value: unknown): boolean;
 export function validateContextInput(value: unknown): boolean;

@@ -22,6 +22,31 @@ const complete = (externalId) => ({
   error: null,
 });
 const searchResult = { facts: [], events: [], profiles: [] };
+const batchProfilesResult = {
+  results: [
+    {
+      key: "overviews",
+      profiles: [
+        {
+          id: "44444444-4444-4444-8444-444444444444",
+          topic: "daily_routine",
+          sub_topic: "overview",
+          content: "Complete overview.",
+          updated_at: "2026-10-08T00:00:00Z",
+        },
+        {
+          id: "55555555-5555-4555-8555-555555555555",
+          topic: "career_work",
+          sub_topic: "overview",
+          content: "Truncated prefix",
+          updated_at: "2026-10-07T00:00:00Z",
+          truncated: true,
+        },
+      ],
+    },
+    { key: "interaction_preferences", profiles: [] },
+  ],
+};
 const json = (value, status = 200) => new RuntimeResponse(JSON.stringify(value), {
   status,
   headers: { "Content-Type": "application/json" },
@@ -60,6 +85,13 @@ export default {
             max_token_size: 1500, exclude_fact_ids: [${JSON.stringify(userId)}],
             exclude_event_ids: [${JSON.stringify(userId)}], exclude_profile_ids: [${JSON.stringify(userId)}],
             exclude_profile_topics: ["basic_info"],
+          })
+        : action === "profiles-batch"
+        ? await client.queryProfilesBatch(${JSON.stringify(userId)}, {
+            queries: [
+              { key: "overviews", topics: ["probe:" + marker], sub_topics: ["overview"], limit: 24, max_token_size: 6000 },
+              { key: "interaction_preferences", topics: ["interests_hobbies"], sub_topics: ["interaction_preferences"], limit: 10, max_token_size: 2000 },
+            ],
           })
         : action === "forget"
         ? await client.forgetUser(${JSON.stringify(forgetUsers)}[marker])
@@ -102,7 +134,7 @@ export default {
       const input = body ? JSON.parse(body) : null;
       const pathId = decodeURIComponent(url.pathname.split("/").at(-1));
       const marker = input
-        ? (input.source_id ?? input.query).slice("probe:".length)
+        ? (input.source_id ?? input.query ?? input.queries?.[0]?.topics?.[0]).slice("probe:".length)
         : url.searchParams.get("idempotency_key") ?? forgetMarkers[pathId] ?? pathId;
       calls.push({
         marker, origin: url.origin, method: request.method,
@@ -130,6 +162,7 @@ export default {
       }
       if (request.method === "DELETE") return json({ user_id: pathId, forgotten: true });
       if (url.pathname.endsWith("/search")) return json(searchResult);
+      if (url.pathname.endsWith("/profiles/batch")) return json(batchProfilesResult);
       return json(complete(input.source_id));
     },
   }));
@@ -167,6 +200,23 @@ describe("Memoia SDK in the real workerd runtime", { concurrency: false }, () =>
       assert.equal(call.method, "POST");
       assert.deepEqual(JSON.parse(call.body), { query: `probe:${marker}`, limit: 5, max_token_size: 1500,
         exclude_fact_ids: [userId], exclude_event_ids: [userId], exclude_profile_ids: [userId], exclude_profile_topics: ["basic_info"] });
+      assert.equal(call.authorization, `Bearer ${apiKey}`);
+      assertOriginOnly();
+    });
+    it(`uses ${mode} fetch for single-request queryProfilesBatch`, async () => {
+      const marker = `normal-${mode}-profiles-batch`;
+      const result = await probe(marker, "profiles-batch", mode);
+      assert.deepEqual(result, { ok: true, value: batchProfilesResult });
+      const [call] = received(marker);
+      assert.equal(received(marker).length, 1);
+      assert.equal(call.path, `/api/users/${userId}/profiles/batch`);
+      assert.equal(call.method, "POST");
+      assert.deepEqual(JSON.parse(call.body), {
+        queries: [
+          { key: "overviews", topics: [`probe:${marker}`], sub_topics: ["overview"], limit: 24, max_token_size: 6000 },
+          { key: "interaction_preferences", topics: ["interests_hobbies"], sub_topics: ["interaction_preferences"], limit: 10, max_token_size: 2000 },
+        ],
+      });
       assert.equal(call.authorization, `Bearer ${apiKey}`);
       assertOriginOnly();
     });

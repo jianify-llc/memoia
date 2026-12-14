@@ -123,7 +123,14 @@ Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和�
 
 一级与二级采用两层约定：每个有事实支撑的一级维度至多维护一条保留子主题 `sub_topic="overview"`（中英文共用英文标识），作为该维度的紧凑常驻概览（通常 2–4 句，约 300–600 字节 UTF-8），只提炼核心背景、稳定模式与有据推断，并只关联支撑总览的核心 `fact_ids`；信息尚零散时直接写入 `overview`，不硬拆成重复的一级与二级。具体人物或群体、持续兴趣、细分习惯或计划等细节在同 `topic` 下按自由 `sub_topic` 展开，供下游按需检索。与助手相处的偏好统一挂在 `topic="interests_hobbies"`、`sub_topic="interaction_preferences"`（中英文共用英文标识），记录偏好的沟通风格、称呼、边界与对助手回应的满意点及雷区，排除仅限当次任务的临时指令和无依据猜测。`current_situation` 记录当前阶段持续面对的状态、压力源与约束，随变化更新或转入历史；单次具体经历仍留 Event。本人姓名、籍贯、母语等基础身份归入 `growth_experiences`，长期忌口与过敏归入 `daily_routine`，现居状态归入 `current_situation`。Loop 根据相关 Fact 增删和证据变化更新，优先查重并修改已有条目；明确更正也是新增历史陈述，不回写旧 Fact。所有画像均直接关联有效 Fact，不互相作为证据，也不为每次聊天重新生成全部概况。偏好是参考资料，调用方的显式设置与当前要求优先。
 
-下游聊天（如 Luvel）的首屏常驻读取契约：分别调用既有 `queryProfiles` 拉取 `{ sub_topic: "overview" }`（一次获取全部已有一级维度概览）与 `{ topic: "interests_hobbies", sub_topic: "interaction_preferences" }`（保障助手互动偏好常驻不被稀释），query 省略或为 null（不用空字符串），在共享总预算内选择完整条目；其它二级明细按需通过 `queryProfiles({ topic })` 或 `search` 检索。检索去重须通过 `exclude_profile_ids` 排除已加载的一级概览和互动偏好 ID，不再用 `exclude_profile_topics` 整类屏蔽，避免误伤未加载的二级明细。没有条目就返回空，不拼接或回填旧分类。不新增 API、SDK 方法、模型调用或调度器。
+Luvel 首次加载或重建聊天背景时调用一次 [`queryProfilesBatch`](#画像批量精确读取)。调用方指定两组，服务端不内置 Luvel 的分类。
+
+| key | topics | sub_topics | limit | max_token_size |
+| --- | --- | --- | ---: | ---: |
+| `overviews` | 上述 12 个一级标识 | `["overview"]` | 24 | 6000 |
+| `interaction_preferences` | `["interests_hobbies"]` | `["interaction_preferences"]` | 10 | 2000 |
+
+一组缺失时仍使用另一组，不拿旧分类或其他明细补位。后续按需查同维度明细时，只排除实际放入背景的条目 ID。`queryProfiles` 用 `exclude_ids`，混合 `search` 用 `exclude_profile_ids`。整次普通故障时 Luvel 跳过画像继续聊天，不退回多路请求。授权限制照常生效。
 
 只替换系统默认模板，保留项目 overwrite/additional 配置；不修改已存的自定义目录，不建立旧默认映射或迁移／重建工具。修改模板不意味着历史画像被重新整理。维护新链首条 Developer 消息依次设置公共分隔块 `---` 与稳定项目配置 `<project_context>`（`profile_topics`、`event_tag_definitions`、`language`）两处 `12h` 显式缓存断点，跨用户与跨自然日共享；按次／按天变化的 `reference_time` 与 Fact 变更留在后续 User 消息 `<maintenance_batch>` 走默认 `30m` 隐式缓存。Test 旧画像清理需独立定界和授权，且须等新 API/Worker 发布、排除旧在途写入后执行；不隐式清理 Fact/Event/Source/聊天或画像历史。
 
@@ -164,6 +171,7 @@ Fact 人工编辑、删除或时间证据变化时同步清理相关历史画像
 - DELETE users/{uid}/sources/messages/by-id?source_id=…：删除消息贡献；DELETE events/{id} 与 DELETE users/{uid} 独立。
 - POST users/{uid}/events 用 `EventInput` 新建独立 Event，正文必填，返回 201 和 ID。PATCH users/{uid}/events/{event_id} 用 `EventPatch` 提交至少一项改动，返回 204。省略字段保留当前值，可选字段传 `null` 清除，提交正文时必须为非空文本。两者都需要 write scope。新建 Event 可独立查询，未关联 Fact 时不会被 Fact-first 检索召回。编辑保留原 Fact 支撑和影响范围，支撑变化仍由统一维护处理。索引根据合并后的正文计算，提交检查 Event 版本，遇到 `write_conflict` 先读当前记录。人工写入无需生成 Blob 或排队。
 - GET users/{uid}/events/{event_id} 和 GET users/{uid}/profiles/{profile_id} 按 ID 返回一条完整记录，使用 read scope。条目不存在或不属于当前项目和用户时返回 404。单条读取沿用列表的返回结构与证据过滤。
+- POST users/{uid}/profiles/batch 按组精确读取精简画像，使用 read scope。见[画像批量精确读取](#画像批量精确读取)。
 - PUT users/{uid}/facts/{fact_id}、DELETE users/{uid}/facts/{fact_id}：write scope；稳定 idempotency_key、expected_revision 和人工 reason，成功后返回 kind=correct 的完成 Operation。编辑提交完整 content/subject/reporter/certainty/support_groups/fact_time，证据遵循上文的原 Blob 支持组约束；原文已清除，身份和结构校验不能证明编辑内容语义为真。版本冲突先读当前 Fact，再确认修改。
 - POST search、POST context：私密查询留在 JSON body，使用 read scope。
 
@@ -182,6 +190,21 @@ Luvel 用固定 Fact 回执确认批次/删除，不等待 Event ID；派生失�
 SDK 的写请求只发送一次。HTTP 5xx、超时或响应丢失时，持有 Operation 或幂等键的调用方先查原回执。`retryable=true` 的 `write_conflict`／`lease_lost` 表示明确未提交，后续恢复由调用方决定。安全读可有限退避，幂等键由调用方持有。每次请求按项目、scope、到期和撤销状态核验凭据。
 
 凭据管理的明文只随成功响应返回。创建 API Key 时用本次操作可识别的名称，响应丢失后由仍有效的管理员凭据查 `GET /api/projects/{project_id}/keys`，核对并撤销已创建但未收到明文的 Key。项目 Token 轮换提交时原值立即失效。轮换前准备可独立使用的根凭据或项目管理员 Key，响应丢失时通过它恢复管理访问。
+
+### 画像批量精确读取
+
+SDK 0.13.0 的 `queryProfilesBatch(userId, input, options)` 通过 `POST /api/users/{user_id}/profiles/batch` 一次读取多组画像，沿用只读请求的超时与重试规则。只读取当前项目、当前用户按原画像查询规则可见的记录。合并筛选有界候选，不按组重复查表，不加载仅用于展示的证据，不调用模型，也无需新增事务、锁或迁移。
+
+- 请求体 `{queries: [...]}` 包含 1–10 组。每组必填请求内唯一的 `key`（1–64 字符）。`topics` 和 `sub_topics` 可省略或为 null，至少一个为非空数组。每个数组 1–50 个字符串，每个字符串 1–256 字符。字段内任一值精确命中即可，两个字段同时指定时须同时命中。可用 `exclude_ids` 排除最多 500 个 UUID。
+- 每组 `limit` 为 1–100，默认 10。`max_token_size` 为 1–10000，省略时取 8192 除以组数向下取整。补齐默认值后各组预算合计最多 10000。多余字段、重复键、无筛选条件或总预算超限返回 422 `invalid_request`。任一预算容不下该组空结果时，在读取画像前返回 422 `query_budget_too_small`。
+- 成功返回 `{results: [{key, profiles}]}`，组序与输入一致。无命中或用户没有画像时仍保留该组，`profiles` 为空数组。各组独立匹配，同一记录可命中多组。组内按 `updated_at DESC, id ASC` 排序。完整条目只含 `id`、`topic`、`sub_topic`、`content`、`updated_at`。只有截断条目额外返回 `truncated: true`，`content` 是原文的非空前缀，不追加省略号或说明。
+- 按 ID 查画像详情和来源编号用 `getProfile(userId, id)`。需要当前有效的事实编号时，用 `queryProfiles(userId, { ids: [id] })` 读取 `fact_ids`，再按需查询事实。后者沿用原查询的整条预算限制。
+- 每组独立选取候选，候选数上限为 `limit` 的 5 倍，最低 50，最高 500。按实际返回的 `{key, profiles}` JSON 计算 token，含元数据、转义和截断标记。每组不得超出条数或 token 上限。未授权、越权及数据库不可用分别沿用 401、403 和可重试的 503，不能伪装成空结果。
+- 在排序和条数限制内，预算够时全部返回原文。预算紧张时先为各条保留最小有效片段，再优先补全短条目，剩余空间分给仍需截断的长条目。输出仍按原排序。前缀须保留完整 Unicode 字素，不能只含空白。若连必要字段、标记和最小有效片段都放不下，才省略该条，继续考虑后续候选。截断仅作用于批读响应，不改变原始画像、`queryProfiles`、`search` 或其他接口。
+
+每个维度至多一条短概览是维护提示词的要求，数据库没有对应的唯一约束或 600 字节硬上限。重复概览可能占用条数。读取时不合并、不改写，子主题大小写和空格也须精确匹配。
+
+离线验收用上述 Luvel 参数。在 12 个维度各有一条约 600 字节的概览、另有较早的约 1 KiB 互动偏好和同维度明细时，一次请求应原样取回全部 12 条概览与偏好，均无截断标记。增加有效证据编号不应挤掉条目。将首条换成超长正文时，首条应保留带标记的原文前缀，其余正常概览和偏好仍完整，顺序不变。按 ID 仍能读到原文。未请求的明细不能混入结果，后续用原查询排除已加载 ID 仍能查到。无需界面验收，真实数据库与跨服务联调另行验证。
 
 ## 迁移、发布与验证
 

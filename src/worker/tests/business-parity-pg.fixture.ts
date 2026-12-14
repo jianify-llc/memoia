@@ -7,6 +7,7 @@ import {
   queryFacts,
   queryEvents,
   queryProfiles,
+  queryProfilesBatch,
   search,
   context,
 } from "../src/retrieval";
@@ -112,6 +113,73 @@ try {
         [],
         `${kind}: exclusion must not return other scopes`,
       );
+    }
+  });
+  await test("real PostgreSQL queryProfilesBatch executes combined exact filters, overlapping groups, exclusions, and isolation", async () => {
+    const prefId = randomUUID(),
+      detailId = randomUUID();
+    await db.query(
+      `INSERT INTO memoia.user_profiles(id,user_id,project_id,content,attributes,updated_at) VALUES
+        ($1,$3,$4,'prefers concise answers',$5::jsonb,now() - interval '1 day'),
+        ($2,$3,$4,'indoor bouldering',$6::jsonb,now() + interval '1 second')`,
+      [
+        prefId,
+        detailId,
+        userId,
+        projectId,
+        JSON.stringify({ topic: "interests_hobbies", sub_topic: "interaction_preferences" }),
+        JSON.stringify({ topic: "hobby", sub_topic: "indoor" }),
+      ],
+    );
+    try {
+      const batch = await queryProfilesBatch(runtime, scope, {
+        queries: [
+          {
+            key: "combined",
+            topics: ["hobby", "interests_hobbies"],
+            sub_topics: ["outdoor", "interaction_preferences"],
+          },
+          {
+            key: "overlap_excluded",
+            topics: ["hobby"],
+            exclude_ids: [own.profile.toUpperCase()],
+          },
+          { key: "overlap_all", topics: ["hobby"] },
+          { key: "empty", sub_topics: ["nonexistent"] },
+        ],
+      });
+      assert.deepEqual(
+        batch.results.map((g) => g.key),
+        ["combined", "overlap_excluded", "overlap_all", "empty"],
+      );
+      assert.deepEqual(
+        batch.results[0].profiles.map((p) => p.id),
+        [own.profile, prefId],
+      );
+      assert.deepEqual(
+        batch.results[1].profiles.map((p) => p.id),
+        [detailId],
+      );
+      assert.deepEqual(
+        batch.results[2].profiles.map((p) => p.id),
+        [detailId, own.profile],
+      );
+      assert.deepEqual(batch.results[3].profiles, []);
+      for (const group of batch.results) {
+        for (const item of group.profiles) {
+          assert.deepEqual(Object.keys(item).sort(), [
+            "content",
+            "id",
+            "sub_topic",
+            "topic",
+            "updated_at",
+          ]);
+        }
+      }
+    } finally {
+      await db.query("DELETE FROM memoia.user_profiles WHERE id = ANY($1::uuid[])", [
+        [prefId, detailId],
+      ]);
     }
   });
   await test("search and context default budgets retain a complete entry above the old limits", async () => {
