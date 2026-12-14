@@ -44,15 +44,18 @@ Memoia 使用 TypeScript Worker。普通 push 不触发发布；Test 仅在明�
 
 ## 本地验证和推送
 
-安装 Node、pnpm 10.12.4、Docker 和 PostgreSQL 客户端工具，分别在 `src/worker`、`sdks/typescript` 和 `src/mcp` 执行 `pnpm install --frozen-lockfile`。`pg_dump` 和 `pg_restore` 必须在 PATH 中，或通过 `MEMOIA_TEST_PG_TOOLS` 指定它们所在目录。完整验证：
+分别在 `src/worker`、`sdks/typescript` 和 `src/mcp` 安装 Node 22 与 pnpm 10.12.4 的冻结依赖（`pnpm install --frozen-lockfile`）。常规无容器验证与默认 Test 推送不依赖 Docker、PostgreSQL 客户端工具或真实数据库：
 
 ```sh
-src/worker/node_modules/.bin/tsx scripts/verify.ts full
+src/worker/node_modules/.bin/tsx scripts/verify.ts offline
 src/worker/node_modules/.bin/tsx scripts/test-push.ts install
 src/worker/node_modules/.bin/tsx scripts/test-push.ts push
 ```
 
-完整验证启动本批独立 pgvector PostgreSQL 和 Redis，初始化测试数据库，运行 Worker、SDK 和 MCP 的测试、类型检查及构建；依赖或数据库不可用即失败。结果不是线上部署或真实模型验收。推送要求干净工作区、远端 Test 为候选祖先；检查成功且候选不变后才推送。hook 检查目标 SHA 与基线，直接推送 Test 被拒绝。无需上传平台、数据库或模型凭据。取消与失败时清理本批容器。
+- **常规无容器模式（`scripts/verify.ts offline` / `pnpm verify:offline` / 默认 `scripts/test-push.ts push`）**：运行工具脚本类型检查与测试、Worker 类型检查/离线测试/构建、SDK 校验与测试以及 MCP 检查与测试；隔离并剥离全部数据库/Redis 环境变量，跳过真实 PostgreSQL/Redis 集成测试（输出明确标明未跑实库，不等价于实库通过）。
+- **显式完整实库模式（`scripts/verify.ts full` / `pnpm verify` / `scripts/test-push.ts push --full`）**：用于特别重大回归或敏感数据迁移等经负责人判断需要实库验收的场景，启动 Docker 前须明确授权。需要 Docker 及 `pg_dump`/`pg_restore`（位于 PATH 或由 `MEMOIA_TEST_PG_TOOLS` 指定），启动本批独立 pgvector PostgreSQL 和 Redis、初始化测试库并运行全部集成测试；依赖或数据库不可用即失败，取消与失败时仅清理本批已启动容器。
+
+上述检查结果均不是线上部署或真实模型验收。推送要求已安装 `.githooks`、干净工作区且远端 Test 为候选祖先；检查通过且候选未变后，才携同轮校验凭证（区分 `offline`/`full`）执行推送。hook 校验目标 SHA、远端基线与同轮凭证，直接推送 Test 或非快进推送会被拒绝。无需上传平台、数据库或模型凭据。Online 仍由 `.github/workflows/deploy-online.yml` 在云端执行 `scripts/verify.ts full`。
 
 ## 资源与发布
 

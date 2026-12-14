@@ -6,6 +6,7 @@
   "packageManager": "pnpm@10.12.4",
   "scripts": {
     "verify": "src/worker/node_modules/.bin/tsx scripts/verify.ts full",
+    "verify:offline": "src/worker/node_modules/.bin/tsx scripts/verify.ts offline",
     "check:tools": "src/worker/node_modules/.bin/tsc --noEmit -p scripts/tsconfig.json"
   }
 }
