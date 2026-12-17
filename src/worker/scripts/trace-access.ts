@@ -52,9 +52,20 @@ export async function traceAccess(db: pg.Client, create: boolean, env: NodeJS.Pr
   ] : [];
   if (JSON.stringify(policies) !== JSON.stringify(expected)) throw new Error("Trace table policies differ from expected");
   const roles = (await db.query(`SELECT rolname FROM pg_roles WHERE rolcanlogin AND NOT rolsuper AND rolname<>$1`, [owner.owner])).rows;
+  const roleSetSupported = runtime
+    ? Number((await db.query("SHOW server_version_num")).rows[0].server_version_num) >= 160000
+    : false;
   for (const { rolname } of roles) {
-    if (runtime && rolname !== runtime && (await db.query("SELECT pg_has_role($1,$2,'MEMBER') AS member", [rolname, runtime])).rows[0].member)
-      throw new Error("Another login can assume the trace runtime role");
+    if (runtime && rolname !== runtime && (await db.query("SELECT pg_has_role($1,$2,'MEMBER') AS member", [rolname, runtime])).rows[0].member) {
+      // A login may SET to an intermediate role that inherits the runtime role.
+      // MEMBER is the conservative fallback on PostgreSQL 15, which lacks SET.
+      const usable = !roleSetSupported || (await db.query(`SELECT EXISTS (
+        SELECT 1 FROM pg_roles intermediate
+        WHERE pg_has_role($1,intermediate.rolname,'SET')
+          AND pg_has_role(intermediate.rolname,$2,'USAGE')
+      ) AS usable`, [rolname, runtime])).rows[0].usable;
+      if (usable) throw new Error("Another login can assume the trace runtime role");
+    }
     const effective = (await db.query(`SELECT ${privileges.map((_, i) => `has_table_privilege($1,$2,$${i+3}) AS p${i}`).join(',')}`,
       [rolname, table, ...privileges])).rows[0];
     const allowed = rolname === runtime ? new Set(["SELECT","INSERT","DELETE"]) : new Set<string>();
