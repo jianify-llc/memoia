@@ -8,6 +8,7 @@ await build({
     "node-api": "src/node-api.ts",
     "node-worker": "src/node-worker.ts",
     "scripts/migrate": "scripts/migrate.ts",
+    "scripts/trace-timeline": "scripts/trace-timeline.ts",
   },
   outdir,
   bundle: true,

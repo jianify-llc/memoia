@@ -136,7 +136,10 @@ test("Node adapter serves the shared API with the same correlation and error log
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("X-Request-Id"), "node:123");
     assert.deepEqual(await response.json(), { project_id: "__root__" });
-    assert.equal(logs.length, 0);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].level, "info");
+    assert.equal(JSON.parse(logs[0].raw).event, "http_request_complete");
+    logs.length = 0;
     const failed = await fetch(`${base}/api/users?search=node-query-canary`, { headers });
     assert.equal(failed.status, 500);
     assert.equal(failed.headers.get("X-Request-Id"), "node:123");
@@ -144,13 +147,16 @@ test("Node adapter serves the shared API with the same correlation and error log
     assert.equal(logs.length, 1);
     assert.equal(logs[0]?.level, "error");
     assert.doesNotMatch(logs[0]!.raw, /canary|test-token/);
-    const { duration_ms: duration, ...event } = JSON.parse(logs[0]!.raw);
+    const { duration_ms: duration, app_trace_id: trace, app_span_id: span, app_trace_flags: flags, occurred_at_ms: observedAt, ...event } = JSON.parse(logs[0]!.raw);
     assert.ok(Number.isInteger(duration) && duration >= 0);
+    assert.match(trace, /^[0-9a-f]{32}$/);
+    assert.match(span, /^[0-9a-f]{16}$/);
+    assert.equal(flags, "00");
+    assert.equal(typeof observedAt, "number");
     assert.deepEqual(event, {
       event: "http_request_error", request_id: "node:123", trace_id: null, span_id: null,
       method: "GET", route: "/api/users", http_status: 500, outcome: "http_error", error_code: "internal_error",
-      error_name: "DatabaseError", sqlstate: "XX000", project_id: "__root__",
-      has_search: true, order_by: "updated_at", order_desc: true,
+      error_name: "DatabaseError", sqlstate: "XX000",
     });
   } finally {
     assert.equal(await api.stop(1000), true);

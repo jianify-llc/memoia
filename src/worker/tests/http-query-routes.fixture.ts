@@ -242,7 +242,9 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
   assert.equal(health.status, 200);
   assert.match(String(health.headers.get("X-Request-Id")), serverId);
   assert.equal(spans.length, beforeProbe);
-  assert.equal(logs.length, 0);
+  assert.equal(logs.length, 5);
+  assert.ok(logs.every(({ level, raw }) => level === "info" && JSON.parse(raw).event === "http_request_complete"));
+  logs.length = 0;
   const head = await request("/api/project/identity", projectToken, upstreamId, "HEAD");
   assert.equal(head.response.status, 200);
   assert.equal(head.attrs.method, "HEAD");
@@ -299,11 +301,15 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
   assert.equal(search.attrs["memoia.request_id"], upstreamId);
   assert.equal(logs.length, 1);
   assert.equal(logs[0]?.level, "error");
-  assert.deepEqual({ ...JSON.parse(logs[0]!.raw), duration_ms: 0 }, {
+  const { app_trace_id: requestTrace, app_span_id: requestSpan, app_trace_flags: flags, occurred_at_ms: observedAt, ...errorLog } = JSON.parse(logs[0]!.raw);
+  assert.match(requestTrace, /^[0-9a-f]{32}$/);
+  assert.match(requestSpan, /^[0-9a-f]{16}$/);
+  assert.equal(flags, "00");
+  assert.equal(typeof observedAt, "number");
+  assert.deepEqual({ ...errorLog, duration_ms: 0 }, {
     event: "http_request_error", request_id: upstreamId, trace_id: traceId, span_id: spanId,
     method: "GET", route: "/api/users", http_status: 500, outcome: "http_error", error_code: "internal_error",
-    error_name: "DatabaseError", sqlstate: "XX123", duration_ms: 0, project_id: "project_slug",
-    limit: 7, offset: 0, has_search: true, order_by: "event_count", order_desc: false,
+    error_name: "DatabaseError", sqlstate: "XX123", duration_ms: 0,
   });
   for (const [path, key, route] of [
     [`${userPath}/operations/by-key?idempotency_key=key-canary`, "has_idempotency_key", "/api/users/:user_id/operations/by-key"],
@@ -313,26 +319,26 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
   ] as const) {
     const { response, attrs } = await request(path, projectToken);
     assert.equal(response.status, 500);
-    assert.equal(attrs[key], true);
+    assert.equal(attrs[key], undefined);
     assert.equal(attrs["http.route"], route);
     const log = JSON.parse(logs.at(-1)!.raw);
-    assert.equal(log[key], true);
+    assert.equal(log[key], undefined);
     if (key === "has_source_id") {
-      assert.equal(attrs.message_offset, 3);
-      assert.equal(attrs.blob_offset, 0);
-      assert.equal(attrs.evidence_offset, 2);
+      assert.equal(attrs.message_offset, undefined);
+      assert.equal(attrs.blob_offset, undefined);
+      assert.equal(attrs.evidence_offset, undefined);
     }
     if (key === "has_cursor") {
-      assert.equal(log.date, "2026-01-01");
-      assert.equal(log.query_user_id, user);
+      assert.equal(log.date, undefined);
+      assert.equal(log.query_user_id, undefined);
       assert.equal(log.cursor, undefined);
     }
   }
   const op = await request(`${userPath}/operations/${append}`, projectToken);
   assert.equal(op.attrs["memoia.operation_id"], append);
-  assert.equal(op.attrs["memoia.user_id"], user);
+  assert.equal(op.attrs["memoia.user_id"], undefined);
   const blob = await request(`${userPath}/blobs/detail/by-id?blob_id=${append}`, projectToken);
-  assert.equal(blob.attrs.blob_id, append);
+  assert.equal(blob.attrs.blob_id, undefined);
   assert.equal(blob.attrs.has_blob_id, undefined);
   const legacy = await request(`${userPath}/operations/by-key/legacy-path-canary`, projectToken);
   assert.equal(legacy.attrs["http.route"], "/api/users/:user_id/operations/by-key/:key");
@@ -395,9 +401,12 @@ test("Worker Queue logs an error immediately before retry and skips forgotten AC
   const wakeup = { kind: "user", user_id: user, project_id: "project_slug" };
   await run(wakeup, 3);
   assert.deepEqual(seen.splice(0), ["error", "retry"]);
-  assert.deepEqual(JSON.parse(errors[0]!), {
-    event: "queue_message_retry", outcome: "retry", kind: "user", attempt: 3,
-    project_id: "project_slug", user_id: user, operation_id: null, error_code: "internal_error",
+  const { app_trace_id: queueTrace, app_span_id: queueSpan, ...queueLog } = JSON.parse(errors[0]!);
+  assert.match(queueTrace, /^[0-9a-f]{32}$/);
+  assert.match(queueSpan, /^[0-9a-f]{16}$/);
+  assert.deepEqual(queueLog, {
+    event: "queue_message_retry", source_status: "unavailable", outcome: "retry", kind: "user", attempt: 3,
+    operation_id: null, error_code: "internal_error",
     sqlstate: "40001", trace_id: traceId, span_id: spanId,
   });
   failure = new SourceError("database_unavailable", "queue-source-canary", 503);

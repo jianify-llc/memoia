@@ -11,7 +11,9 @@ import {
 } from "./db.js";
 import { SourceError } from "./errors.js";
 import { reasoningEffort, type ReasoningEffort } from "./config.js";
-import { emitStructuredLog, inSpan } from "./observability.js";
+import { diagnose, emitStructuredLog, inSpan } from "./observability.js";
+import { recoverMaintenanceTrace, taskTraces, withTraceSavepoint } from "./trace-store.js";
+import { newTrace, withAppTrace } from "./app-trace.js";
 import {
   assertRunning,
   type Runtime,
@@ -676,6 +678,26 @@ async function seal(
       );
       if (assigned.rowCount !== blobIds.length) throw new TaskYield();
     }
+    const changeKeys = [...new Set(chosen.flatMap((blob) => blob.fact_changes.flatMap((change: Change) =>
+      change.fact_id && Number.isSafeInteger(change.version) && (change.version ?? 0) >= 0
+        ? [`chg:${blob.id}:${change.version}:${change.fact_id}`] : [],
+    )))];
+    if (changeKeys.length) await withTraceSavepoint(tx, async () => {
+      const { rows: sources } = await tx.query(
+        `SELECT t.generation,t.source_ref,t.trace_id,t.parent_span_id,t.trace_flags
+           FROM memoia.task_trace_sources t JOIN memoia.memory_operations o ON o.id=t.task_id
+          WHERE o.user_id=$1 AND o.project_id=$2 AND t.generation LIKE 'chg:%'
+            AND t.generation=ANY($3::text[])`,
+        [...scoped(scope), changeKeys],
+      );
+      const bindings = sources.flatMap((source) => {
+        const match = /^chg:[0-9a-f-]{36}:(\d+):([0-9a-f-]{36})$/i.exec(source.generation);
+        if (!match || !/^[0-9a-f-]{36}:(?:\d+|\?)$/i.test(source.source_ref)) return [];
+        return [{ taskId: id, generation: "maint:0", sourceRef: `${match[1]}:${match[2]}:${source.source_ref}`,
+          traceId: source.trace_id, spanId: source.parent_span_id, traceFlags: source.trace_flags }];
+      });
+      if (bindings.length) await taskTraces.attachInTx(tx, bindings);
+    });
     return projectFlush(row, task);
   }).catch(async (error) => {
     const duplicate = (error as { constraint?: string }).constraint === "memory_operations_user_id_project_id_idempotency_key_key";
@@ -762,6 +784,8 @@ export async function dispatch(runtime: Runtime, row: QueryResultRow) {
       },
       delay,
     );
+    emitStructuredLog({ event: "maintenance_notification_sent", operation_id: row.id,
+      kind: row.kind, attempt_at_ms: diagnose(() => reserved.lastDispatchAttemptAt?.getTime()), outcome: "sent" });
     if (reserved.lastDispatchAttemptAt)
       await maintenanceTasks.acknowledgeDispatchInTx(
         db,
@@ -815,7 +839,7 @@ async function failClaim(runtime: Runtime, c: Claim, error: unknown) {
         ? error.code
         : "maintenance_failed";
   // A successful or superseded task no longer matches this failure update.
-  await maintenanceTasks.failInTx(
+  return maintenanceTasks.failInTx(
     runtime.db,
     c.id,
     c.owner,
@@ -853,7 +877,9 @@ async function prepareMaintenance(runtime: Runtime) {
   for (const row of candidates.rows) {
     const scope = { userId: row.user_id, projectId: row.project_id };
     if (row.id === null) {
-      await seal(runtime, scope);
+      const sealed = await seal(runtime, scope);
+      if (sealed) emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
+        outcome: "created", source_status: "unavailable" });
       continue;
     }
     await maintenanceTasks.reclaimExpiredInTx(runtime.db, row.id, row.lease_id);
@@ -931,11 +957,15 @@ export async function consume(runtime: Runtime, message: Wakeup) {
   const c = await claim(runtime, message);
   if (!c) return;
   const claimed = c.task;
+  const attemptId = diagnose(() => crypto.randomUUID());
+  emitStructuredLog({ event: "task_claimed", operation_id: c.id, kind: "flush", source_status: "unavailable",
+    attempt: claimed?.runAttempts, attempt_id: attemptId, occurred_at_ms: Date.now() });
   if (!claimed?.startedAt || !claimed.leaseExpiresAt)
     throw new Error("Claim has no slice timing");
   const { startedAt, leaseExpiresAt } = claimed;
+  const appTrace = diagnose(() => newTrace()) ?? null;
   let saved: Json | null = claimed.executionState;
-  await inSpan(runtime.tracing, "memoia.task", { operation_id: c.id }, () =>
+  await withAppTrace(appTrace, () => inSpan(runtime.tracing, "memoia.task", { operation_id: c.id }, () =>
       runSlice({
         startedAt,
         leaseExpiresAt,
@@ -960,6 +990,15 @@ export async function consume(runtime: Runtime, message: Wakeup) {
             );
             budget.assertActive();
             c.changes = batches.rows.flatMap((batch) => batch.fact_changes);
+            const sourceResolution = await recoverMaintenanceTrace(runtime.db, c.id, c.changes);
+            const executionTrace = diagnose(() => newTrace(sourceResolution.parent));
+            if (appTrace && executionTrace) Object.assign(appTrace, executionTrace);
+            emitStructuredLog({ event: "task_trace_restored", operation_id: c.id,
+              source_status: sourceResolution.complete ? "complete" : "incomplete",
+              app_trace_id: appTrace?.traceId, app_span_id: appTrace?.spanId, attempt_id: attemptId,
+              link_count: sourceResolution.links.length, snapshot_generation: sourceResolution.snapshotGeneration,
+              snapshot_refs: sourceResolution.snapshotRefs, snapshot_ref_count: sourceResolution.snapshotRefs?.length,
+              reason: sourceResolution.reason, occurred_at_ms: Date.now() });
             const makeContext = async () => {
               const result = new MaintenanceContext(
                 sliceRuntime, c, () => budget.assertActive(),
@@ -1153,27 +1192,33 @@ export async function consume(runtime: Runtime, message: Wakeup) {
             await context.commit(
               restored && parsed.success && parsed.data.phase === "agent_completed",
             );
-            try {
-              console.info(
-                JSON.stringify({
-                  event: "maintenance_commit",
-                  operation_id: c.id,
-                  status: "succeeded",
-                }),
-              );
-            } catch {}
+            emitStructuredLog({ event: "maintenance_commit", operation_id: c.id,
+              status: "succeeded", publication_status: context.publicationStatus(),
+              attempt: claimed.runAttempts, attempt_id: attemptId, occurred_at_ms: Date.now() });
           } catch (error) {
             if (runtime.signal?.aborted) throw error;
-            if (error instanceof TaskYield || error instanceof TaskLeaseLost) return;
-            await failClaim(runtime, c, error);
+            if (error instanceof TaskYield || error instanceof TaskLeaseLost) {
+              emitStructuredLog({ event: "task_attempt_stopped", operation_id: c.id, attempt_id: attemptId,
+                attempt: claimed.runAttempts, outcome: error instanceof TaskLeaseLost ? "lease_lost" : "slice_stopped",
+                occurred_at_ms: Date.now() });
+              return;
+            }
+            const failed = await failClaim(runtime, c, error);
+            emitStructuredLog({ event: "task_attempt_settled", operation_id: c.id, attempt_id: attemptId,
+              attempt: claimed.runAttempts, outcome: failed?.status ?? "unconfirmed", occurred_at_ms: Date.now() });
           }
         },
       }),
-    );
+    ));
 }
 
 /** The bounded read set and in-memory proposals belong to one execution only. */
 export class MaintenanceContext {
+  private publicationWrites = 0;
+  private alreadyPublished = false;
+  publicationStatus(): "published" | "previously_published" | "no_changes" {
+    return this.publicationWrites > 0 ? "published" : this.alreadyPublished ? "previously_published" : "no_changes";
+  }
   readonly reads: Record<Collection, Map<string, string | null>> = {
     facts: new Map(),
     profiles: new Map(),
@@ -1860,8 +1905,10 @@ export class MaintenanceContext {
   }
 
   private async publishStatement(sql: string, values: unknown[]) {
-    return publishTaskResult(this.runtime.db, this.claim.id, this.claim.owner,
+    const result = await publishTaskResult(this.runtime.db, this.claim.id, this.claim.owner,
       (tx) => tx.query(sql, values));
+    if (result.rowCount) this.publicationWrites++;
+    return result;
   }
 
   private async publish(resuming: boolean) {
@@ -1884,6 +1931,7 @@ export class MaintenanceContext {
     if (!readSet)
       return fail("maintenance_read_conflict", "Read memory changed", true);
     const { current, published, impactIds } = readSet;
+    this.alreadyPublished = published.profiles.size > 0 || published.events.size > 0;
 
     const kinds = ["profiles", "events"] as const;
     const altered = this.claim.changes.flatMap((c) =>

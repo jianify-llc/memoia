@@ -67,7 +67,7 @@ export interface Sql {
   ): Promise<QueryResult<T>>;
 }
 export type UserScope = { userId: string; projectId: string };
-type DatabaseOperation = "healthcheck" | "purge_expired_inputs";
+type DatabaseOperation = "healthcheck" | "purge_expired_inputs" | "recover_task_trace";
 export type TransactionOptions = { operation?: DatabaseOperation };
 
 /** Owns a bounded pool; its invocation or Node process owner closes it after work drains. */
@@ -149,6 +149,14 @@ export class Database {
     return this.withClient((client) => client.query<T>(sql, values), operation);
   }
 
+  /** Diagnostic read deadline covers both checkout and statement execution. */
+  async queryTrace<T extends QueryResultRow = QueryResultRow>(
+    sql: string, values?: unknown[], timeoutMs = 200,
+  ): Promise<QueryResult<T>> {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new RangeError("Invalid trace read timeout");
+    return this.withClient((client) => client.query<T>(sql, values), "recover_task_trace", undefined, timeoutMs);
+  }
+
   async transaction<T>(fn: (tx: Sql) => Promise<T>, options: TransactionOptions = {}): Promise<T> {
     return this.withClient(fn, options.operation, "BEGIN");
   }
@@ -157,8 +165,10 @@ export class Database {
     fn: (tx: Sql) => Promise<T>,
     operation: DatabaseOperation | undefined,
     begin?: string,
+    traceTimeoutMs?: number,
   ): Promise<T> {
     let client: import("pg").PoolClient;
+    const acquireStartedAt = Date.now();
     try {
       client = await inSpan(
         this.tracing,
@@ -168,12 +178,29 @@ export class Database {
           "db.pool.idle": this.pool.idleCount,
           "db.pool.waiting": this.pool.waitingCount,
         },
-        () => this.pool.connect(),
+        async () => {
+          if (traceTimeoutMs === undefined) return this.pool.connect();
+          let expired = false;
+          let acquireTimer: ReturnType<typeof setTimeout> | undefined;
+          const pending = this.pool.connect().then((connection) => {
+            if (expired) { connection.release(); throw new DatabaseUnavailableError(); }
+            return connection;
+          });
+          try {
+            return await Promise.race([pending, new Promise<never>((_, reject) => {
+              acquireTimer = setTimeout(() => { expired = true; reject(new DatabaseUnavailableError()); }, traceTimeoutMs);
+            })]);
+          } finally { if (acquireTimer) clearTimeout(acquireTimer); }
+        },
       );
     } catch (error) {
       if (isConnectionLimit(error) || isDatabaseTransportError(error))
         throw new DatabaseUnavailableError(error);
       throw error;
+    }
+    if (traceTimeoutMs !== undefined && Date.now() - acquireStartedAt >= traceTimeoutMs) {
+      client.release();
+      throw new DatabaseUnavailableError();
     }
     let released = false;
     let broken = false;
@@ -233,7 +260,7 @@ export class Database {
         const error = new DatabaseUnavailableError();
         destroy();
         reject(error);
-      }, this.transactionTimeoutMs);
+      }, traceTimeoutMs === undefined ? this.transactionTimeoutMs : Math.max(0, traceTimeoutMs - (Date.now() - acquireStartedAt)));
     });
     const work = async () => {
       if (!begin) return fn(tx);

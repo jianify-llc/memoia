@@ -15,6 +15,10 @@ import { dispatch } from "./maintenance.js";
 import { claimTask, factFlushRetryPolicy, inputWithdrawn, maintenanceTasks, projectFlush, projectOperation, taskHeartbeat } from "./maintenance-task.js";
 import { getConfig } from "./models.js";
 import type { Runtime, Wakeup } from "./runtime.js";
+import { emitStructuredLog } from "./telemetry.js";
+import { recoverFactTrace, taskTraces, withTraceSavepoint } from "./trace-store.js";
+import { newTrace, withAppTrace } from "./app-trace.js";
+import { diagnose } from "./telemetry.js";
 
 const MAX_FLUSH_APPENDS = 32;
 
@@ -141,6 +145,14 @@ export async function flushBlob(
     });
     if (!task)
       throw new SourceError("fact_flush_in_progress", "The Blob already has an active Fact flush", 409, true);
+    await withTraceSavepoint(tx, async () => {
+      const sources = await taskTraces.readMany(tx, appendIds.map((taskId) => ({ taskId, generation: "origin:0" })));
+      const generations = new Map(staged.rows.map((append) => [append.id, append.generation == null ? "null" : String(append.generation)]));
+      if (sources.length) await taskTraces.attachInTx(tx, sources.map((source) => ({
+        taskId: id, generation: "fact:0", sourceRef: `${source.taskId}:${generations.get(source.taskId)}`,
+        traceId: source.traceId, spanId: source.spanId, traceFlags: source.traceFlags,
+      })));
+    });
     return projectFlush({ ...row, external_id: blobId }, task);
   }).catch(async (error) => {
     if ((error as { constraint?: string }).constraint === "memory_operations_user_id_project_id_idempotency_key_key") {
@@ -183,7 +195,8 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
          error=CASE WHEN status='failed' THEN NULL ELSE error END,
          available_at=CASE WHEN status='failed' THEN NULL ELSE available_at END
        WHERE fact_flush_id=$1 AND input_expires_at>clock_timestamp()
-         AND NOT (status='failed' AND error->>'retryable' IS DISTINCT FROM 'true')`,
+         AND NOT (status='failed' AND error->>'retryable' IS DISTINCT FROM 'true')
+       RETURNING id,generation,jsonb_array_length(coalesce(request->'messages','[]'::jsonb)) AS input_count`,
       [id],
     );
     if (valid.rowCount !== op.request.append_operation_ids.length) throw new TaskLeaseLost();
@@ -201,6 +214,16 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
       [id],
     );
     if (!(await maintenanceTasks.recoverInTx(tx, id))) throw new TaskLeaseLost();
+    await withTraceSavepoint(tx, async () => {
+      const contributors = valid.rows.filter((row) => row.input_count > 0);
+      const sources = await taskTraces.readMany(tx, contributors.map((row) => ({ taskId: row.id, generation: "origin:0" })));
+      const generations = new Map(contributors.map((row) => [row.id, String(row.generation)]));
+      if (sources.length) await taskTraces.attachInTx(tx, sources.map((source) => ({
+        taskId: id, generation: `fact:${op.request.input_revision ?? "0"}`,
+        sourceRef: `${source.taskId}:${generations.get(source.taskId)}`,
+        traceId: source.traceId, spanId: source.spanId, traceFlags: source.traceFlags,
+      })));
+    });
     return op;
   }).catch((error) => {
     if ((error as { constraint?: string }).constraint === "uq_memoia_active_fact_blob")
@@ -258,10 +281,21 @@ export async function consumeFactFlush(
   }
   const claimed = await claimTask(runtime.db, id, "fact_flush");
   if (!claimed?.leaseId || !claimed.startedAt || !claimed.leaseExpiresAt) return;
+  const attemptId = diagnose(() => crypto.randomUUID());
+  emitStructuredLog({ event: "task_claimed", operation_id: id, kind: "fact_flush", source_status: "unavailable",
+    attempt: claimed.runAttempts, attempt_id: attemptId, occurred_at_ms: Date.now() });
   const { leaseId: owner, startedAt, leaseExpiresAt } = claimed;
   const appendIds = record.request.append_operation_ids as string[];
+  const restored = await recoverFactTrace(runtime.db, id, scope.userId, scope.projectId,
+    { revision: String(record.request.input_revision ?? "0"), appendIds });
+  const appTrace = diagnose(() => newTrace(restored.parent)) ?? null;
+  emitStructuredLog({ event: "task_trace_restored", operation_id: id, source_status: restored.complete ? "complete" : "incomplete",
+    app_trace_id: appTrace?.traceId, app_span_id: appTrace?.spanId, attempt_id: attemptId, link_count: restored.links.length,
+    snapshot_generation: restored.snapshotGeneration, snapshot_refs: restored.snapshotRefs,
+    snapshot_ref_count: restored.snapshotRefs?.length, reason: restored.reason,
+    occurred_at_ms: Date.now() });
   const { db } = runtime;
-  await runSlice({
+  await withAppTrace(appTrace, () => runSlice({
       startedAt,
       leaseExpiresAt,
       signal: runtime.signal,
@@ -333,7 +367,10 @@ export async function consumeFactFlush(
             await commitFactFlush(slice, scope, id, owner, budget, rows.map((row) => ({
               id: row.id, blob_id: row.blob_id, prepared: row.prepared,
               maintenance_effort: row.maintenance_effort,
-            })));
+            })), (factCount) => emitStructuredLog({ event: "fact_flush_committed", operation_id: id,
+              outcome: "completed", source_status: restored.complete ? "complete" : "incomplete", attempt: claimed.runAttempts, attempt_id: attemptId,
+              committed_generation: `fact:${rows[0].prepared.input_revision}`, result_fact_count: factCount,
+              occurred_at_ms: Date.now() }));
             return;
           }
           // Missing input or explicit rejection takes precedence over recoverable failure.
@@ -360,29 +397,32 @@ export async function consumeFactFlush(
               factFlushRetryPolicy,
             );
             if (!task) throw new TaskLeaseLost();
+            emitStructuredLog({ event: "task_attempt_settled", operation_id: id, attempt_id: attemptId,
+              attempt: claimed.runAttempts, outcome: task.status, occurred_at_ms: Date.now() });
           } else {
             const next = Math.min(
               ...waiting.map((row) => new Date(row.next_run_at).getTime()),
             );
-            if (
-              !(await maintenanceTasks.yieldInTx(
-                db,
-                id,
-                owner,
-                null,
-                new Date(next),
-              ))
-            )
-              throw new TaskLeaseLost();
+            const yielded = await maintenanceTasks.yieldInTx(db, id, owner, null, new Date(next));
+            if (!yielded) throw new TaskLeaseLost();
+            emitStructuredLog({ event: "task_attempt_settled", operation_id: id, attempt_id: attemptId,
+              attempt: claimed.runAttempts, outcome: yielded.status, occurred_at_ms: Date.now() });
           }
         } catch (error) {
           if (runtime.signal?.aborted) throw runtime.signal.reason;
-          if (error instanceof TaskYield || error instanceof TaskLeaseLost) return;
-          if (error instanceof LeaseLostError) {
-            await maintenanceTasks.yieldInTx(db, id, owner, null);
+          if (error instanceof TaskYield || error instanceof TaskLeaseLost) {
+            emitStructuredLog({ event: "task_attempt_stopped", operation_id: id, attempt_id: attemptId,
+              attempt: claimed.runAttempts, outcome: error instanceof TaskLeaseLost ? "lease_lost" : "slice_stopped",
+              occurred_at_ms: Date.now() });
             return;
           }
-          await maintenanceTasks.failInTx(
+          if (error instanceof LeaseLostError) {
+            const yielded = await maintenanceTasks.yieldInTx(db, id, owner, null);
+            emitStructuredLog({ event: "task_attempt_settled", operation_id: id, attempt_id: attemptId,
+              attempt: claimed.runAttempts, outcome: yielded?.status ?? "unconfirmed", occurred_at_ms: Date.now() });
+            return;
+          }
+          const failed = await maintenanceTasks.failInTx(
             db, id, owner,
             {
               code: error instanceof SourceError ? error.code : "fact_flush_failed",
@@ -396,7 +436,9 @@ export async function consumeFactFlush(
             },
             factFlushRetryPolicy,
           );
+          emitStructuredLog({ event: "task_attempt_settled", operation_id: id,
+            attempt_id: attemptId, attempt: claimed.runAttempts, outcome: failed?.status ?? "unconfirmed", occurred_at_ms: Date.now() });
         }
       },
-    });
+    }));
 }

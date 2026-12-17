@@ -10,8 +10,9 @@ import * as management from "./management";
 import * as retrieval from "./retrieval";
 import { parseImportMetadata } from "./canonical";
 import { listUsageEvents } from "./usage";
+import { newTrace, parseTraceparent, withAppTrace, type TraceContext } from "./app-trace";
 import {
-  diagnose, emitStructuredLog, observedHttpMethod, safeProjectId, safeUsageValue, safeUuid,
+  diagnose, emitStructuredLog, observedHttpMethod, safeProjectId, safeUsageValue, safeUuid, withInvocationLogBudget,
   type SpanAttributes, type SpanHandle,
 } from "./telemetry";
 // Generated from the checked-in OpenAPI contract, shared with the SDK.
@@ -34,6 +35,9 @@ type Env = {
       userId?: string;
       operationId?: string;
       errorCode?: string;
+      appTrace?: TraceContext;
+      parentSpanId?: string;
+      ray?: string;
     };
   };
 };
@@ -223,24 +227,30 @@ function observeResponse(c: Context<Env>, route: string, requestId: string, star
     "http.route": route,
     "http.response.status_code": status,
     "memoia.request_id": requestId,
+    "memoia.app_trace_id": observation.appTrace?.traceId,
+    "memoia.app_span_id": observation.appTrace?.spanId,
+    "memoia.app_parent_span_id": observation.parentSpanId,
     "memoia.project_id": projectId,
-    "memoia.user_id": observation.userId,
     "memoia.operation_id": observation.operationId,
     "error.code": errorCode,
     outcome,
-    ...observation.query,
   }));
 
   const error = c.error;
-  if (status < 400 && c.req.path !== HEALTH_PATH) return;
   const errorName = error instanceof pg.DatabaseError ? "DatabaseError"
     : error instanceof SourceError ? "SourceError"
     : error instanceof LeaseLostError ? "LeaseLostError"
     : error instanceof TypeError ? "TypeError"
     : error ? "Error" : null;
   emitStructuredLog({
-    event: "http_request_error",
+    event: status >= 400 ? "http_request_error" : "http_request_complete",
+    occurred_at_ms: Date.now(),
     request_id: requestId,
+    app_trace_id: observation.appTrace?.traceId,
+    app_span_id: observation.appTrace?.spanId,
+    app_parent_span_id: observation.parentSpanId,
+    app_trace_flags: observation.appTrace?.traceFlags,
+    cf_ray: observation.ray,
     trace_id: span?.ids.trace_id ?? null,
     span_id: span?.ids.span_id ?? null,
     method: observedHttpMethod(c.req.method),
@@ -251,11 +261,8 @@ function observeResponse(c: Context<Env>, route: string, requestId: string, star
     error_name: errorName,
     sqlstate: databaseErrorSqlstate(error),
     duration_ms: startedAt === undefined ? null : Math.max(0, Math.round(performance.now() - startedAt)),
-    project_id: projectId,
-    user_id: observation.userId,
     operation_id: observation.operationId,
-    ...observation.query,
-  }, "error");
+  }, status >= 400 ? "error" : "info");
 }
 
 export function createApp(
@@ -263,11 +270,17 @@ export function createApp(
 ) {
   const app = new Hono<Env>();
   app.onError(errorResponse);
-  app.use(async (c, next) => {
+  app.use((c, next) => withInvocationLogBudget(async () => {
     const startedAt = diagnose(() => performance.now());
-    c.set("requestObservation", { serverId: crypto.randomUUID(), query: {} });
+    const parent = diagnose(() => parseTraceparent(c.req.raw.headers.get("traceparent"))) ?? null;
+    const ray = diagnose(() => c.req.raw.headers.get("cf-ray"));
+    c.set("requestObservation", {
+      serverId: crypto.randomUUID(), query: {}, appTrace: diagnose(() => newTrace(parent)),
+      parentSpanId: parent?.spanId,
+      ray: ray && /^[a-zA-Z0-9-]{1,64}$/.test(ray) ? ray : undefined,
+    });
     try {
-      await next();
+      await withAppTrace(c.get("requestObservation").appTrace ?? null, next);
     } catch (error) {
       // Hono sends Error instances to onError and rethrows other thrown values.
       c.error = error instanceof Error ? error : new Error();
@@ -280,7 +293,7 @@ export function createApp(
     c.header("X-Request-Id", requestId);
     if (c.req.path === HEALTH_PATH && c.res.status === 200) return;
     diagnose(() => observeResponse(c, route, requestId, startedAt));
-  });
+  })());
   app.use("/api/*", async (c, next) => {
     const runtime = createRuntime(c.env, c.req.raw.signal);
     if (runtime.waitUntil) runtime.retrievalUsageWrites = [];

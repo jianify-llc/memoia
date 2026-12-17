@@ -83,7 +83,7 @@ test(
         "init",
         "--target",
         target.toString(),
-      ]);
+      ], { env: { ...process.env, MEMOIA_TRACE_SAME_OWNER: "1" } });
       await run(process.execPath, [
         "--import",
         "tsx",
@@ -156,7 +156,7 @@ test(
         ...args,
         "--target",
         target.toString(),
-      ]);
+      ], { env: { ...process.env, MEMOIA_TRACE_SAME_OWNER: "1" } });
     await admin.connect();
     try {
       await admin.query(`CREATE DATABASE "${database}"`);

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import pg from "pg";
+import { traceAccess } from "./trace-access.js";
 
 const identifier = (s: string) => {
   if (!/^[a-z_][a-z0-9_]*$/.test(s))
@@ -107,6 +108,7 @@ async function migrate(target: pg.Client) {
         }
         for (const entry of entries.slice(applied)) {
           await target.query(entry.sql);
+          if (entry.tag.startsWith("0015_")) await traceAccess(target, true);
           await target.query(
             "CREATE TABLE IF NOT EXISTS memoia.__drizzle_migrations (id serial PRIMARY KEY, hash text NOT NULL, created_at bigint)",
           );
@@ -115,6 +117,8 @@ async function migrate(target: pg.Client) {
             [entry.hash, entry.when],
           );
         }
+        if (entries.findIndex((entry) => entry.tag.startsWith("0015_")) < applied && entries.some((entry) => entry.tag.startsWith("0015_")))
+          await traceAccess(target, false);
         await target.query("COMMIT");
         process.stdout.write(
           `memoia migrate ${action} ok: applied=${entries.length - applied}, total=${entries.length}, latest=${entries[entries.length - 1].tag}\n`,

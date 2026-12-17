@@ -73,13 +73,18 @@ for (const [stage, recheckName, deployName] of deploymentWorkflows) {
     const steps: Record<string, unknown>[] = job.steps;
     const recheck = steps.findIndex((step) => step.name === recheckName);
     assert.ok(recheck >= 0);
-    const [migrate, deploy] = steps.slice(recheck + 1);
+    const next = steps.slice(recheck + 1);
+    if (stage === 'test') {
+      assert.equal(next[0].name, 'Verify Test Hyperdrive runtime role');
+      assert.deepEqual(next[0].env, { CLOUDFLARE_API_TOKEN: '${{ secrets.CLOUDFLARE_API_TOKEN }}', CLOUDFLARE_ACCOUNT_ID: '${{ secrets.CLOUDFLARE_ACCOUNT_ID }}' });
+    }
+    const [migrate, deploy] = next.slice(stage === 'test' ? 1 : 0);
     assert.equal(job.environment, stage);
     assert.deepEqual(job.concurrency, { group: `memoia-${stage}-deployment`, 'cancel-in-progress': false });
     assert.deepEqual(migrate, {
       name: 'Migrate database',
       id: 'migrate',
-      env: { DATABASE_URL_POOLER: '${{ secrets.DATABASE_URL_POOLER }}' },
+      env: { DATABASE_URL_POOLER: '${{ secrets.DATABASE_URL_POOLER }}', ...(stage === 'test' ? { MEMOIA_TRACE_RUNTIME_ROLE: '${{ steps.trace_role.outputs.runtime_role }}' } : {}) },
       run: 'src/worker/node_modules/.bin/tsx src/worker/scripts/migrate.ts upgrade --target-env DATABASE_URL_POOLER',
     });
     assert.equal(deploy.name, deployName);

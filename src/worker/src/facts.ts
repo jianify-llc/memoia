@@ -34,6 +34,9 @@ import {
 import { SourceError } from "./errors";
 import { sourceObservations } from "./temporal";
 import { readServiceConfig, reasoningEffort, type ReasoningEffort } from "./config";
+import { addEvidenceContributors, collectFactContributions } from "./trace-contributions";
+import { currentAppTrace } from "./app-trace";
+import { attachTraceBatch, taskTraces, withTraceSavepoint } from "./trace-store";
 
 function inputRetention(runtime: Runtime) {
   return readServiceConfig(runtime.env.MEMOIA_CONFIG)
@@ -480,6 +483,7 @@ async function completeFactChange(
     audit: object;
     result: { memory_version: number };
     changes: { fact_id: string; kind: "updated" | "deleted" | "evidence" }[];
+    rebindings?: { flushId: string; revision: string; appendId: string; generation: string }[];
   },
 ) {
   const { prior, sourceId, messageIds, audit, result, changes } = receipt;
@@ -507,6 +511,24 @@ async function completeFactChange(
   );
   if (!completed)
     throw new SourceError("idempotency_conflict", "Operation already committed or key used for another request", 409);
+  const trace = currentAppTrace();
+  const rebindings = receipt.rebindings ?? [];
+  if ((!prior && trace) || rebindings.length) await withTraceSavepoint(tx, async () => {
+    const bindings = !prior && trace ? [
+      { taskId: completed.id, generation: "origin:0", sourceRef: completed.id, ...trace },
+      ...changes.map((entry) => ({ taskId: completed.id,
+        generation: `chg:${blobId}:${result.memory_version}:${entry.fact_id}`,
+        sourceRef: `${completed.id}:1`, ...trace })),
+    ] : [];
+    if (rebindings.length) {
+      const origins = await taskTraces.readMany(tx, rebindings.map((binding) => ({ taskId: binding.appendId, generation: "origin:0" })));
+      for (const binding of rebindings) for (const origin of origins) if (origin.taskId === binding.appendId)
+        bindings.push({ taskId: binding.flushId, generation: `fact:${binding.revision}`,
+          sourceRef: `${binding.appendId}:${binding.generation}`,
+          traceId: origin.traceId, spanId: origin.spanId, traceFlags: origin.traceFlags });
+    }
+    if (bindings.length) await taskTraces.attachInTx(tx, bindings);
+  });
   return completed;
 }
 
@@ -596,7 +618,8 @@ async function appendImport(runtime: Runtime, scope: UserScope, input: ImportInp
          )),$3,blob.id,'staged',clock_timestamp()+$16::double precision*interval '1 second'
        FROM blob
        ON CONFLICT (user_id,project_id,idempotency_key) DO NOTHING
-       RETURNING id,kind,status,source_id,blob_id,result,error
+       RETURNING id,kind,status,source_id,blob_id,result,error,
+         jsonb_array_length(request->'messages') > 0 AS has_input
      )
      SELECT * FROM operation`,
         [...scopeArgs, changed.map(({ message }) => message.message_id), changed.map(({ hash }) => hash),
@@ -607,6 +630,9 @@ async function appendImport(runtime: Runtime, scope: UserScope, input: ImportInp
       );
       if (!registration)
         throw new SourceError("idempotency_conflict", "Another request registered this operation", 409);
+      const trace = currentAppTrace();
+      if (trace && registration.has_input) await attachTraceBatch(tx, [{ taskId: registration.id, generation: "origin:0",
+        sourceRef: registration.id, ...trace }]);
       return registration;
     });
   } catch (error) {
@@ -841,37 +867,29 @@ export async function prepareFactAppend(
 export async function commitFactFlush(
   runtime: Runtime, scope: UserScope, flushId: string, owner: string, budget: SliceBudget,
   rows: { id: string; blob_id: string; prepared: PreparedAppend; maintenance_effort: ReasoningEffort | null }[],
+  onCommitted?: (factCount: number) => void,
 ) {
   const first = rows[0];
   if (!first || rows.some((row) => !row.prepared)) throw new TaskYield();
-  const facts: PreparedAppend["facts"] = [];
-  const vectors: PreparedAppend["vectors"] = [];
-  const seen = new Set<string>();
-  const effortByFact = new Map<string, ReasoningEffort>();
-  for (const { prepared, maintenance_effort } of rows) {
-    budget.assertActive();
-    for (const [index, fact] of prepared.facts.entries()) {
+  const { facts, vectors, efforts: effortByFact, sources: factContributors } = collectFactContributions(
+    rows, (fact) => {
       const { id: _id, support_groups, ...attributes } = fact;
-      const key = pythonJson({
+      return pythonJson({
         ...attributes,
         support_groups: support_groups.map((group) => [...group].sort()).map(pythonJson).sort(),
       });
-      if (seen.has(key)) continue;
-      seen.add(key);
-      facts.push(fact);
-      vectors.push(prepared.vectors[index] ?? null);
-      if (maintenance_effort != null) effortByFact.set(fact.id, maintenance_effort);
-    }
-  }
+    }, () => budget.assertActive(),
+  );
   const output = await runtime.db.transaction(async (tx) => {
     await lockUserForWrite(tx, scope);
     const version = await bumpMemoryVersion(tx, scope);
     const changes = await insertFacts(tx, scope, first.blob_id, version, facts, vectors);
-    await tx.query(
+    const processed = await tx.query<{ append_id: string; message_id: string }>(
       `${pendingInputs()}
        UPDATE memoia.memory_messages target SET processed=true FROM inputs
         WHERE target.user_id=inputs.user_id AND target.project_id=inputs.project_id
-          AND target.source_id=inputs.source_id AND target.message_id=inputs.message_id`,
+          AND target.source_id=inputs.source_id AND target.message_id=inputs.message_id
+        RETURNING inputs.append_id,target.message_id`,
       [flushId],
     );
     const output = { event_ids: [], profile_ids: [], fact_ids: changes.map((c) => c.fact_id), memory_version: version };
@@ -890,12 +908,29 @@ export async function commitFactFlush(
     if (changes.length) await recordChanges(tx, scope, first.blob_id, version, changes.map((change) => ({
       ...change, maintenance_reasoning_effort: effortByFact.get(change.fact_id) ?? null,
     })), true);
+    if (facts.length) await withTraceSavepoint(tx, async () => {
+      const expectedContributors = addEvidenceContributors(facts, factContributors,
+        new Map(processed.rows.map((row) => [row.message_id, row.append_id])));
+      const origin = await taskTraces.readMany(tx, rows.map((row) => ({ taskId: row.id, generation: "origin:0" })));
+      const byAppend = new Map<string, typeof origin>();
+      for (const source of origin) byAppend.set(source.taskId, [...(byAppend.get(source.taskId) ?? []), source]);
+      const bindings = facts.flatMap((fact) => {
+        const contributors = factContributors.get(fact.id)!;
+        return [...contributors].flatMap((appendId) => (byAppend.get(appendId) ?? []).map((source) => ({
+          taskId: flushId, generation: `chg:${first.blob_id}:${version}:${fact.id}`,
+          sourceRef: `${appendId}:${expectedContributors.get(fact.id) ?? "?"}`, traceId: source.traceId,
+          spanId: source.spanId, traceFlags: source.traceFlags,
+        })));
+      });
+      if (bindings.length) await taskTraces.attachInTx(tx, bindings);
+    });
     budget.assertActive();
     if (!await maintenanceTasks.completeInTx(tx, flushId, owner, {
       resultCode: "COMPLETED", result: output, executionState: null,
     })) throw new TaskLeaseLost();
     return output;
   });
+  try { onCommitted?.(output.fact_ids.length); } catch { /* diagnostics must not affect committed work */ }
   if (output.fact_ids.length) await notifyUser(runtime, scope);
 }
 
@@ -1064,6 +1099,7 @@ export async function deleteMessages(
       // Extraction can read any evidence in its fixed range. A later unsealed append
       // cannot invalidate that range, even when it uses the same session Blob.
       const flushes = [...new Set(retracted.rows.map((r) => r.fact_flush_id).filter(Boolean))];
+      let rebindings: { flushId: string; revision: string; appendId: string; generation: string }[] = [];
       if (!allow) {
         // Every append in a sealed range could read the withdrawn message. Release
         // the remaining input for an explicitly new seal, never for the old retry.
@@ -1081,19 +1117,26 @@ export async function deleteMessages(
         );
         for (const id of flushes) await maintenanceTasks.cancelInTx(tx, id, inputWithdrawn.code);
       } else if (flushes.length) {
-        await tx.query(
+        const revised = await tx.query(
           `UPDATE memoia.memory_operations
             SET request=jsonb_set(request,'{input_revision}',
               to_jsonb(coalesce((request->>'input_revision')::bigint,0)+1))
-            WHERE id=ANY($1::uuid[])`,
+            WHERE id=ANY($1::uuid[]) RETURNING id,request->>'input_revision' AS revision`,
           [flushes],
         );
-        await tx.query(
+        const members = await tx.query(
           `UPDATE memoia.memory_operations SET generation=coalesce(generation,0)+1,
                 request=request-'fact_draft'-'fact_review_candidate'-'fact_prepared'
-            WHERE fact_flush_id=ANY($1::uuid[]) AND status IN ('processing','failed')`,
+            WHERE fact_flush_id=ANY($1::uuid[]) AND status IN ('processing','failed')
+            RETURNING id,fact_flush_id,generation,jsonb_array_length(coalesce(request->'messages','[]'::jsonb)) AS input_count`,
           [flushes],
         );
+        const versions = new Map(revised.rows.map((row) => [row.id, row.revision]));
+        rebindings = members.rows.flatMap((row) => {
+          const revision = versions.get(row.fact_flush_id);
+          return typeof revision === "string" && row.generation != null && row.input_count > 0
+            ? [{ flushId: row.fact_flush_id, revision, appendId: row.id, generation: String(row.generation) }] : [];
+        });
       }
       const changedIds = rows.map((f) => f.id);
       // Event support rows cascade when the last Fact is removed.
@@ -1136,7 +1179,7 @@ export async function deleteMessages(
       return completeFactChange(tx, scope, change, {
         prior, sourceId, messageIds: input.message_ids,
         audit: allow ? payload : { ...payload, allow_model_calls: false },
-        result, changes: allow ? changes : [],
+        result, changes: allow ? changes : [], rebindings,
       });
     });
     if (allow && changes.length) await notifyUser(runtime, scope);

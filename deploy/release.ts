@@ -3,6 +3,7 @@ import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { verifyArtifact } from './artifact.js';
+import { configuredHyperdrive, verifyHyperdrive } from './hyperdrive.js';
 
 const worker = resolve(import.meta.dirname, '../src/worker');
 const wrangler = resolve(worker, 'node_modules/.bin/wrangler');
@@ -89,8 +90,7 @@ export async function release(options: {args?: string[], configPath?: string, ap
   const enablementNames = ['MEMOIA_WRITES_ENABLED', 'MAINTENANCE_ENABLED'] as const;
   {
     if (config.routes?.length || selected.routes?.length || config.route || selected.route) throw new Error('Routes are maintained outside deployment');
-    const hyperdrives = selected.hyperdrive;
-    if (!Array.isArray(hyperdrives) || hyperdrives.length !== 1 || hyperdrives[0].binding !== 'HYPERDRIVE' || !/^[a-f0-9]{32}$/.test(hyperdrives[0].id ?? '')) throw new Error('An existing environment Hyperdrive ID is required');
+    configuredHyperdrive(selected);
     for (const name of enablementNames) {
       const value = selected.vars?.[name];
       if (typeof value !== 'string') throw new Error('Worker enablement values must be declared');
@@ -171,11 +171,8 @@ export async function release(options: {args?: string[], configPath?: string, ap
   let cronSnapshot: string | undefined;
   {
     const id = selected.hyperdrive[0].id;
-    const binding = settings.bindings?.find((item:any) => item.name === 'HYPERDRIVE' && item.type === 'hyperdrive');
-    if (!binding || binding.id !== id) throw new Error('Remote Hyperdrive binding differs or is missing');
     const hyperdrive = await get(`/hyperdrive/configs/${id}`);
-    if (hyperdrive.id !== id) throw new Error('Hyperdrive identity mismatch');
-    if (hyperdrive.caching?.disabled !== true) throw new Error('Hyperdrive caching must be disabled');
+    verifyHyperdrive(settings, hyperdrive, id);
     const declarations = selected.queues?.consumers ?? [];
     if (declarations.length !== 1) throw new Error('Exactly one existing consumer declaration required');
     const declaration = declarations[0];

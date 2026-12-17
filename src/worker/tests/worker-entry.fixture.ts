@@ -75,9 +75,9 @@ test("five-minute Cron runs both jobs, daily Cron only expires usage", async (t)
   await worker.scheduled(schedule("* * * * *"), env);
   assert.deepEqual(statements, []);
   await worker.scheduled(schedule("*/5 * * * *"), env);
-  assert.deepEqual(statements.splice(0).sort(), ["SELECT * FROM", "WITH expired AS", "purge_expired_inputs"]);
+  assert.deepEqual(statements.splice(0).sort(), ["DELETE FROM memoia.task_trace_sources", "SELECT * FROM", "WITH expired AS", "purge_expired_inputs"]);
   await worker.scheduled(schedule("*/5 * * * *"), { ...env, MAINTENANCE_ENABLED: "false" });
-  assert.deepEqual(statements.splice(0), ["purge_expired_inputs"]);
+  assert.deepEqual(statements.splice(0), ["purge_expired_inputs", "DELETE FROM memoia.task_trace_sources"]);
   await worker.scheduled(schedule("0 0 * * *"), env);
   assert.deepEqual(statements, ["DELETE FROM memoia.usage_counters"]);
 });
@@ -92,9 +92,14 @@ test("Cron initialization logs one safe error before any job and propagates the 
   ] as const) {
     await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), bindings, ctx),
       code === "internal_error" ? (error: unknown) => error === original : { code });
-    assert.deepEqual(logs.splice(0), [{
-      level: "error", event: "cron_initialization_failed", outcome: "error", error_code: code,
-    }]);
+    const [trigger, failure] = logs.splice(0);
+    assert.equal(trigger.event, "cron_triggered");
+    assert.match(String(trigger.app_trace_id), /^[0-9a-f]{32}$/);
+    assert.equal(failure.event, "cron_initialization_failed");
+    assert.equal(failure.level, "error");
+    assert.equal(failure.outcome, "error");
+    assert.equal(failure.error_code, code);
+    assert.equal(failure.app_trace_id, trigger.app_trace_id);
     assert.equal(spans.length, 0);
   }
 });
@@ -108,6 +113,7 @@ for (const failed of ["reconcile", "input_cleanup", "both"]) {
     t.mock.method(Database.prototype, "close", async () => { timeline.push("closed"); });
     t.mock.method(Database.prototype, "query", async (sql: string, _values?: unknown[], operation?: string) => {
       if (sql.startsWith("SELECT * FROM")) return { rows: [] };
+      if (sql.startsWith("DELETE FROM memoia.task_trace_sources")) return { rows: [] };
       const job = operation === "purge_expired_inputs" ? "input_cleanup" : "reconcile";
       started.push(job);
       if (failed === job || failed === "both") throw errors[job];
@@ -121,8 +127,9 @@ for (const failed of ["reconcile", "input_cleanup", "both"]) {
     assert.deepEqual(started.sort(), ["input_cleanup", "reconcile"]);
     assert.deepEqual(timeline, [...started.filter((job) => job !== failed && failed !== "both"), "closed"]);
     assert.equal(spans.length, 2);
-    assert.equal(logs.length, failed === "both" ? 2 : 1);
-    assert.ok(logs.every((entry) => entry.level === "error"));
+    assert.equal(logs.filter((entry) => entry.event === "cron_triggered").length, 1);
+    assert.equal(logs.filter((entry) => entry.event === "cron_job_failed").length, failed === "both" ? 2 : 1);
+    assert.equal(logs.filter((entry) => entry.event === "cron_job_complete").length, failed === "both" ? 0 : 1);
     for (const job of started) {
       const span = spans.find((s) => s.job === job);
       assert.equal(span?.name, "memoia.cron");

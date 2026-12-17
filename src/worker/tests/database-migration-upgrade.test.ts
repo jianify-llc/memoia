@@ -14,7 +14,7 @@ const cli = (action: string, url: string) =>
   run(
     process.execPath,
     ["--import", "tsx", "scripts/migrate.ts", action, "--target-env", "DATABASE_URL_POOLER"],
-    { env: { ...process.env, DATABASE_URL_POOLER: url } },
+    { env: { ...process.env, MEMOIA_TRACE_SAME_OWNER: "1", DATABASE_URL_POOLER: url } },
   );
 
 async function initializePrefix(db: pg.Client, count: number) {

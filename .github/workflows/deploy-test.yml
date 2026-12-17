@@ -29,10 +29,17 @@ jobs:
         working-directory: src/worker
       - name: Check current test SHA again before publication
         run: test "$(git ls-remote origin refs/heads/test | cut -f1)" = "$GITHUB_SHA"
+      - name: Verify Test Hyperdrive runtime role
+        id: trace_role
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: src/worker/node_modules/.bin/tsx deploy/test-trace-role.ts
       - name: Migrate database
         id: migrate
         env:
           DATABASE_URL_POOLER: ${{ secrets.DATABASE_URL_POOLER }}
+          MEMOIA_TRACE_RUNTIME_ROLE: ${{ steps.trace_role.outputs.runtime_role }}
         run: src/worker/node_modules/.bin/tsx src/worker/scripts/migrate.ts upgrade --target-env DATABASE_URL_POOLER
       - name: Deploy Worker
         id: deploy

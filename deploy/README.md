@@ -15,7 +15,7 @@ From the repository root, initialize only a new, empty installation:
 ```sh
 docker compose --env-file deploy/docker.env -f deploy/compose.yml build api
 docker compose --env-file deploy/docker.env -f deploy/compose.yml up -d postgres
-docker compose --env-file deploy/docker.env -f deploy/compose.yml run --rm api sh -c 'node dist-node/scripts/migrate.js init --target "$DATABASE_URL"'
+docker compose --env-file deploy/docker.env -f deploy/compose.yml run --rm -e MEMOIA_TRACE_SAME_OWNER=1 api sh -c 'node dist-node/scripts/migrate.js init --target "$DATABASE_URL"'
 docker compose --env-file deploy/docker.env -f deploy/compose.yml run --rm api sh -c 'node dist-node/scripts/migrate.js bootstrap --target "$DATABASE_URL"'
 docker compose --env-file deploy/docker.env -f deploy/compose.yml up -d api worker
 curl --fail http://127.0.0.1:8080/api/healthcheck

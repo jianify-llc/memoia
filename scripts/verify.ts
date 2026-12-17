@@ -139,13 +139,14 @@ export async function verify(options: VerifyOptions = {}): Promise<VerifyResult>
 
       const url = `postgresql://memoia_local:memoia_local@127.0.0.1:${port}/worker_verify`;
       db = {
+        MEMOIA_TRACE_SAME_OWNER: '1',
         MEMOIA_TEST_DATABASE_URL: url,
         MEMOIA_HTTP_TEST_DB: url,
         MEMOIA_TEST_ADMIN_DATABASE_URL: url,
         MEMOIA_TEST_PG_TOOLS: pgTools,
         MEMOIA_TEST_REDIS_URL: `redis://127.0.0.1:${redisPort}`,
       };
-      await run('pnpm', ['exec', 'tsx', 'scripts/migrate.ts', 'init', '--target', url], worker);
+      await run('pnpm', ['exec', 'tsx', 'scripts/migrate.ts', 'init', '--target', url], worker, { MEMOIA_TRACE_SAME_OWNER: '1' });
     }
 
     await run('pnpm', ['check'], worker, db);

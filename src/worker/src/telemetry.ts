@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { APIError } from "openai";
 import pg from "pg";
 import { SourceError } from "./errors.js";
+import { currentAppTrace } from "./app-trace.js";
 
 export type SpanAttribute = string | number | boolean;
 export type SpanAttributes = Record<string, SpanAttribute | null | undefined>;
@@ -19,19 +20,22 @@ const INVOCATION_LOG_BYTES = 192 * 1024;
 const LOG_SUMMARY_BYTES = 512;
 const BILLING_LOG_BYTES = 8 * 1024;
 const ERROR_LOG_BYTES = MAX_LOG_BYTES;
+const COMPLETION_LOG_BYTES = 2048;
 const BILLING_FAILURE_EVENTS = new Set(["model_usage_event_failed", "billing_debit_failed", "usage_record_failed"]);
 const invocationLog = new AsyncLocalStorage<{
   remaining: number;
   errorRemaining: number;
   billingRemaining: number;
+  completionRemaining: number;
   exhausted: { info: boolean; error: boolean };
 }>();
 export function withInvocationLogBudget<A extends unknown[], T>(work: (...args: A) => T) {
   return (...args: A): T => invocationLog.run(
     {
-      remaining: INVOCATION_LOG_BYTES - 2 * LOG_SUMMARY_BYTES - BILLING_LOG_BYTES - ERROR_LOG_BYTES,
+      remaining: INVOCATION_LOG_BYTES - 2 * LOG_SUMMARY_BYTES - BILLING_LOG_BYTES - ERROR_LOG_BYTES - COMPLETION_LOG_BYTES,
       errorRemaining: ERROR_LOG_BYTES,
       billingRemaining: BILLING_LOG_BYTES,
+      completionRemaining: COMPLETION_LOG_BYTES,
       exhausted: { info: false, error: false },
     }, work, ...args,
   );
@@ -368,13 +372,15 @@ function* splitLogFields(fields: LogFields, limit: number): Generator<LogFields>
 function compactError(payload: LogFields) {
   const fields: LogFields = { truncated_for_log_budget: true };
   for (const key of [
-    "event", "kind", "provider_call_id", "request_id", "project_id", "operation_id", "trace_id", "span_id",
+    "event", "kind", "provider_call_id", "request_id", "project_id", "operation_id", "trace_id", "span_id", "app_trace_id", "app_span_id", "app_parent_span_id", "app_trace_flags", "attempt_id", "cf_ray", "method", "route",
     "provider", "operation", "job", "outcome", "error_code", "provider_error_code", "provider_error_type", "sqlstate",
   ]) {
     if (Object.hasOwn(payload, key)) fields[key] = cleanSingleLine(payload[key], key.endsWith("_code") ? 128 : 64);
   }
   if (Object.hasOwn(payload, "attempt")) fields.attempt = safeUsageValue(payload.attempt);
   if (Object.hasOwn(payload, "http_status")) fields.http_status = safeHttpStatus(payload.http_status);
+  if (Object.hasOwn(payload, "duration_ms")) fields.duration_ms = safeUsageValue(payload.duration_ms);
+  if (Object.hasOwn(payload, "occurred_at_ms")) fields.occurred_at_ms = safeUsageValue(payload.occurred_at_ms);
   return fields;
 }
 
@@ -383,8 +389,11 @@ export function emitStructuredLog(
   level: "info" | "error" = "info",
 ): void {
   diagnose(() => {
+    const context = currentAppTrace();
+    if (context) payload = { app_trace_id: context.traceId, app_span_id: context.spanId,
+      app_trace_flags: context.traceFlags, ...payload };
     const header = Object.fromEntries(
-      ["event", "provider_call_id", "kind", "project_id", "operation_id", "outcome", "trace_id", "span_id"]
+      ["event", "provider_call_id", "kind", "project_id", "operation_id", "attempt_id", "outcome", "trace_id", "span_id", "app_trace_id", "app_span_id", "app_parent_span_id"]
         .filter((key) => Object.hasOwn(payload, key)).map((key) => [key, payload[key]]),
     );
     const line = JSON.stringify(boundedLogShape(payload) ? payload
@@ -399,8 +408,13 @@ export function emitStructuredLog(
     if (budget) {
       const fullBytes = lines.reduce((sum, line) => sum + utf8ByteLength(line) + 1, 0);
       let bytes = fullBytes;
-      let allowance: "remaining" | "billingRemaining" | "errorRemaining" = "remaining";
-      if (level === "error" && bytes > budget.remaining) {
+      let allowance: "remaining" | "billingRemaining" | "errorRemaining" | "completionRemaining" = "remaining";
+      if ((payload.event === "http_request_complete" || payload.event === "http_request_error") && bytes > budget.remaining) {
+        const compact = JSON.stringify(compactError(payload));
+        lines = [compact]; bytes = utf8ByteLength(compact) + 1;
+        allowance = "completionRemaining";
+      }
+      if (level === "error" && allowance === "remaining" && bytes > budget.remaining) {
         const billing = payload.operation === "billing_debit" ||
           (typeof header.event === "string" && BILLING_FAILURE_EVENTS.has(header.event));
         allowance = billing ? "billingRemaining" : "errorRemaining";

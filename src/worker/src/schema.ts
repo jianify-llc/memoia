@@ -30,6 +30,26 @@ const vector1536 = customType<{ data: number[]; driverData: string }>({
 
 export const memoia = pgSchema("memoia");
 
+export const taskTraceSourcesInMemoia = memoia.table("task_trace_sources", {
+  taskId: uuid("task_id").notNull(),
+  generation: text().notNull().default("0"),
+  sourceRef: text("source_ref").notNull(),
+  traceId: text("trace_id").notNull(),
+  parentSpanId: text("parent_span_id").notNull(),
+  traceFlags: text("trace_flags").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).defaultNow().notNull(),
+}, (table): PgTableExtraConfigValue[] => [
+  primaryKey({ name: "task_trace_sources_pkey", columns: [table.taskId, table.generation, table.sourceRef, table.traceId, table.parentSpanId] }),
+  foreignKey({ name: "task_trace_sources_task_id_fkey", columns: [table.taskId], foreignColumns: [memoryOperationsInMemoia.id] }).onDelete("cascade"),
+  index("task_trace_sources_trace_idx").on(table.traceId, table.taskId, table.generation),
+  index("task_trace_sources_chg_idx").on(table.generation, table.taskId).where(sql`${table.generation} LIKE 'chg:%'`),
+  check("task_trace_sources_generation_check", sql`${table.generation} ~ '^[!-~]{1,128}$'`),
+  check("task_trace_sources_source_ref_check", sql`${table.sourceRef} ~ '^[!-~]{1,128}$'`),
+  check("task_trace_sources_trace_id_check", sql`${table.traceId} ~ '^[0-9a-f]{32}$' AND ${table.traceId} <> repeat('0',32)`),
+  check("task_trace_sources_parent_span_id_check", sql`${table.parentSpanId} ~ '^[0-9a-f]{16}$' AND ${table.parentSpanId} <> repeat('0',16)`),
+  check("task_trace_sources_trace_flags_check", sql`${table.traceFlags} IN ('00','01')`),
+]).enableRLS();
+
 export const memoryFactsInMemoia = memoia.table(
   "memory_facts",
   {

@@ -30,6 +30,7 @@ const failedLegacy = "00000000-0000-4000-8000-000000000008";
 async function command(...args: string[]) {
   return run(process.execPath, ["--import", "tsx", script, ...args], {
     timeout: 10_000,
+    env: { ...process.env, MEMOIA_TRACE_SAME_OWNER: "1" },
   });
 }
 async function expectFailure(args: string[], pattern: RegExp) {
