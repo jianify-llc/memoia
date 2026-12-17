@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 470" role="img" aria-labelledby="title desc">
+  <title id="title">Illustrative memory example</title>
+  <desc id="desc">The example message “I enjoy cycling and reading” could produce the Fact “Enjoys cycling”, linked back to message preference-1. This is an illustration, not a recorded result.</desc>
+  <rect width="720" height="470" rx="24" fill="#f0f7ff"/>
+  <text x="40" y="53" fill="#28527a" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="30" font-weight="600">Illustrative example</text>
+  <rect x="40" y="82" width="640" height="128" rx="16" fill="#fff" stroke="#bdd8f1" stroke-width="2"/>
+  <text x="66" y="126" fill="#28527a" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600">MESSAGE ID · preference-1</text>
+  <text x="66" y="173" fill="#173054" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="34">“I enjoy cycling and reading.”</text>
+  <path d="M75 211v36m-12-12 12 12 12-12" fill="none" stroke="#3395ef" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="40" y="255" width="640" height="172" rx="16" fill="#fff" stroke="#bdd8f1" stroke-width="2"/>
+  <path d="M41 274a19 19 0 0 1 19-19h4v172h-4a19 19 0 0 1-19-19z" fill="#3395ef"/>
+  <text x="86" y="301" fill="#28527a" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29" font-weight="600">POSSIBLE FACT</text>
+  <text x="86" y="350" fill="#173054" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="34">“Enjoys cycling.”</text>
+  <text x="86" y="398" fill="#28527a" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" font-size="29">Supporting message: preference-1</text>
+</svg>
