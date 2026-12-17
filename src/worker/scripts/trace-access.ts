@@ -1,7 +1,7 @@
 import type pg from "pg";
 
 const table = '"memoia"."task_trace_sources"';
-const privileges = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] as const;
+const basePrivileges = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"] as const;
 
 /** Runs inside the migration transaction, as the existing table owner. */
 export async function traceAccess(db: pg.Client, create: boolean, env: NodeJS.ProcessEnv = process.env) {
@@ -51,11 +51,11 @@ export async function traceAccess(db: pg.Client, create: boolean, env: NodeJS.Pr
     { policyname: "trace_service_read", cmd: "SELECT", roles: [runtime], qual: "true", with_check: null },
   ] : [];
   if (JSON.stringify(policies) !== JSON.stringify(expected)) throw new Error("Trace table policies differ from expected");
-  const roles = (await db.query(`SELECT rolname FROM pg_roles WHERE rolcanlogin AND NOT rolsuper AND rolname<>$1`, [owner.owner])).rows;
-  const roleSetSupported = runtime
-    ? Number((await db.query("SHOW server_version_num")).rows[0].server_version_num) >= 160000
-    : false;
-  for (const { rolname } of roles) {
+  const roles = (await db.query(`SELECT rolname,rolbypassrls FROM pg_roles WHERE rolcanlogin AND NOT rolsuper AND rolname<>$1`, [owner.owner])).rows;
+  const serverVersion = Number((await db.query("SHOW server_version_num")).rows[0].server_version_num);
+  const roleSetSupported = serverVersion >= 160000;
+  const privileges: readonly string[] = serverVersion >= 170000 ? [...basePrivileges, "MAINTAIN"] : basePrivileges;
+  for (const { rolname, rolbypassrls } of roles) {
     if (runtime && rolname !== runtime && (await db.query("SELECT pg_has_role($1,$2,'MEMBER') AS member", [rolname, runtime])).rows[0].member) {
       // A login may SET to an intermediate role that inherits the runtime role.
       // MEMBER is the conservative fallback on PostgreSQL 15, which lacks SET.
@@ -68,9 +68,30 @@ export async function traceAccess(db: pg.Client, create: boolean, env: NodeJS.Pr
     }
     const effective = (await db.query(`SELECT ${privileges.map((_, i) => `has_table_privilege($1,$2,$${i+3}) AS p${i}`).join(',')}`,
       [rolname, table, ...privileges])).rows[0];
-    const allowed = rolname === runtime ? new Set(["SELECT","INSERT","DELETE"]) : new Set<string>();
+    const globalRead = rolname !== runtime && effective.p0 &&
+      (await db.query("SELECT pg_has_role($1,'pg_read_all_data','USAGE') AS usable", [rolname])).rows[0].usable;
+    const allowed = rolname === runtime ? new Set(["SELECT","INSERT","DELETE"]) :
+      new Set<string>(globalRead ? ["SELECT"] : []);
     if (privileges.some((privilege, i) => effective[`p${i}`] !== allowed.has(privilege)))
       throw new Error("Effective trace table privileges differ from expected");
+    if (rolname !== runtime) {
+      const reachable = roleSetSupported ? "SET" : "MEMBER";
+      const writes = privileges.filter((privilege) => privilege !== "SELECT");
+      const ownerParam = writes.length + 3, runtimeParam = ownerParam + 1;
+      const elevated = (await db.query(`SELECT EXISTS (
+        SELECT 1 FROM pg_roles reachable JOIN pg_attribute a ON a.attrelid=$2::regclass
+          AND a.attnum>0 AND NOT a.attisdropped
+        WHERE pg_has_role($1,reachable.rolname,'${reachable}') AND (
+          ${writes.map((_, i) => `has_table_privilege(reachable.rolname,$2,$${i + 3})`).join(" OR ")}
+          OR has_column_privilege(reachable.rolname,$2,a.attname,'INSERT')
+          OR has_column_privilege(reachable.rolname,$2,a.attname,'UPDATE')
+          OR has_column_privilege(reachable.rolname,$2,a.attname,'REFERENCES')
+          OR ($${runtimeParam + 1}::boolean AND has_table_privilege(reachable.rolname,$2,'SELECT') AND (
+            reachable.rolsuper OR reachable.rolbypassrls OR reachable.rolname=$${ownerParam}
+            OR pg_has_role(reachable.rolname,$${runtimeParam},'USAGE'))))
+      ) AS elevated`, [rolname, table, ...writes, owner.owner, runtime ?? owner.owner, !(globalRead && rolbypassrls)])).rows[0].elevated;
+      if (elevated) throw new Error("Login can assume a role with broader trace table access");
+    }
     const extraColumns = await db.query(`SELECT EXISTS (SELECT 1 FROM pg_attribute a
       WHERE a.attrelid=$2::regclass AND a.attnum>0 AND NOT a.attisdropped
       AND ((has_column_privilege($1,$2,a.attname,'SELECT') AND NOT has_table_privilege($1,$2,'SELECT'))
