@@ -854,7 +854,8 @@ test("physical Fact and maintenance attempts report safe request and response su
 test("Fact flush stops at an output-limited append and recovers the same overlapping range", async (t) => {
   const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
   t.after(() => db.close());
-  t.mock.method(console, "info", () => {});
+  const logs: Array<Record<string, unknown>> = [];
+  t.mock.method(console, "info", (value: unknown) => { logs.push(JSON.parse(String(value))); });
   const scope = { userId: crypto.randomUUID(), projectId: "p" };
   const id = crypto.randomUUID(), appendId = crypto.randomUUID(), laterId = crypto.randomUUID(), owner = crypto.randomUUID();
   const operation = {
@@ -885,7 +886,27 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   const counters: unknown[][] = [];
   const queued: unknown[] = [];
   const rangeChecks: { id: string; status: string; input_revision: string; remaining_ms: number | null }[][] = [];
-  const query: Database["query"] = async (sql, values = []) => {
+  const traceCalls: { sql: string; values: unknown[] }[] = [];
+  const queryErrors: unknown[] = [];
+  const sourceFor = (sourceId: string) => sourceId === appendId
+    ? { traceId: "1".repeat(32), spanId: "2".repeat(16) }
+    : { traceId: "3".repeat(32), spanId: "4".repeat(16) };
+  const traceReadSql = `SELECT t.task_id,t.generation,t.source_ref,t.trace_id,t.parent_span_id,t.trace_flags
+       FROM "memoia"."task_trace_sources" t JOIN (
+         SELECT DISTINCT task_id,generation COLLATE "C" AS generation
+         FROM jsonb_to_recordset($1::jsonb) AS r(task_id uuid,generation text)
+       ) k USING (task_id,generation)`;
+  const traceWriteSql = `WITH inserted AS (
+       INSERT INTO "memoia"."task_trace_sources"
+         (task_id,generation,source_ref,trace_id,parent_span_id,trace_flags)
+       SELECT task_id,generation,source_ref,trace_id,parent_span_id,trace_flags
+       FROM jsonb_to_recordset($1::jsonb) AS r(task_id uuid,generation text,
+         source_ref text,trace_id text,parent_span_id text,trace_flags text)
+       ORDER BY task_id,generation COLLATE "C",source_ref COLLATE "C",
+         trace_id COLLATE "C",parent_span_id COLLATE "C",trace_flags
+       ON CONFLICT DO NOTHING RETURNING 1
+       ) SELECT count(*)::int AS added FROM inserted`;
+  const queryImpl: Database["query"] = async (sql, values = []) => {
     let rows: unknown[] = [];
     let rowCount = 1;
     if (sql.startsWith("SELECT request FROM")) rows = [operation];
@@ -967,14 +988,27 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
         item.generation++;
       }
       rowCount = appends.length;
+      rows = appends.map((item) => ({ id: item.id, generation: item.generation, input_count: item.request.messages.length }));
     } else if (sql.includes("SET request=request-'fact_draft'")) {
       // The simulated input is still unprocessed, so the draft is usable on recovery.
       rowCount = 0;
     } else if (sql.includes("SET status='pending',finished_at=NULL")) {
       assert.deepEqual(values, [id]);
+      traceCalls.push({ sql: "recover", values: [...values] });
       task.status = "pending";
       task.last_failure = null;
       rows = [task];
+    } else if (sql === "SAVEPOINT memoia_trace_batch" || sql === "RELEASE SAVEPOINT memoia_trace_batch" ||
+      sql === "ROLLBACK TO SAVEPOINT memoia_trace_batch") {
+      traceCalls.push({ sql, values: [...values] });
+    } else if (sql === traceReadSql) {
+      traceCalls.push({ sql: "read", values: [...values] });
+      rows = appends.map((item) => ({ task_id: item.id, generation: "origin:0", source_ref: item.id,
+        trace_id: sourceFor(item.id).traceId, parent_span_id: sourceFor(item.id).spanId, trace_flags: "01" }));
+      rowCount = rows.length;
+    } else if (sql === traceWriteSql) {
+      traceCalls.push({ sql: "write", values: [...values] });
+      rows = [{ added: appends.length }];
     } else if (sql.includes("SET status='queued',dispatch_attempts=")) {
       assert.deepEqual(values, [id, null]);
       task.status = "queued";
@@ -984,7 +1018,24 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
     } else assert.fail(`Unexpected SQL: ${sql}`);
     return { rows: rows as never, rowCount, command: "", oid: 0, fields: [] };
   };
+  const query: Database["query"] = async (sql, values = []) => {
+    try { return await queryImpl(sql, values); }
+    catch (error) { queryErrors.push(error); throw error; }
+  };
   db.query = query;
+  const traceReads: unknown[][] = [];
+  db.queryTrace = async (sql, values = []) => {
+    try {
+      assert.ok(sql.startsWith("SELECT o.request->'append_operation_ids' AS manifest, inputs.expected, inputs.total, inputs.accounted,"));
+      assert.ok(sql.includes("WHERE o.id=$1 AND o.user_id=$2 AND o.project_id=$3 AND o.kind='fact_flush'"));
+      traceReads.push([...values]);
+      const expected = appends.map((item) => `${item.id}:${item.generation}`);
+      const rows = appends.map((item) => ({ manifest: operation.request.append_operation_ids,
+        expected, total: appends.length, accounted: appends.length, revision: operation.request.input_revision,
+        source_ref: `${item.id}:${item.generation}`, trace_id: sourceFor(item.id).traceId, parent_span_id: sourceFor(item.id).spanId, trace_flags: "01" }));
+      return { rows: rows as never, rowCount: rows.length, command: "", oid: 0, fields: [] };
+    } catch (error) { queryErrors.push(error); throw error; }
+  };
   db.transaction = async (work) => work({ query });
   const inputs: string[] = [];
   const runtime = {
@@ -1010,6 +1061,7 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   };
   const wakeup = { kind: "fact_flush", operation_id: id, user_id: scope.userId, project_id: scope.projectId } as const;
   await consumeFactFlush(runtime, wakeup);
+  assert.equal(traceReads.length, 1);
   assert.equal(append.status, "failed");
   assert.equal(append.available_at, null);
   assert.deepEqual(append.error, { code: "fact_output_limit", retryable: true });
@@ -1018,6 +1070,7 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   assert.equal(later.status, "processing");
   assert.equal(task.status, "manual");
   await consumeFactFlush(runtime, wakeup);
+  assert.equal(traceReads.length, 1);
   assert.equal(inputs.length, 1);
   assert.ok(inputs[0].includes("msg_stoploss") && !inputs[0].includes("msg_later"));
   assert.deepEqual(counters, [[["llm_input_tokens", "llm_output_tokens"], [21, 32_768]]]);
@@ -1025,6 +1078,17 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   assert.equal(recovered.operation_id, id);
   assert.equal(recovered.status, "processing");
   assert.deepEqual(queued, [wakeup]);
+  assert.deepEqual(queryErrors, []);
+  assert.deepEqual(traceCalls.map(({ sql }) => sql), ["recover", "SAVEPOINT memoia_trace_batch", "read", "write", "RELEASE SAVEPOINT memoia_trace_batch"]);
+  assert.deepEqual(traceCalls[0].values, [id]);
+  assert.deepEqual(traceCalls[1].values, []);
+  assert.deepEqual(traceCalls[4].values, []);
+  assert.deepEqual(JSON.parse(String(traceCalls[2].values[0])), appends.map((item) => ({ task_id: item.id, generation: "origin:0" })));
+  assert.equal(traceCalls[2].values.length, 1);
+  assert.deepEqual(JSON.parse(String(traceCalls[3].values[0])), appends.map((item) => ({
+    task_id: id, generation: "fact:0", source_ref: `${item.id}:1`, trace_id: sourceFor(item.id).traceId, parent_span_id: sourceFor(item.id).spanId, trace_flags: "01",
+  })));
+  assert.equal(traceCalls[3].values.length, 1);
   assert.equal(append.request.fact_draft?.draft, draft);
   await consumeFactFlush(runtime, wakeup);
   assert.equal(inputs.length, 3);
@@ -1032,6 +1096,17 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
   assert.ok(inputs[2].includes("msg_later") && !inputs[2].includes("msg_stoploss"));
   assert.ok(append.request.fact_prepared);
   assert.equal(later.error?.code, "fact_output_limit");
+  assert.deepEqual(queryErrors, []);
+  assert.deepEqual(traceReads, [[id, scope.userId, scope.projectId], [id, scope.userId, scope.projectId]]);
+  const restored = logs.filter((entry) => entry.event === "task_trace_restored");
+  assert.equal(restored.length, 2);
+  for (const [index, entry] of restored.entries()) {
+    assert.equal(entry.source_status, "complete");
+    assert.equal(entry.link_count, 2);
+    assert.equal(entry.snapshot_generation, "fact:0");
+    assert.equal(entry.snapshot_ref_count, 2);
+    assert.deepEqual(entry.snapshot_refs, appends.map((item) => `${item.id}:${index}`));
+  }
   assert.equal(rangeChecks.length, 3);
   for (const check of rangeChecks) {
     assert.deepEqual(check.map(({ id }) => id), operation.request.append_operation_ids);
