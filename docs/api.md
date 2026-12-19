@@ -148,7 +148,9 @@ DELETE users/{uid}/sources/messages/by-id?source_id=… 接收用户定位、mes
 
 删除 Event 只删除该事件及派生索引，不改变 Fact 或画像；保存被删除事件 ID 墓碑，后台不能复活该 ID。人工修改递增 version 并保留证据关联，后台旧版本提交失败，不承诺人工文本永远不被后续正常整理替换。
 
-Profile/Event 鼓励基于当前有效 Fact 作有用的推断，而非仅摘抄。Profile 可归纳特点和关系模式，在现有正文中用“可能／倾向于”等表达区分推断与明确描述，不新增字段。Event 的 title/summary/keywords/event_time/location/content 保留有依据的经历，未知为空；可能的原因、动机、影响或意义放入 interpretation。两者都须直接关联作为判断依据的 Fact；派生解释不能回写 Fact 或成为另一条记忆的独立证据，依据修改或删除后须重新判断推断是否成立。同人物/关键词不自动合并故事，Fact 与 Event 多对多。原文已清除，遗漏的具体经历不能靠推断补造。
+Profile 可根据当前有效 Fact 归纳用户的特点和关系模式。用户明确说过的偏好按原意和适用范围记录。没有明说的倾向，结合处境、反应和主动选择，有八九成把握且对后续理解用户有用时就可以写入。用“可能”“倾向于”等词区分推断和明确陈述。这个尺度用于判断是否值得记，不新增分数或字段。几种解释同样有力时，保留都有依据的部分。
+
+Event 的 title/summary/keywords/event_time/location/content 保留有依据的经历，未知为空。可能的原因、动机、影响或意义放入 interpretation。Profile 和 Event 都须直接关联作为判断依据的 Fact。派生解释不能回写 Fact 或成为另一条记忆的独立证据，依据修改或删除后须重新判断推断是否成立。同人物或关键词不自动合并故事，Fact 与 Event 多对多。原文已清除，遗漏的具体经历不能靠推断补造。
 
 Fact 抽取只产生事实，不重复生成 Event 标签或画像分类。Fact-first search 使用 Fact 向量；独立 events/query 使用 Event 向量。维护发布前批量生成新增或索引文本变更的 Event 向量。每条 Event 将正文、证据和向量一起写入。供应商失败沿原维护回执重试。人工编辑仅在索引文本变化时同步生成向量；已有依据正在撤回维护中的 Event 暂不允许修改索引文本。只改解读等字段时保留原向量。Loop 与人工 Event 路径共用 factual title/summary/keywords/event_time/location/content 的索引文本，旧 event_tip/profile_delta/tag 保留兼容，不把 interpretation 当成事实索引正文。显式关闭 embedding 时仅词法查询。
 
