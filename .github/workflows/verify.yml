@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '22'
-      - run: corepack enable && corepack prepare pnpm@10.12.4 --activate
+      - run: corepack enable && corepack prepare pnpm@10.34.10 --activate
       - run: pnpm install --frozen-lockfile && pnpm check && pnpm build
         working-directory: src/worker
       - run: pnpm install --frozen-lockfile && pnpm check:generated && pnpm build && pnpm test:types

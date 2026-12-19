@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '22'
-      - run: corepack enable && corepack prepare pnpm@10.12.4 --activate
+      - run: corepack enable && corepack prepare pnpm@10.34.10 --activate
       - run: pnpm install --frozen-lockfile
         working-directory: src/worker
       - name: Check current test SHA again before publication

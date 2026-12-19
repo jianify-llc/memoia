@@ -12,7 +12,7 @@ Memoia is a memory service that turns application messages into searchable Facts
 
 This example sends one synthetic message and, for a fresh append, starts Fact extraction. You need a running Memoia service, a project credential, and a user already created in that project. The service also needs its configured database and model provider; extraction can incur provider charges. See [deployment](deploy/README.md) for setup.
 
-From a checkout, with Node.js 22 and pnpm 10.12.4 installed:
+From a checkout, with Node.js 22 and pnpm 10.34.10 installed:
 
 ```sh
 pnpm --dir sdks/typescript \

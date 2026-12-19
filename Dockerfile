@@ -1,6 +1,6 @@
 FROM node:24-alpine@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS build
 WORKDIR /app/src/worker
-RUN corepack enable && corepack prepare pnpm@10.12.4 --activate
+RUN corepack enable && corepack prepare pnpm@10.34.10 --activate
 COPY src/worker/package.json src/worker/pnpm-lock.yaml ./
 COPY src/worker/patches ./patches
 COPY src/worker/vendor ./vendor

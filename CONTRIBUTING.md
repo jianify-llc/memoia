@@ -1,6 +1,6 @@
 # Contributing
 
-Use Node.js 22 and pnpm 10.12.4. Install frozen dependencies in `src/worker`, `sdks/typescript` and `src/mcp`. Build the SDK before installing its local MCP consumer. No Python runtime or tools are required.
+Use Node.js 22 and pnpm 10.34.10. Install frozen dependencies in `src/worker`, `sdks/typescript` and `src/mcp`. Build the SDK before installing its local MCP consumer. No Python runtime or tools are required.
 
 Read [AGENTS.md](AGENTS.md), [development](docs/development.md), the affected API contracts and the [migration guide](docs/guide/typescript-worker-migration.md). Preserve others' working-tree changes. Prefer small business functions and existing PostgreSQL/Legato primitives over additional orchestration layers.
 

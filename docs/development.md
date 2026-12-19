@@ -4,7 +4,7 @@ The service code is `src/worker`. Cloudflare HTTP/Queue/Cron and Node HTTP/polli
 
 ## Local setup
 
-Install Node.js 22 and pnpm 10.12.4 (Docker and PostgreSQL client tools are only needed for explicit full real-database verification or local Docker deployment). Install each package with `pnpm install --frozen-lockfile`. In the Worker package use `pnpm check`, `pnpm test`, `pnpm build` and `pnpm dev`. A dry-run build uploads nothing.
+Install Node.js 22 and pnpm 10.34.10 (Docker and PostgreSQL client tools are only needed for explicit full real-database verification or local Docker deployment). Install each package with `pnpm install --frozen-lockfile`. In the Worker package use `pnpm check`, `pnpm test`, `pnpm build` and `pnpm dev`. A dry-run build uploads nothing.
 
 `pnpm build:node` bundles the Node API, maintenance worker and migration CLI with the same Prompt files and SQL migrations. Production Docker uses Node 24. Its Compose stack runs its own PostgreSQL/pgvector; Supabase/Hyperdrive remains the Cloudflare deployment path. See the [Docker setup](../deploy/README.md#docker-independent-postgresql) for explicit initialization and startup.
 

@@ -44,7 +44,7 @@ Memoia 使用 TypeScript Worker。普通 push 不触发发布；Test 仅在明�
 
 ## 本地验证和推送
 
-分别在 `src/worker`、`sdks/typescript` 和 `src/mcp` 安装 Node 22 与 pnpm 10.12.4 的冻结依赖（`pnpm install --frozen-lockfile`）。常规无容器验证与默认 Test 推送不依赖 Docker、PostgreSQL 客户端工具或真实数据库：
+分别在 `src/worker`、`sdks/typescript` 和 `src/mcp` 安装 Node 22 与 pnpm 10.34.10 的冻结依赖（`pnpm install --frozen-lockfile`）。常规无容器验证与默认 Test 推送不依赖 Docker、PostgreSQL 客户端工具或真实数据库：
 
 ```sh
 src/worker/node_modules/.bin/tsx scripts/verify.ts offline
