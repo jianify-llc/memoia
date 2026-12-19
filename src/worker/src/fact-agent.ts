@@ -456,7 +456,7 @@ export async function runFactAgent(
       tool({
         name: "check_facts",
         description:
-          "Check current draft coverage, evidence references and recorded time.",
+          "Return the draft, missing user message IDs and any issue found with coverage, evidence links or event times.",
         parameters: z.object({}),
         errorFunction: null,
         execute: async () => inRound(async () => {

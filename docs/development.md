@@ -32,6 +32,16 @@ Platform adapters assemble the common Runtime. Only the Cloudflare adapter resol
 
 Dependency versions and security overrides live in package manifests/locks. The scoped esbuild override patches Drizzle's legacy loader without changing the ORM or migration format; validate it with isolated schema generation. SDK validator generation uses the locked AJV version and must preserve the OpenAPI contract when regenerated. Audit development tools separately from shipped production dependencies; an audit result does not establish model quality or deployment acceptance.
 
+## Writing and reviewing memory prompts
+
+Edit the local Chinese reading copy in `src/worker/prompts/reference-zh/` and the shipped English instructions in `src/worker/prompts/` together. Compare the examples with the actual tool inputs and schemas. The English files are bundled at build time. Check `src/worker/src/default-topics.json` in both languages and check whether a project replaces the defaults before attributing a result to them.
+
+- State the decision where the agent makes it. Give a short example on each side of a distinction the agent keeps missing. Repeated instructions with the same example can teach an unintended habit.
+- Trace each person, action, outcome, date and degree of certainty in the preferred answer to its source. “The clinic may arrange a follow-up” leaves the patient unnamed. A timestamp dates the message. An event needs its own time evidence.
+- For each support group, remove one message mentally. A later independent confirmation can still support the visit even if the only source for its date is gone. A pronoun that depends on the removed message needs review. Check the remaining evidence before editing a profile or event.
+- Preserve the scope of a request. “Just listen today” applies today. “When I vent, please listen” can establish an ongoing preference in one message. A work schedule can explain an early start without implying that the user enjoys it.
+- Validate structured examples against the runtime parser. Keep worked examples for regression and use different conversations to assess generalization. Report what was checked locally and which outcomes were observed from a model.
+
 ## Database statements and transactions
 
 The rules below define the target for implementation and review. Verify each affected entry point against them.
