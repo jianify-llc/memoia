@@ -137,6 +137,64 @@ test("shared maintenance SDK client and OpenAI embedding expose only numeric err
     globalThis.fetch = oldFetch;
   }
 });
+for (const kind of ["fact_extraction", "agent_loop"]) {
+  test(`${kind} flags inconsistent cache usage without changing counts or billing`, async (t) => {
+    t.mock.method(console, "info", () => {});
+    for (const [cached, write, short, long, valid] of [
+      [null, null, null, null, true],
+      [0, 0, null, null, true],
+      [12, 5, 0, 5, true],
+      [4, 5, 2, 1, false],
+      [4, 5, null, null, false],
+      [4, 5, 5, null, false],
+      [4, null, 2, 3, false],
+      [13, 5, 2, 3, false],
+      [18, null, null, null, false],
+    ] as const) {
+      const { runtime, calls } = fixture();
+      const usage = {
+        input_tokens: 17, output_tokens: 3, total_tokens: 20,
+        input_tokens_details: {
+          cached_tokens: cached, cache_write_tokens: write,
+          cache_write_tokens_details: { ttl_30m_tokens: short, ttl_12h_tokens: long },
+        },
+      };
+      await recordUsage(runtime, "p", usage, kind, { userId: "u" });
+      const events = calls.filter((c) => c.sql.includes("INSERT INTO memoia.usage_events"));
+      assert.equal(events.length, 1);
+      const event = JSON.parse(String(events[0].values[3]));
+      assert.equal(event.usage_valid, valid, JSON.stringify(usage));
+      assert.deepEqual(
+        [event.input_tokens, event.output_tokens, event.cached_tokens, event.cache_write_tokens,
+          event.cache_write_30m_tokens, event.cache_write_12h_tokens],
+        [17, 3, cached, write, short, long],
+      );
+      assert.deepEqual(counters(calls), [["llm_input_tokens", 17], ["llm_output_tokens", 3]]);
+      assert.deepEqual(calls.filter((c) => c.sql.includes("UPDATE memoia.billings")).map((c) => c.values), [["p", 20]]);
+    }
+  });
+}
+
+test("Fact usage distinguishes missing totals from invalid totals without failing extraction", async (t) => {
+  t.mock.method(console, "info", () => {});
+  for (const [usage, valid] of [
+    [null, true],
+    [{ input_tokens: 17, output_tokens: 3 }, true],
+    [{ input_tokens: 17, output_tokens: 3, total_tokens: 21 }, false],
+    [errorUsage({ usage: { input_tokens: -1, output_tokens: 3, total_tokens: 2 } }), false],
+  ] as const) {
+    const { runtime, calls } = fixture();
+    await recordUsage(runtime, "p", usage, "fact_extraction", { userId: "u" });
+    const events = calls.filter((c) => c.sql.includes("INSERT INTO memoia.usage_events"));
+    assert.equal(events.length, 1);
+    const event = JSON.parse(String(events[0].values[3]));
+    assert.equal(event.usage_valid, valid, JSON.stringify(usage));
+    assert.deepEqual([event.input_tokens, event.output_tokens], [null, null]);
+    assert.deepEqual(counters(calls), [["llm_usage_unknown", 1]]);
+    assert.equal(calls.some((c) => c.sql.includes("UPDATE memoia.billings")), false);
+  }
+});
+
 test("incomplete, inconsistent and invalid counts never become known or billed", async () => {
   const oldInfo = console.info;
   const cases = [

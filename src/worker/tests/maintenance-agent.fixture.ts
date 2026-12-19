@@ -87,9 +87,15 @@ test("native continuation requires exactly one result for every tool call", asyn
   );
 });
 
-test("final HTTP keeps instructions, caches one public prefix, and continues native results after tier fallback", async (t) => {
+function localDatabase() {
   const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
-  db.transaction = async () => undefined as never;
+  db.query = async () => ({ rows: [], rowCount: 1, command: "INSERT", oid: 0, fields: [] });
+  db.transaction = async (run) => run({ query: db.query });
+  return db;
+}
+
+test("final HTTP keeps instructions, caches one public prefix, and continues native results after tier fallback", async (t) => {
+  const db = localDatabase();
   const spans: Array<Record<string, unknown>> = [];
   const usageLogs: Array<Record<string, unknown>> = [];
   for (const level of ["info", "error"] as const) t.mock.method(console, level, (raw: string) => {
@@ -402,11 +408,9 @@ test("short references are stable across pages and remain independent of compact
 });
 
 function localContext() {
-  const db = new Database("postgresql://unused:unused@127.0.0.1:1/unused");
-  db.transaction = async () => undefined as never;
   const ctx = new MaintenanceContext(
     {
-      db,
+      db: localDatabase(),
       env: {
         OPENAI_API_KEY: "local-mock",
         MEMOIA_CONFIG: '{"llm_prompt_cache_options":true}',
@@ -884,12 +888,17 @@ test("a permanent provider error stays permanent if its usage write reaches the 
   const ctx = localContext();
   let now = Date.now();
   const budget = new SliceBudget(now, undefined, () => now);
-  now = budget.softDeadlineAt - 20;
+  const beforeWrite = budget.softDeadlineAt - 1_000;
+  now = beforeWrite;
   let requests = 0;
-  ctx.runtime.db.transaction = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    now = budget.softDeadlineAt;
-    return undefined as never;
+  const writes: unknown[] = [];
+  const query = ctx.runtime.db.query;
+  ctx.runtime.db.query = async (sql, values = []) => {
+    if (sql.includes("INSERT INTO memoia.usage_events")) {
+      writes.push([values[0], values[1], JSON.parse(String(values[3])).kind, now]);
+      now = budget.softDeadlineAt;
+    }
+    return query(sql, values);
   };
   globalThis.fetch = async () => {
     requests++;
@@ -915,8 +924,10 @@ test("a permanent provider error stays permanent if its usage write reaches the 
         },
         save: async () => {},
       }),
-      (error: unknown) => error instanceof SourceError && !error.retryable,
+      (error: unknown) => error instanceof SourceError && error.code === "model_unavailable" && !error.retryable,
     );
+    assert.deepEqual(writes, [[ctx.claim.projectId, ctx.claim.userId, "agent_loop", beforeWrite]]);
+    assert.equal(now, budget.softDeadlineAt);
     assert.equal(requests, 1);
   } finally {
     globalThis.fetch = original;

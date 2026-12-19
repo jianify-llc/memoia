@@ -579,9 +579,9 @@ export async function recordUsage(
   const input = data?.input_tokens;
   const output = data?.output_tokens;
   const total = data?.total_tokens;
-  const malformed =
-    kind === "agent_loop" &&
-    (data?.invalid_token_usage === true || invalidTokenUsage(data));
+  // Both event kinds report invalid counts. Only maintenance treats them as a task error.
+  const invalidTokens = data?.invalid_token_usage === true || invalidTokenUsage(data);
+  const malformed = kind === "agent_loop" && invalidTokens;
   const invalidCache =
     data?.invalid_cache_usage === true || invalidCacheUsage(data);
   const complete =
@@ -622,7 +622,7 @@ export async function recordUsage(
         model:
           providerMetadata.model ?? providerMetadata.requestedModel ?? null,
         service_tier: providerMetadata.service_tier ?? null,
-        usage_valid: !malformed && !invalidCache,
+        usage_valid: !invalidTokens && !invalidCache && consistentCacheUsage(safeUsageValue(input), details),
         input_tokens: complete ? Number(input) : null,
         output_tokens: complete ? Number(output) : null,
         ...details,
@@ -1231,4 +1231,13 @@ function invalidCacheUsage(data: Record<string, unknown> | null): boolean {
     writes?.ttl_30m_tokens,
     writes?.ttl_12h_tokens,
   ].some((value) => value != null && safeUsageValue(value) === null);
+}
+
+function consistentCacheUsage(input: number | null, cache: ReturnType<typeof summarizeCacheUsage>) {
+  const write = cache.cache_write_tokens ?? 0;
+  if (input !== null && (cache.cached_tokens ?? 0) + write > input) return false;
+  const short = cache.cache_write_30m_tokens;
+  const long = cache.cache_write_12h_tokens;
+  if (short === null && long === null) return write === 0;
+  return short !== null && long !== null && short + long === write;
 }
