@@ -1907,19 +1907,20 @@ try {
     assert.equal(modelCalls, 1);
   });
 
-  await test("provider veto skips immediate fallback and retains the original flush for scheduled recovery", async () => {
+  await test("a failed Standard fallback after a Flex retry veto retains the original flush for recovery", async () => {
     const scope = await user();
     const group = await importGroup(scope, ["retry-paused"]);
     const appendId = group.staged[0]!.operationId;
     const before = await operationState(appendId);
-    let calls = 0;
-    globalThis.fetch = async () => {
-      calls++;
+    const tiers: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      tiers.push(JSON.parse(String(init?.body)).service_tier);
       return Response.json({ error: { message: "stop" } }, {
         status: 503, headers: { "x-should-retry": "false" },
       });
     };
     await consume(runtime, group.message);
+    assert.deepEqual(tiers, ["flex", "default"]);
     const after = await operationState(appendId);
     assert.deepEqual(after.request.messages, before.request.messages);
     assert.deepEqual(after.input_expires_at, before.input_expires_at);
@@ -1930,7 +1931,7 @@ try {
     assert.equal(task.rows[0]?.status, "pending");
     assert.equal(+task.rows[0].next_run_at, +after.available_at);
     await consume(runtime, group.message);
-    assert.equal(calls, 1);
+    assert.deepEqual(tiers, ["flex", "default"]);
     await db.query("UPDATE memoia.memory_operations SET available_at=clock_timestamp() WHERE id=$1", [appendId]);
     await db.query("UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1", [group.id]);
     globalThis.fetch = async () => toolResponse("finish_facts", { candidate: factCandidate("retry-paused") });
@@ -3308,6 +3309,29 @@ try {
       ).rows[0].n,
       1,
     );
+  });
+  await test("maintenance falls back from Flex after a tool call without replaying the tool", async (t) => {
+    const scope = await user();
+    await batch(scope, "added");
+    const op = await flush(runtime, scope, "fallback-after-tool");
+    const requests: Array<{ service_tier: string; previous_response_id?: string; input: unknown }> = [];
+    t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      if (requests.length === 1) return toolResponse("stage_event", {
+        changes: [{ action: "upsert", content: "Visited the library", fact_ids: ["f1"] }],
+      });
+      if (requests.length === 2) return Response.json({ error: { message: "busy" } },
+        { status: 503, headers: { "x-should-retry": "false" } });
+      return response();
+    });
+    await consume(runtime, wake(scope, op.operation_id));
+    assert.deepEqual(requests.map((r) => r.service_tier), ["flex", "flex", "default"]);
+    assert.ok(requests[1].previous_response_id);
+    assert.equal(requests[2].previous_response_id, requests[1].previous_response_id);
+    assert.deepEqual(requests[2].input, requests[1].input);
+    assert.equal((await operationState(op.operation_id)).status, "completed");
+    assert.equal((await db.query("SELECT id FROM memoia.user_events WHERE user_id=$1 AND project_id=$2",
+      [scope.userId, projectId])).rowCount, 1);
   });
   await test("persistent conversation locks retain the original operation for bounded recovery", async () => {
     const scope = await user();

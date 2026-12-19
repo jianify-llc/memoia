@@ -464,7 +464,8 @@ export class MaintenanceModel extends OpenAIResponsesModel {
           error instanceof OpenAI.APIConnectionError ||
           (error instanceof OpenAI.APIError &&
             !isProviderQuotaError(error) &&
-            error.headers?.get("x-should-retry")?.toLowerCase() !== "false" &&
+            // The next attempt after Flex uses Standard. Keep a Standard veto terminal.
+            (tier === "flex" || error.headers?.get("x-should-retry")?.toLowerCase() !== "false") &&
             ([408, 429].includes(error.status ?? 0) ||
               (error.status ?? 0) >= 500 ||
               ((error.status ?? 0) === 400 &&

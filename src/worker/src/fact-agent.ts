@@ -171,14 +171,13 @@ class FactModel extends OpenAIResponsesModel {
           );
         this.budget.assertActive();
         request.signal?.throwIfAborted();
-        // As with document embeddings, skip another request in this attempt.
-        // The original operation keeps its staged input and normal recovery delay.
-        const noImmediateRetry = error instanceof OpenAI.APIError &&
+        // A Flex retry veto rules out another Flex request, but still allows one Standard fallback.
+        const noSameTierRetry = error instanceof OpenAI.APIError &&
           error.headers?.get("x-should-retry")?.toLowerCase() === "false";
         // A local timeout can also occur while validating the lease, before fetch.
         // Only a transport attempt can qualify for a second tier.
         if (
-          tier === "flex" && !noImmediateRetry && diagnostics.capture?.sentAt !== undefined &&
+          tier === "flex" && diagnostics.capture?.sentAt !== undefined &&
           error instanceof OpenAI.APIError &&
           ([408, 429, 500, 502, 503, 504].includes(error.status ?? 0) ||
             error instanceof OpenAI.APIConnectionError ||
@@ -187,7 +186,7 @@ class FactModel extends OpenAIResponsesModel {
           const header = error.headers?.get("retry-after");
           const retryAfterMs = header ? Number(header) * 1000 : NaN;
           if (
-            !waitedForFlex &&
+            !noSameTierRetry && !waitedForFlex &&
             Number.isFinite(retryAfterMs) &&
             retryAfterMs > 0 &&
             !this.budget.shouldYield(retryAfterMs)
@@ -215,7 +214,7 @@ class FactModel extends OpenAIResponsesModel {
               503,
             );
         }
-        if (!noImmediateRetry && this.budget.shouldYield()) throw new FactSoftYield();
+        if (!noSameTierRetry && this.budget.shouldYield()) throw new FactSoftYield();
         if (error instanceof OpenAI.APIError) {
           throw new SourceError(
             "fact_model_unavailable",

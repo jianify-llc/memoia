@@ -1487,7 +1487,7 @@ for (const phase of ["before first send", "between attempts"] as const) {
   });
 }
 
-for (const failure of [408, 429, 500, 502, 503, 504, "connection", "timeout", "retry-after"] as const) {
+for (const failure of [408, 429, 500, 502, 503, 504, "connection", "timeout", "retry-after", "no Flex retry"] as const) {
   test(`Fact retries a sent Flex request with the same input and a fresh check: ${failure}`, async (t) => {
     const h = harness(t, []);
     const check = t.mock.fn(async () => true);
@@ -1508,6 +1508,9 @@ for (const failure of [408, 429, 500, 502, 503, 504, "connection", "timeout", "r
           timer.abort(new DOMException("deadline", "TimeoutError"));
           throw init?.signal?.reason;
         }
+        if (failure === "no Flex retry")
+          return Response.json({ error: { message: "busy" } },
+            { status: 503, headers: { "x-should-retry": "False", "retry-after": "0.001" } });
         return Response.json({ error: { message: "busy" } }, failure === "retry-after"
           ? { status: 503, headers: { "retry-after": "0.001" } } : { status: failure });
       }
@@ -1545,7 +1548,7 @@ test("canceling a sent Fact request while metering its 502 prevents fallback", a
   assert.equal(h.find("INSERT INTO memoia.usage_events").length, 1);
 });
 
-for (const scenario of ["veto Flex", "veto Standard", "Standard outage", "out of time", "auth", "quota"] as const) {
+for (const scenario of ["veto Standard", "Standard outage", "out of time", "auth", "quota"] as const) {
   test(`Fact stops the current round without extra paid attempts: ${scenario}`, async (t) => {
     const h = harness(t, []);
     let now = Date.now();
@@ -1558,7 +1561,7 @@ for (const scenario of ["veto Flex", "veto Standard", "Standard outage", "out of
         now = budget.softDeadlineAt;
       if (scenario === "quota") return Response.json({ error: { code: "insufficient_quota" } }, { status: 429 });
       if (scenario === "auth") return Response.json({ error: { code: "invalid_api_key" } }, { status: 401 });
-      if (scenario === "veto Flex" || (scenario === "veto Standard" && tier === "default"))
+      if (scenario === "veto Standard" && tier === "default")
         return Response.json({ error: { message: "stop" } },
           { status: 503, headers: { "x-should-retry": "False", "retry-after": "0.001" } });
       return Response.json({ error: { message: "busy" } }, { status: 502 });
