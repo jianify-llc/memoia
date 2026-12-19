@@ -28,8 +28,8 @@ test("direct retrieval checks the target's vectors in the account read and meter
       return { rows: [] };
     }
     if (sql.includes("OPERATOR")) semanticReads++;
-    if (sql.startsWith("SELECT e.id")) return { rows: [{ id: factId }] };
-    if (sql.startsWith("SELECT e.*")) return { rows: [{ id: factId, event_data: { title: "coffee" } }] };
+    if (sql.startsWith("SELECT e.id FROM")) return { rows: [{ id: factId }] };
+    if (sql.includes("FROM memoia.user_events e")) return { rows: [{ id: factId, event_data: { title: "coffee" } }] };
     if (sql.startsWith("SELECT event_id,fact_id") || sql.startsWith("SELECT f.id") ||
         sql.startsWith("SELECT id,kind")) return { rows: [] };
     throw new Error(sql);
@@ -109,8 +109,8 @@ test("fact query scopes both ranking and evidence to one project and honors excl
   const query = async (sql: string, values: unknown[] = []) => {
     calls.push({ sql, values });
     if (sql.startsWith("SET TRANSACTION")) return { rows: [] };
-    if (sql.startsWith("SELECT f.id")) return { rows: [{ id: factId }] };
-    if (sql.startsWith("SELECT f.*"))
+    if (sql.startsWith("SELECT f.id FROM")) return { rows: [{ id: factId }] };
+    if (sql.includes("FROM memoia.memory_facts f"))
       return {
         rows: [
           {
@@ -155,7 +155,7 @@ test("fact query scopes both ranking and evidence to one project and honors excl
   );
   assert.equal(result.facts.length, 1);
   assert.equal(result.facts[0].evidence.source_messages[0].message_id, "m1");
-  const rank = calls.find((c) => c.sql.startsWith("SELECT f.id"))!;
+  const rank = calls.find((c) => c.sql.startsWith("SELECT f.id FROM"))!;
   assert.match(rank.sql, /NOT \(f\.id=ANY/);
   assert.deepEqual(rank.values.slice(0, 2), [userId, "alpha"]);
   const evidence = calls.find((c) =>
@@ -172,8 +172,8 @@ test("search without events skips Event reads", async () => {
     if (sql.startsWith("SET TRANSACTION")) return { rows: [] };
     if (sql.startsWith("SELECT profile_config"))
       return { rows: [{ profile_config: null }] };
-    if (sql.startsWith("SELECT f.id")) return { rows: [{ id: factId }] };
-    if (sql.startsWith("SELECT f.*,b.source_id"))
+    if (sql.startsWith("SELECT f.id FROM")) return { rows: [{ id: factId }] };
+    if (sql.includes("FROM memoia.memory_facts f"))
       return {
         rows: [
           {
@@ -260,7 +260,7 @@ test("pending fact changes are not presented as current profile proof", async ()
       };
     if (sql.startsWith("SELECT DISTINCT x.value"))
       return { rows: [{ id: factId }] };
-    if (sql.startsWith("SELECT f.*,b.source_id"))
+    if (sql.includes("FROM memoia.memory_facts f"))
       return { rows: [{ id: factId, source_id: "source" }] };
     throw new Error(sql);
   };

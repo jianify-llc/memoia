@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { Database } from "../src/db";
-import { getBlob, getSource, stageImport } from "../src/facts";
+import { deleteMessages, getBlob, getSource, stageImport } from "../src/facts";
 import { addEvent, deleteEvent, updateEvent } from "../src/management";
+import { countBudgetTokens } from "../src/models";
 import { context, getEvent, getEvents, queryEvents, queryFacts, search } from "../src/retrieval";
 import type { Runtime } from "../src/runtime";
 
@@ -24,10 +25,15 @@ test("direct retrieval scopes vector eligibility, usage and detail pages to the 
   const pages: string[][] = [];
   const runtime = {
     db: {
-      query(sql: string, values: unknown[] = []) {
+      async query(sql: string, values: unknown[] = []) {
         if (sql.startsWith("SELECT") && sql.includes("FROM memoia.users")) checks.push({ sql, values });
-        if (sql.startsWith("SELECT e.*")) pages.push(values.at(-1) as string[]);
-        return db.query(sql, values);
+        const result = await db.query(sql, values);
+        // Inspect columns on the wire before the response mapper can discard anything.
+        const fields = result.fields.map((f) => f.name);
+        assert.ok(!fields.includes("embedding"));
+        const ids = values.at(-1);
+        if (fields.includes("event_data") && Array.isArray(ids)) pages.push(ids);
+        return result;
       },
       vectorSchema: db.vectorSchema.bind(db),
       transaction: () => assert.fail("direct retrieval must use standalone statements"),
@@ -135,8 +141,126 @@ test("direct retrieval scopes vector eligibility, usage and detail pages to the 
     assert.equal(checks.length, 9);
     await explainLastCheck("500 lexical and 500 semantic events");
     await verifyUsage(2);
+    // Listing recent events needs their display fields, never their ranking vectors.
+    assert.equal((await getEvents(runtime, scope, 1, 7)).events.length, 1);
   } finally {
     await db.query("DELETE FROM memoia.projects WHERE project_id IN ($1,$2)", [projectId, otherProject]);
+    await db.close();
+  }
+});
+
+test("swimming: keep corrections, people and negation distinct; a tight budget can lose the correction", async (t) => {
+  const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const projectId = `swim_${randomUUID()}`, userId = randomUUID(), blob = randomUUID();
+  const scope = { userId, projectId };
+  const runtime: Runtime = {
+    db, deadline: Date.now() + 30_000,
+    env: { OPENAI_API_KEY: "", MEMOIA_CONFIG: '{"enable_event_embedding":false}' },
+  };
+  const sources = Array.from({ length: 12 }, (_, i) => `m${String(i + 1).padStart(2, "0")}`);
+  const samples = [
+    { text: "我的游泳课从周二改到周四了。", who: "user", day: "2026-12-17", messages: sources },
+    { text: "朋友小安周二学游泳。", who: "小安", day: "2026-12-15", messages: ["friend"] },
+    { text: "以前我每周二下班去游泳。", who: "user", day: "2026-12-08", messages: ["past"] },
+    { text: "我周末不去游泳，打算去图书馆。", who: "user", day: "2026-12-19", messages: ["weekend"] },
+  ].map((row, i) => ({ ...row, fact: randomUUID(), event: randomUUID(),
+    recorded: new Date(`2026-12-${18 - i}T02:00:00Z`) }));
+  const [correction, friend, past, negative] = samples;
+  try {
+    await db.query("INSERT INTO memoia.projects(id,project_id,project_secret,status) VALUES($1,$2,'local','active')",
+      [randomUUID(), projectId]);
+    await db.query("INSERT INTO memoia.users(id,project_id) VALUES($1,$2)", [userId, projectId]);
+    await db.query("INSERT INTO memoia.memory_sources(user_id,project_id,source_id) VALUES($1,$2,'chat')",
+      [userId, projectId]);
+    await db.query(`INSERT INTO memoia.memory_blobs(id,user_id,project_id,source_id,external_id,message_ids,status)
+      VALUES($1,$2,$3,'chat','chat',$4::jsonb,'active')`,
+      [blob, userId, projectId, JSON.stringify(samples.flatMap((r) => r.messages))]);
+    for (const row of samples) {
+      await db.query(`INSERT INTO memoia.memory_messages(user_id,project_id,source_id,message_id,content_hash,role,occurred_at,time_zone)
+        SELECT $1,$2,'chat',m,repeat('a',64),'user',$3,'Asia/Shanghai' FROM unnest($4::text[]) AS messages(m)`,
+        [userId, projectId, row.recorded, row.messages]);
+      const time = { start: row.day, end: row.day, precision: "day",
+        evidence: [{ message_id: row.messages[0], expression: row.day }] };
+      await db.query(`INSERT INTO memoia.memory_facts(id,user_id,project_id,blob_id,content,subject,reporter,certainty,
+        topic,sub_topic,support_groups,fact_time,occurred_at,created_at,updated_at)
+        VALUES($1,$2,$3,$4,$5,$6,'user','asserted','interests_hobbies','swimming',$7::jsonb,$8::jsonb,$9,$9,$9)`,
+        [row.fact, userId, projectId, blob, row.text, row.who, JSON.stringify([row.messages]), JSON.stringify(time), row.recorded]);
+      await db.query(`INSERT INTO memoia.user_events(id,user_id,project_id,event_data,created_at,updated_at)
+        VALUES($1,$2,$3,$4::jsonb,$5,$5)`,
+        [row.event, userId, projectId, JSON.stringify({ title: "游泳", summary: row.text }), row.recorded]);
+      await db.query("INSERT INTO memoia.memory_event_facts(user_id,project_id,event_id,fact_id) VALUES($1,$2,$3,$4)",
+        [userId, projectId, row.event, row.fact]);
+    }
+
+    const exact = { query: "改到周四", limit: 1 };
+    const fullFact = await queryFacts(runtime, scope, exact);
+    const fullEvent = await queryEvents(runtime, scope, exact);
+    assert.deepEqual(fullFact.facts.map((f) => f.id), [correction.fact]);
+    assert.deepEqual(fullEvent.events.map((e) => e.id), [correction.event]);
+    assert.equal(fullFact.facts[0].source_id, "chat");
+    assert.equal(fullFact.facts[0].blob_id, "chat");
+    assert.deepEqual(fullFact.facts[0].occurred_at, correction.recorded);
+    const { evidence } = fullFact.facts[0];
+    assert.deepEqual(evidence, {
+      fact_id: correction.fact, blob_id: "chat", content: correction.text, topic: "interests_hobbies", sub_topic: "swimming",
+      subject: "user", reporter: "user", certainty: "asserted", revision: 1,
+      created_at: correction.recorded, updated_at: correction.recorded, support_groups: [sources],
+      fact_time: { start: correction.day, end: correction.day, precision: "day",
+        evidence: [{ message_id: sources[0], expression: correction.day }] },
+      source_messages: sources.map((message_id) => ({
+        message_id, recorded_at: correction.recorded.toISOString(), time_zone: "Asia/Shanghai",
+      })),
+    });
+    assert.deepEqual(fullEvent.events[0].created_at, correction.recorded);
+    assert.deepEqual(fullEvent.events[0].updated_at, correction.recorded);
+    assert.deepEqual(fullEvent.events[0].event_data.fact_ids, [correction.fact]);
+    assert.deepEqual(fullEvent.events[0].event_data.evidence, [evidence]);
+    assert.equal(fullEvent.events[0].event_data.summary, correction.text);
+
+    // This is a recall loss, not a successful answer: even limit=1 cannot fit
+    // the correction at 512. A recency query can then surface the friend's class.
+    for (const result of [fullFact, fullEvent]) {
+      const tokens = countBudgetTokens(JSON.stringify(result));
+      t.diagnostic(`12-message correction (${Object.keys(result)[0]}): ${tokens} tokens`);
+      assert.ok(tokens > 512 && tokens <= 1024);
+    }
+    assert.deepEqual(await queryFacts(runtime, scope, { ...exact, max_token_size: 1024 }), fullFact);
+    assert.deepEqual(await queryEvents(runtime, scope, { ...exact, max_token_size: 1024 }), fullEvent);
+    assert.deepEqual(await queryFacts(runtime, scope, { ...exact, max_token_size: 512 }), { facts: [] });
+    assert.deepEqual(await queryEvents(runtime, scope, { ...exact, max_token_size: 512 }), { events: [] });
+    for (const [max_token_size, expected] of [[512, friend], [1024, correction]] as const) {
+      const budget = { limit: 1, max_token_size };
+      const { facts } = await queryFacts(runtime, scope, budget);
+      const { events } = await queryEvents(runtime, scope, budget);
+      assert.deepEqual(facts.map((f) => [f.id, f.evidence.subject]), [[expected.fact, expected.who]]);
+      assert.deepEqual(events.map((e) => e.id), [expected.event]);
+      assert.deepEqual(events[0].event_data.evidence, [facts[0].evidence]);
+    }
+
+    const tuesday = await queryFacts(runtime, scope, { query: "周二", event_before: friend.day });
+    assert.deepEqual(tuesday.facts.map((f) => [f.content, f.evidence.subject]).sort(),
+      [[friend.text, friend.who], [past.text, past.who]].sort());
+    const weekend = await queryEvents(runtime, scope, { query: "不去游泳" });
+    assert.deepEqual(weekend.events.map((e) => e.event_data.summary), [negative.text]);
+    const dated = await queryEvents(runtime, scope, {
+      query: "游泳", event_after: friend.day, event_before: correction.day, exclude_ids: [friend.event],
+    });
+    assert.deepEqual(dated.events.map((e) => e.id), [correction.event]);
+    const recent = await queryFacts(runtime, scope, {
+      recorded_after: friend.recorded.toISOString(), exclude_ids: [friend.fact],
+    });
+    assert.deepEqual(recent.facts.map((f) => f.id), [correction.fact]);
+
+    const withdrawal = await deleteMessages(runtime, scope, "chat", {
+      idempotency_key: "withdraw-correction", message_ids: [sources[0]], allow_model_calls: false,
+    });
+    assert.equal(withdrawal.status, "completed");
+    assert.deepEqual(await queryFacts(runtime, scope, exact), { facts: [] });
+    assert.deepEqual(await queryEvents(runtime, scope, exact), { events: [] });
+    const kept = await queryEvents(runtime, scope, { fact_ids: [friend.fact] });
+    assert.deepEqual(kept.events.map((e) => e.id), [friend.event]);
+  } finally {
+    await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [projectId]);
     await db.close();
   }
 });
@@ -151,7 +275,7 @@ test("search ranks and bounds associated candidates before loading evidence", as
     late = id(2000),
     excludedEvent = id(100),
     excludedProfile = id(101);
-  const reads: Array<{ sql: string; values: unknown[]; count: number; ms: number }> = [];
+  const reads: Array<{ sql: string; values: unknown[]; count: number; ms: number; fields: string[] }> = [];
   let profileReadPending = false;
   let eventReadOverlapped = false;
   let activeReads = 0;
@@ -160,13 +284,14 @@ test("search ranks and bounds associated candidates before loading evidence", as
     query: async (sql: string, values: unknown[] = []) => {
       const profileRead = sql.startsWith("SELECT p.* FROM memoia.user_profiles p");
       if (profileRead) profileReadPending = true;
-      if (sql.startsWith("SELECT e.* FROM memoia.user_events e JOIN ("))
+      if (sql.includes("FROM memoia.user_events e JOIN ("))
         eventReadOverlapped = profileReadPending;
       peakReads = Math.max(peakReads, ++activeReads);
       try {
         const start = performance.now();
         const result = await tx.query(sql, values);
-        reads.push({ sql, values, count: result.rows.length, ms: performance.now() - start });
+        const fields = result.fields.map((f: { name: string }) => f.name);
+        reads.push({ sql, values, count: result.rows.length, ms: performance.now() - start, fields });
         return result;
       } finally {
         activeReads--;
@@ -259,7 +384,7 @@ test("search ranks and bounds associated candidates before loading evidence", as
       ),
     );
     const events = reads.find((x) =>
-      x.sql.includes("SELECT e.* FROM memoia.user_events e JOIN ("),
+      x.sql.includes("FROM memoia.user_events e JOIN ("),
     )!;
     const profiles = reads.find(
       (x) =>
@@ -267,6 +392,7 @@ test("search ranks and bounds associated candidates before loading evidence", as
         x.sql.includes("matched.score"),
     )!;
     assert.equal(events.count, 50);
+    assert.ok(!events.fields.includes("embedding"), "associated events must not return vectors");
     assert.equal(profiles.count, 50);
     assert.equal(eventReadOverlapped, true);
     assert.ok(peakReads <= 3, `search issued ${peakReads} concurrent database reads`);
@@ -276,10 +402,9 @@ test("search ranks and bounds associated candidates before loading evidence", as
       x.sql.startsWith("SELECT event_id,fact_id"),
     )!;
     assert.equal((edges.values[2] as string[]).length, 50);
-    const factReads = reads.filter(({ sql }) =>
-      sql.startsWith("SELECT f.*,b.source_id,b.external_id"),
-    );
+    const factReads = reads.filter(({ fields }) => fields.includes("support_groups"));
     assert.equal(factReads.length, 3);
+    assert.ok(factReads.every(({ fields }) => !fields.includes("embedding")));
 
     const queried = await queryFacts(runtime, { userId, projectId }, { query: "hiking" });
     const publicIds = [["s", "s"], [otherBlob, otherBlob]];

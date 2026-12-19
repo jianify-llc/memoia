@@ -23,6 +23,13 @@ const fact = {
   occurred_at: date,
 };
 
+// Vector scoring belongs in the ranking query. A detail page must not ship
+// any vectors, whether returned explicitly or through a wildcard.
+function checkDetailColumns(sql: string) {
+  const [projection] = sql.split(/\bFROM\b/i, 1);
+  assert.doesNotMatch(projection, /\*|\bembedding\b/i);
+}
+
 test("direct queries reject an impossible response budget before reading candidates", async () => {
   let reads = 0;
   const runtime = {
@@ -46,8 +53,9 @@ test("facts sharing a Source index its message observations once", async () => {
   const page = ids.slice(0, 20);
   let observationsRead = 0;
   const query = async (sql: string) => {
-    if (sql.startsWith("SELECT f.id")) return { rows: page.map((id) => ({ id })) };
-    if (sql.startsWith("SELECT f.*")) {
+    if (sql.startsWith("SELECT f.id FROM")) return { rows: page.map((id) => ({ id })) };
+    if (sql.includes("FROM memoia.memory_facts f")) {
+      checkDetailColumns(sql);
       return {
         rows: page.map((id, i) => ({ ...fact, id, support_groups: [[`m${i}`]] })),
       };
@@ -82,9 +90,10 @@ test("event pages skip filtered and oversized entries, preserve evidence, and st
   const loaded: string[][] = [];
   const query = async (sql: string, values: any[] = []) => {
     assert.deepEqual(values.slice(0, 2), [scope.userId, scope.projectId]);
-    if (sql.startsWith("SELECT e.id"))
+    if (sql.startsWith("SELECT e.id FROM"))
       return { rows: ids.map((id) => ({ id })) };
-    if (sql.startsWith("SELECT e.*")) {
+    if (sql.includes("FROM memoia.user_events e")) {
+      checkDetailColumns(sql);
       const page = values.at(-1) as string[];
       loaded.push(page);
       return {
@@ -105,7 +114,10 @@ test("event pages skip filtered and oversized entries, preserve evidence, and st
           .map((event_id) => ({ event_id, fact_id: factId })),
       };
     if (sql.startsWith("SELECT DISTINCT x.value")) return { rows: [] };
-    if (sql.startsWith("SELECT f.*,b.source_id")) return { rows: [fact] };
+    if (sql.includes("FROM memoia.memory_facts f")) {
+      checkDetailColumns(sql);
+      return { rows: [fact] };
+    }
     if (sql.includes("JOIN memoia.memory_messages"))
       return {
         rows: [{ source_id: "source", message_id: "m1", occurred_at: date, time_zone: null }],
@@ -150,14 +162,14 @@ test("direct queries cap details after fusion and keep the full small-limit wind
       if (sql.startsWith("SELECT profile_config")) return { rows: [{ profile_config: null }] };
       if (sql.startsWith("SELECT") && sql.includes("FROM memoia.users")) return { rows: [{ has_vectors: true }] };
       if (sql.startsWith("INSERT INTO memoia.usage_")) return { rows: [] };
-      if (sql.startsWith("SELECT e.id")) {
+      if (sql.startsWith("SELECT e.id FROM")) {
         assert.ok(sql.endsWith(`LIMIT ${perRank}`));
         const offset = sql.includes("OPERATOR") ? 2 : 1;
         const rows = Array.from({ length: perRank }, (_, i) => ({ id: id(2 * i + offset) }));
         rows[perRank - 1].id = id(2 * perRank);
         return { rows };
       }
-      if (sql.startsWith("SELECT e.*")) {
+      if (sql.includes("FROM memoia.user_events e")) {
         const page = values.at(-1) as string[];
         loaded.push(page);
         return { rows: page.map((eventId) => ({
@@ -194,9 +206,9 @@ test("fact and profile queries hydrate only the first ranked page when limit is 
     const loaded: string[][] = [];
     const query = async (sql: string, values: any[] = []) => {
       assert.deepEqual(values.slice(0, 2), [scope.userId, scope.projectId]);
-      if (sql.startsWith(`SELECT ${kind === "facts" ? "f" : "p"}.id`))
+      if (sql.startsWith(`SELECT ${kind === "facts" ? "f" : "p"}.id FROM`))
         return { rows: ids.map((id) => ({ id })) };
-      if (sql.startsWith(`SELECT ${kind === "facts" ? "f" : "p"}.*`)) {
+      if (sql.includes(kind === "facts" ? "FROM memoia.memory_facts f" : "FROM memoia.user_profiles p")) {
         const page = values.at(-1) as string[];
         loaded.push(page);
         return {
@@ -217,7 +229,7 @@ test("fact and profile queries hydrate only the first ranked page when limit is 
       }
       if (sql.startsWith("SELECT DISTINCT x.value"))
         return { rows: [{ id: factId }] };
-      if (kind === "profiles" && sql.startsWith("SELECT f.*,b.source_id"))
+      if (kind === "profiles" && sql.includes("FROM memoia.memory_facts f"))
         return { rows: [fact] };
       if (sql.includes("JOIN memoia.memory_messages"))
         return {

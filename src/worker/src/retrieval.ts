@@ -94,11 +94,20 @@ export async function pendingFactChanges(
   );
   return new Set(r.rows.map((row) => row.id));
 }
+// Vectors stay in PostgreSQL for ranking. Direct and linked facts expose the same evidence.
+const detailColumns = {
+  facts: `f.id,f.blob_id,f.content,f.topic,f.sub_topic,f.subject,f.reporter,f.certainty,
+    f.revision,f.created_at,f.updated_at,f.support_groups,f.fact_time,f.occurred_at,
+    b.source_id,b.external_id`,
+  events: "e.id,e.event_data,e.created_at,e.updated_at",
+  profiles: "p.*",
+};
+
 async function factRows(tx: Sql, scope: UserScope, ids: string[]) {
   if (!ids.length) return [];
   return (
     await tx.query(
-      `SELECT f.*,b.source_id,b.external_id FROM memoia.memory_facts f JOIN memoia.memory_blobs b
+      `SELECT ${detailColumns.facts} FROM memoia.memory_facts f JOIN memoia.memory_blobs b
     ON b.id=f.blob_id AND b.user_id=f.user_id AND b.project_id=f.project_id
     WHERE f.user_id=$1 AND f.project_id=$2 AND f.id=ANY($3::uuid[])`,
       [...params(scope), ids],
@@ -390,7 +399,7 @@ async function selectedRows(
   const b = pool(kind, scope, input);
   return (
     await tx.query(
-      `SELECT ${b.alias}.*${kind === "facts" ? ",b.source_id,b.external_id" : ""} FROM ${b.from} WHERE ${b.where} AND ${b.alias}.id=ANY($${b.v.length + 1}::uuid[])`,
+      `SELECT ${detailColumns[kind]} FROM ${b.from} WHERE ${b.where} AND ${b.alias}.id=ANY($${b.v.length + 1}::uuid[])`,
       [...b.v, ids],
     )
   ).rows;
@@ -1129,7 +1138,7 @@ export async function getEvents(
   const tx = runtime.db;
   const rows = (
     await tx.query(
-      `SELECT * FROM memoia.user_events WHERE user_id=$1 AND project_id=$2 AND created_at>now()-($3 * interval '1 day') ORDER BY created_at DESC,id LIMIT $4`,
+      `SELECT ${detailColumns.events} FROM memoia.user_events e WHERE user_id=$1 AND project_id=$2 AND created_at>now()-($3 * interval '1 day') ORDER BY created_at DESC,id LIMIT $4`,
       [...params(scope), days, count],
     )
   ).rows;
@@ -1254,7 +1263,7 @@ export async function search(
     input.include_events !== false && ids.length
       ? tx
           .query(
-            `SELECT e.* FROM memoia.user_events e JOIN (
+            `SELECT ${detailColumns.events} FROM memoia.user_events e JOIN (
               SELECT ef.event_id,max(s.score) AS score FROM memoia.memory_event_facts ef
               JOIN unnest($4::uuid[], $5::float8[]) AS s(id,score) ON s.id=ef.fact_id
               WHERE ef.user_id=$1 AND ef.project_id=$2 AND NOT(ef.event_id=ANY($3::uuid[]))

@@ -12,6 +12,19 @@ Explicitly supply local test database URLs when running real-database tests dire
 
 Before the next independent batch or model request, the handler checks elapsed time in memory. At or beyond twelve minutes it finishes the current round, including its tool results, and exits once durable data identifies where to resume. For example, Fact extraction saves newly computed embedding batches still in memory. An already published batch needs no additional write. Maintenance saves each completed model tool round during normal execution so a restart can reuse the response and its tool results. Heartbeats continue through the final write. A completed task closes immediately. An unfinished task keeps its lease until it expires. The scanner clears the matching expired lease, preserves progress and makes the same task eligible for Queue delivery or Node polling without spending the failure budget. Until reclamation wins, the original owner can still renew its lease or publish a result. A failed renewal request is retried at the normal interval. A renewal that matches zero rows confirms the worker has lost ownership. Cloudflare limits a Queue consumer invocation to 15 minutes. If the platform stops it first, the next attempt resumes from the last committed checkpoint. [Cloudflare invocation limits](https://developers.cloudflare.com/workers/platform/limits/#duration)
 
+## Retrieval and message recovery checks
+
+For changes to ranking, evidence loading, filters or token budgets, run the retrieval unit tests and the isolated PostgreSQL fixture from `src/worker`. The database command needs an initialized disposable `MEMOIA_TEST_DATABASE_URL`. Check that the inner tests actually ran. The outer test skips the database fixture when that variable is absent.
+
+```sh
+node --import tsx --test tests/retrieval-budget.test.ts tests/retrieval-query.test.ts tests/profile-batch.test.ts
+node --import tsx --test tests/retrieval-bounded.test.ts
+```
+
+Compare the full result for the same inputs, including the person, correction, negation, time and source messages. Inspect the columns returned by PostgreSQL, statement count and provider calls separately. Ranking still uses vectors in PostgreSQL. Detail reads omit the vector column. In the swimming fixture, 512 tokens cannot fit the user's correction with 12 sources. A friend's earlier plan may then be the first result. The same query at 1,024 tokens retains the correction. This example measures a known tradeoff and does not establish a safe lower budget for other queries. Keep the 500th and 501st candidates distinct when testing the fused ranking limit.
+
+For coordinated Luvel changes, run the consumer's local integration check from a trusted sibling `luvel` checkout with both projects' dependencies installed and Docker authorized. Use `bun --no-env-file --no-install scripts/run-memoia-bridge.ts --memoia-base <full-commit-sha> --plan` to preview selection, then omit `--plan` to run selected checks. Omit `--memoia-base` for a direct run. The fixture checks the installed SDK against this Worker, including a lost receipt, repeated queue deliveries and a withdrawal with a second account as a control. It uses a disposable container from the local `pgvector/pgvector:pg17` image, synthetic messages, in-process requests and simulated model responses. The standalone Memoia checks remain usable without a Luvel checkout.
+
 ## Configuration
 
 Cloudflare Workers require a Hyperdrive binding with query caching disabled, including local Workers development. Node and Docker use an explicit `DATABASE_URL`. Worker secrets include `ACCESS_TOKEN`, `OPENAI_API_KEY` and any separate embedding/billing credential. `MEMOIA_CONFIG` supplies supported service settings as JSON; project settings override model, reasoning, language, topics and Fact-specific selection through the normal management API. Store sensitive gateway headers as secrets. No credentials belong in repository templates or logs.

@@ -74,7 +74,7 @@ function harness(t: TestContext, facts = [survivor, unchanged, joint]) {
       return rows(state.receipt);
     }
     if (sql.startsWith("SELECT * FROM memoia.user_profiles")) return rows({ id: "old-p", content: "unknown", attributes: {} });
-    if (sql.startsWith("SELECT * FROM memoia.user_events")) return rows({ id: "old-e", event_data: { content: "unknown" } });
+    if (sql.includes("FROM memoia.user_events e WHERE") && sql.includes("interval '1 day'")) return rows({ id: "old-e", event_data: { content: "unknown" } });
     if (sql.startsWith("SELECT event_id,fact_id") || sql.startsWith("WITH expired AS") ||
         sql.includes("SELECT DISTINCT ON (o.project_id") || sql.includes("AS due\n")) return rows();
     if (sql.startsWith("SELECT profile_config")) return rows({ profile_config: null });
@@ -212,11 +212,11 @@ test("profiles, events and history supported by B survive when A was in the same
     }
     if (sql.startsWith("SELECT * FROM memoia.user_profiles"))
       return rows(...profiles.map((p) => ({ ...p, attributes: p })));
-    if (sql.startsWith("SELECT * FROM memoia.user_events"))
+    if (sql.includes("FROM memoia.user_events e WHERE") && sql.includes("interval '1 day'"))
       return rows(...events.map((e) => ({ id: e.id, event_data: e })));
     if (sql.startsWith("SELECT event_id,fact_id")) return rows({ event_id: "kept", fact_id: b });
     if (sql.startsWith("SELECT DISTINCT x.value")) return rows();
-    if (sql.startsWith("SELECT f.*,b.source_id") || sql.startsWith("SELECT id::text AS id,revision"))
+    if (sql.includes("FROM memoia.memory_facts f") || sql.startsWith("SELECT id::text AS id,revision"))
       return rows({ ...independent, source_id: source, support_groups: [] });
     return original(sql, args);
   });

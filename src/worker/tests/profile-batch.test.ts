@@ -200,7 +200,7 @@ function createOfflineHarness(options: {
       );
       return { rows: pending.map((id) => ({ id })) };
     }
-    if (sql.startsWith("SELECT f.*,b.source_id")) {
+    if (sql.includes("FROM memoia.memory_facts f")) {
       const ids = values[2] as string[];
       const rows = ids
         .map((id) => options.factsById?.get(id))
