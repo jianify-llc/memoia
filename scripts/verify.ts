@@ -85,6 +85,21 @@ export async function verify(options: VerifyOptions = {}): Promise<VerifyResult>
     await runCommand(cmd, cmdArgs, cwd, { ...env, ...extra });
   }
 
+  async function startContainer(name: string, args: string[]) {
+    const label = `memoia.verify=${randomUUID()}`;
+    try {
+      await run('docker', ['run', '-d', '--rm', '--name', name, '--label', label, ...args]);
+      startedContainers.push(name);
+    } catch (error) {
+      // The daemon may have started the container before the CLI was interrupted.
+      // A failed launch does not establish ownership of an existing container with the same name.
+      const owned = runSync('docker', ['ps', '-aq', '--no-trunc', '--filter', `label=${label}`], env);
+      if (owned.status !== 0) errorLog('Cannot check interrupted container startup', name);
+      else if (owned.stdout?.trim()) startedContainers.push(owned.stdout.trim());
+      throw error;
+    }
+  }
+
   let mainError: unknown;
   let cleanupFailed = false;
   try {
@@ -112,10 +127,8 @@ export async function verify(options: VerifyOptions = {}): Promise<VerifyResult>
         if (result.status !== 0) throw new Error(`${binary} missing from MEMOIA_TEST_PG_TOOLS`);
       }
 
-      startedContainers.push(container);
-      await run('docker', ['run', '-d', '--rm', '--name', container, '-e', 'POSTGRES_USER=memoia_local', '-e', 'POSTGRES_PASSWORD=memoia_local', '-e', 'POSTGRES_DB=worker_verify', '-p', '127.0.0.1::5432', 'pgvector/pgvector:pg17']);
-      startedContainers.push(redisContainer);
-      await run('docker', ['run', '-d', '--rm', '--name', redisContainer, '-p', '127.0.0.1::6379', 'redis:7.4']);
+      await startContainer(container, ['-e', 'POSTGRES_USER=memoia_local', '-e', 'POSTGRES_PASSWORD=memoia_local', '-e', 'POSTGRES_DB=worker_verify', '-p', '127.0.0.1::5432', 'pgvector/pgvector:pg17']);
+      await startContainer(redisContainer, ['-p', '127.0.0.1::6379', 'redis:7.4']);
 
       let ready = false;
       for (let i = 0; i < 60 && !cancelled; i++) {
@@ -171,7 +184,8 @@ export async function verify(options: VerifyOptions = {}): Promise<VerifyResult>
     for (const signal of signals) process.off(signal, cancel);
     if (child?.pid && cancelled && process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
     for (const name of startedContainers) {
-      const cleanup = runSync('docker', ['rm', '-f', name], env);
+      // Forced removal can leave the image's anonymous data volume behind even with --rm.
+      const cleanup = runSync('docker', ['rm', '-f', '--volumes', name], env);
       if (cleanup.error) { errorLog('Container cleanup failed', cleanup.error); cleanupFailed = true; }
       else if (cleanup.status !== 0 && runSync('docker', ['inspect', name], env).status !== 1) { errorLog('Container cleanup failed or unknown'); cleanupFailed = true; }
     }

@@ -220,8 +220,8 @@ test('verify full keeps isolated Docker PostgreSQL/Redis, pg tools, migration in
   assert.deepEqual(
     syncCalls.filter((c) => c.cmd === 'docker' && c.args[0] === 'rm'),
     [
-      { cmd: 'docker', args: ['rm', '-f', 'memoia-verify-pg-fixture'] },
-      { cmd: 'docker', args: ['rm', '-f', 'memoia-verify-redis-fixture'] },
+      { cmd: 'docker', args: ['rm', '-f', '--volumes', 'memoia-verify-pg-fixture'] },
+      { cmd: 'docker', args: ['rm', '-f', '--volumes', 'memoia-verify-redis-fixture'] },
     ],
   );
   assert.match(logs.join('\n'), /Complete verification passed/i);
@@ -272,10 +272,55 @@ test('verify full skips Docker cleanup if failure happens before starting contai
   assert.deepEqual(
     postDockerSync.filter((c) => c.cmd === 'docker' && c.args[0] === 'rm'),
     [
-      { cmd: 'docker', args: ['rm', '-f', 'memoia-verify-pg-fail'] },
-      { cmd: 'docker', args: ['rm', '-f', 'memoia-verify-redis-fail'] },
+      { cmd: 'docker', args: ['rm', '-f', '--volumes', 'memoia-verify-pg-fail'] },
+      { cmd: 'docker', args: ['rm', '-f', '--volumes', 'memoia-verify-redis-fail'] },
     ],
   );
+});
+
+test('verify only cleans up PostgreSQL when Redis could not start', async () => {
+  const removed: string[][] = [];
+  await assert.rejects(verify({
+    args: ['full'],
+    containerName: 'memoia-verify-pg-started',
+    redisContainerName: 'memoia-verify-redis-not-started',
+    sourceEnv: { PATH: '/usr/bin:/bin', HOME: '/tmp/home', MEMOIA_TEST_PG_TOOLS: '/fixture/pg/bin' },
+    runCommand: async (cmd, args) => {
+      if (cmd === 'docker' && args.includes('memoia-verify-redis-not-started')) throw new Error('Redis did not start');
+    },
+    runSync: (cmd, args) => {
+      if (cmd === 'docker' && args[0] === 'rm') removed.push(args);
+      return { status: 0, stdout: '' };
+    },
+    log: () => {},
+  }), /Redis did not start/);
+  assert.deepEqual(removed, [['rm', '-f', '--volumes', 'memoia-verify-pg-started']]);
+});
+
+test('verify recovers the exact container id after an interrupted Docker launch', async () => {
+  let label: string | undefined;
+  const removed: string[][] = [];
+  const id = 'd'.repeat(64);
+  await assert.rejects(verify({
+    args: ['full'],
+    sourceEnv: { PATH: '/usr/bin:/bin', HOME: '/tmp/home', MEMOIA_TEST_PG_TOOLS: '/fixture/pg/bin' },
+    runCommand: async (cmd, args) => {
+      if (cmd !== 'docker') return;
+      label = args[args.indexOf('--label') + 1];
+      throw new Error('interrupted after starting container');
+    },
+    runSync: (cmd, args) => {
+      if (cmd === 'docker' && args[0] === 'ps') {
+        assert.match(label ?? '', /^memoia\.verify=.+$/);
+        assert.deepEqual(args, ['ps', '-aq', '--no-trunc', '--filter', `label=${label}`]);
+        return { status: 0, stdout: id + '\n' };
+      }
+      if (cmd === 'docker' && args[0] === 'rm') removed.push(args);
+      return { status: 0, stdout: '' };
+    },
+    log: () => {},
+  }), /interrupted after starting container/);
+  assert.deepEqual(removed, [['rm', '-f', '--volumes', id]]);
 });
 
 test('verify CLI rejects invalid mode without invoking docker', () => {
