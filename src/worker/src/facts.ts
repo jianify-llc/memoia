@@ -779,6 +779,7 @@ export async function prepareFactAppend(
     );
     if (!changed.rowCount) throw new TaskYield();
   };
+  let prefix: NonNullable<typeof op.reviewed>["embedding"];
   try {
     const operationRuntime = { ...runtime, operationId: appendId,
       ...(requestCheck && { checkModelRequest: requestCheck(op.input_revision) }) };
@@ -818,8 +819,8 @@ export async function prepareFactAppend(
         try {
           budget.assertCanStartWork();
         } catch (error) {
-          if (error instanceof TaskYield && generated.length > prior.length)
-            await save("fact_review_candidate", { facts: extracted, embedding: { key, vectors: generated } });
+          if (error instanceof TaskYield && prefix)
+            await save("fact_review_candidate", { facts: extracted, embedding: prefix });
           throw error;
         }
         const batch = extracted.slice(generated.length, generated.length + config.embedding_batch_size);
@@ -832,6 +833,7 @@ export async function prepareFactAppend(
           config,
           () => budget.assertCanFinishRound(),
         ));
+        prefix = { key, vectors: generated };
       }
       vectors = generated;
     }
@@ -847,16 +849,21 @@ export async function prepareFactAppend(
     // An output-limited append keeps its recovery input without scheduling another model call.
     const retry = error.code !== "fact_output_limit" &&
       error.retryable && attempts < maintenanceRetryPolicy.limit;
+    // The reviewed candidate already exists. Commit only its new vectors with
+    // the failure so a stale input or lease can never publish either half.
     const failed = await updateAppend(
         `attempts=$6,
            status=CASE WHEN $7::boolean THEN 'processing' ELSE 'failed' END,
            available_at=CASE WHEN $7 THEN clock_timestamp()+$8*interval '1 minute' END,
            error=$9::jsonb,
-           request=CASE WHEN $10 THEN o.request ELSE jsonb_build_object(
+           request=CASE WHEN $11::jsonb IS NOT NULL THEN
+             jsonb_set(o.request,'{fact_review_candidate,embedding}',$11::jsonb)
+             WHEN $10 THEN o.request ELSE jsonb_build_object(
              'source_id',o.source_id,'idempotency_key',o.idempotency_key) END,
            input_expires_at=CASE WHEN $10 THEN o.input_expires_at END`,
         [attempts, retry, retry ? maintenanceRetryPolicy.delays[attempts - 1] : null,
-          JSON.stringify({ code: error.code, retryable: error.retryable }), error.retryable],
+          JSON.stringify({ code: error.code, retryable: error.retryable }), error.retryable,
+          error.retryable && prefix ? JSON.stringify(prefix) : null],
     );
     if (!failed.rowCount) throw new TaskYield();
     return error.code === "fact_output_limit";

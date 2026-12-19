@@ -1031,6 +1031,68 @@ try {
       globalThis.fetch = originalFetch;
     }
   });
+  for (const outcome of ["retry", "lost lease", "revised input", "withdrawal"] as const) {
+    await test(`Fact vector prefix and failed attempt share the same fence: ${outcome}`, async () => {
+      const scope = await user();
+      const group = await importGroup(scope, ["vector"]);
+      const id = group.staged[0]!.operationId;
+      const size = outcome === "retry" ? 64 : 1;
+      const indexed = { ...runtime, env: { ...runtime.env, MEMOIA_CONFIG: JSON.stringify({ embedding_batch_size: size }) } };
+      let extractions = 0;
+      const batches: number[] = [];
+      globalThis.fetch = async (url, init) => {
+        if (!String(url).endsWith("/embeddings")) {
+          extractions++;
+          const candidate = factCandidate("vector");
+          const first = candidate.messages[0].facts[0];
+          candidate.messages[0].facts = Array.from({ length: size + 1 }, (_, i) => ({ ...first, content: `Tea ${i}` }));
+          return toolResponse("finish_facts", { candidate });
+        }
+        const count = JSON.parse(String(init?.body)).input.length;
+        batches.push(count);
+        if (batches.length === 2) {
+          if (outcome === "lost lease")
+            await db.query("UPDATE memoia.queue_tasks SET lease_id=$2 WHERE id=$1", [group.id, crypto.randomUUID()]);
+          if (outcome === "revised input" || outcome === "withdrawal")
+            await deleteMessages(runtime, scope, "s", {
+              idempotency_key: "remove-vector", message_ids: ["vector"], allow_model_calls: outcome !== "withdrawal",
+            });
+          return Response.json({ error: { message: "busy" } }, { status: 503, headers: { "x-should-retry": "false" } });
+        }
+        return Response.json({ data: Array.from({ length: count }, (_, index) =>
+          ({ index, embedding: Array(1536).fill(0.01) })) });
+      };
+      try {
+        await consume(indexed, group.message);
+        const row = await operationState(id);
+        assert.deepEqual(batches, [size, 1]);
+        if (outcome === "retry") {
+          assert.equal(row.request.fact_review_candidate.embedding.vectors.length, 64);
+          assert.equal(Number(row.attempts), 1);
+          assert.ok(row.available_at);
+          assert.deepEqual(row.error, { code: "embedding_unavailable", retryable: true });
+          await db.query("UPDATE memoia.memory_operations SET available_at=clock_timestamp() WHERE id=$1", [id]);
+          await db.query("UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1", [group.id]);
+          await consume(indexed, group.message);
+          assert.deepEqual(batches, [64, 1, 1]);
+          assert.equal((await operationState(group.id)).result.fact_ids.length, 65);
+          assert.equal(extractions, 1);
+        } else {
+          assert.equal(Number(row.attempts), 0);
+          assert.equal(row.request.fact_review_candidate?.embedding, undefined);
+          assert.equal(row.request.fact_prepared, undefined);
+          if (outcome === "lost lease") assert.ok(row.request.fact_review_candidate);
+          else {
+            assert.equal(row.request.fact_review_candidate, undefined);
+            if (outcome === "withdrawal") assert.equal(row.error.code, "input_withdrawn");
+            else assert.equal((await operationState(group.id)).request.input_revision, 1);
+          }
+        }
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+  }
   await test("Fact flush recovers beyond four lost slices", async () => {
     const scope = await user();
     const group = await importGroup(scope, ["first", "second"]);
@@ -1432,6 +1494,69 @@ try {
       assert.equal(calls, 1);
     });
   }
+  for (const { sameRange, withdraw } of [
+    { sameRange: true, withdraw: false }, { sameRange: false, withdraw: false },
+    { sameRange: true, withdraw: true }, { sameRange: false, withdraw: true },
+  ]) {
+    await test(`a concurrent same-key Fact seal ${sameRange ? "replays one task" : "rejects an overlapping range"}${withdraw ? " after withdrawal" : ""}`, async (t) => {
+      const scope = await user();
+      const ids: string[] = [];
+      for (const id of ["first", "second"]) {
+        const append = await stageImport(runtime, scope, {
+          source_id: "s", idempotency_key: `stage-${id}`, messages: [sourceMessage(id)],
+        });
+        ids.push(append.operation_id);
+      }
+      const input = { idempotency_key: "seal", append_operation_ids: ids };
+      const racingDb = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+      const transaction = racingDb.transaction.bind(racingDb);
+      let winner: Awaited<ReturnType<typeof flushBlob>> | undefined;
+      // Commit on the other connection after the first SELECT has taken its snapshot.
+      t.mock.method(racingDb, "transaction", ((run, options) => transaction((tx) => run({
+        query: async <T extends QueryResultRow>(sql: string, values?: unknown[]) => {
+          const result = await tx.query<T>(sql, values);
+          if (!winner && sql.includes("idempotency_key=$3")) {
+            assert.equal(result.rowCount, 0);
+            winner = await flushBlob(runtime, scope, "s", input);
+            if (withdraw) {
+              await deleteMessages(runtime, scope, "s", {
+                idempotency_key: "withdraw-first", message_ids: ["first"], allow_model_calls: false,
+              });
+              winner = await getOperation(runtime, scope, { operationId: winner.operation_id });
+            }
+          }
+          return result;
+        },
+      }), options)) as typeof db.transaction);
+      try {
+        const racing = flushBlob({ ...runtime, db: racingDb }, scope, "s", {
+          ...input, append_operation_ids: sameRange ? [...ids].reverse() : [ids[0]],
+        });
+        if (sameRange) assert.deepEqual(await racing, winner);
+        else await assert.rejects(racing, { code: "idempotency_conflict", status: 409 });
+        assert.ok(winner);
+        assert.equal(winner.status, withdraw ? "failed" : "processing");
+        if (withdraw) {
+          assert.deepEqual(winner.error, { code: "input_withdrawn", retryable: false });
+          await assert.rejects(flushBlob(runtime, scope, "s", { ...input, idempotency_key: "new" }),
+            { code: "input_withdrawn", status: 409, retryable: false });
+          assert.equal((await operationState(ids[1])).status, "staged");
+        }
+        const tasks = await db.query(
+          "SELECT id FROM memoia.queue_tasks WHERE user_id=$1 AND biz_params->>'project_id'=$2 AND type='fact_flush'",
+          [scope.userId, scope.projectId],
+        );
+        assert.deepEqual(tasks.rows, [{ id: winner.operation_id }]);
+        const assigned = await db.query(
+          "SELECT id FROM memoia.memory_operations WHERE fact_flush_id=$1 AND kind='append' ORDER BY id",
+          [winner.operation_id],
+        );
+        assert.deepEqual(assigned.rows.map((row) => row.id), withdraw ? [] : [...ids].sort());
+      } finally {
+        await racingDb.close();
+      }
+    });
+  }
   await test("many appends share the session Blob and an append arriving during extraction waits for a later flush", async () => {
     const scope = await user();
     const group = await importGroup(scope, ["first", "second"]);
@@ -1727,6 +1852,37 @@ try {
     assert.equal(retry.operation_id, group.id);
     assert.deepEqual(retry.error, append.error);
     assert.equal(modelCalls, 1);
+  });
+
+  await test("provider veto skips immediate fallback and retains the original flush for scheduled recovery", async () => {
+    const scope = await user();
+    const group = await importGroup(scope, ["retry-paused"]);
+    const appendId = group.staged[0]!.operationId;
+    const before = await operationState(appendId);
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return Response.json({ error: { message: "stop" } }, {
+        status: 503, headers: { "x-should-retry": "false" },
+      });
+    };
+    await consume(runtime, group.message);
+    const after = await operationState(appendId);
+    assert.deepEqual(after.request.messages, before.request.messages);
+    assert.deepEqual(after.input_expires_at, before.input_expires_at);
+    assert.equal((await getOperation(runtime, scope, { operationId: group.id })).status, "processing");
+    assert.deepEqual(after.error, { code: "fact_model_unavailable", retryable: true });
+    assert.ok(after.available_at.getTime() > Date.now() + 280_000);
+    const task = await db.query("SELECT status,next_run_at FROM memoia.queue_tasks WHERE id=$1", [group.id]);
+    assert.equal(task.rows[0]?.status, "pending");
+    assert.equal(+task.rows[0].next_run_at, +after.available_at);
+    await consume(runtime, group.message);
+    assert.equal(calls, 1);
+    await db.query("UPDATE memoia.memory_operations SET available_at=clock_timestamp() WHERE id=$1", [appendId]);
+    await db.query("UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1", [group.id]);
+    globalThis.fetch = async () => toolResponse("finish_facts", { candidate: factCandidate("retry-paused") });
+    await consume(runtime, group.message);
+    assert.equal((await operationState(group.id)).result.fact_ids.length, 1);
   });
 
   await test("an expired failed range keeps input_required on its original receipt", async () => {
@@ -3078,7 +3234,10 @@ try {
       "SELECT version FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2",
       [scope.userId, scope.projectId],
     );
-    assert.equal(state.rowCount, 0);
+    // The checkpoint initializes the version fence. Replaying a completed
+    // maintenance operation must not advance the Fact version.
+    assert.equal(state.rowCount, 1);
+    assert.equal(state.rows[0].version, "0");
     assert.equal(
       (
         await db.query(

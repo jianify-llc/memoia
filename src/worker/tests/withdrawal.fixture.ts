@@ -289,6 +289,66 @@ test("unsealed B stays staged; a sealed withdrawal releases survivors and perman
   assert.equal(h.sent.mock.callCount(), 0);
 });
 
+for (const scenario of ["same range", "different range", "different blob", "different kind", "different key", "insert race",
+  "withdrawn same range", "withdrawn different range"] as const) {
+  test(`a concurrent seal after the first key lookup preserves the SDK outcome (${scenario})`, async (t) => {
+    const h = harness(t, []);
+    h.runtime.maintenanceWakeup = undefined;
+    const original = h.runtime.db.query;
+    const rows = (...rows: unknown[]) => ({ rows, rowCount: rows.length });
+    const canceled = scenario.startsWith("withdrawn");
+    const hash = await pythonHash({
+      blob_id: scenario === "different blob" ? "another" : source,
+      append_operation_ids: scenario.endsWith("different range") ? [appendId, crypto.randomUUID()].sort() : [appendId],
+    });
+    let committed = false;
+    t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
+      if (sql.startsWith("SELECT * FROM memoia.memory_operations")) {
+        assert.match(sql, /user_id=\$1 AND project_id=\$2 AND idempotency_key=\$3/);
+        assert.deepEqual(args, [scope.userId, scope.projectId, "seal"]);
+        if (!committed || scenario === "different key") return rows();
+        return rows({ id: oldFlush, user_id: scope.userId, project_id: scope.projectId,
+          kind: scenario === "different kind" ? "append" : "fact_flush", request_hash: hash });
+      }
+      if (sql.includes("a.generation") && sql.includes("b.external_id=$3")) {
+        if (scenario === "insert race")
+          return rows({ id: appendId, fact_flush_id: null, status: "staged", internal_id: "blob", source_id: source });
+        committed = true;
+        if (canceled) return rows({ id: appendId, fact_flush_id: null, status: "failed", error_code: withdrawn.code });
+        return rows({ id: appendId, fact_flush_id: oldFlush, status: "processing" });
+      }
+      if (scenario === "insert race" && sql.startsWith("INSERT INTO memoia.memory_operations")) {
+        committed = true;
+        throw Object.assign(new Error("duplicate key"), {
+          constraint: "memory_operations_user_id_project_id_idempotency_key_key",
+        });
+      }
+      if (sql.includes("AS task_result_code")) {
+        assert.deepEqual(args, [oldFlush, scope.userId, scope.projectId]);
+        return rows({ id: oldFlush, kind: "fact_flush", task_status: canceled ? "failed" : "pending",
+          task_result_code: canceled ? withdrawn.code : null,
+          source_id: source, external_id: source, result: null });
+      }
+      return original(sql, args);
+    });
+    const request = h.api.flushBlob(scope.userId, source, { idempotency_key: "seal", append_operation_ids: [appendId] });
+    if (scenario === "same range" || scenario === "insert race" || scenario === "withdrawn same range") {
+      const receipt = await request;
+      assert.equal(receipt.operation_id, oldFlush);
+      assert.equal(receipt.status, canceled ? "failed" : "processing");
+      assert.deepEqual(receipt.error, canceled ? withdrawn : null);
+      if (scenario === "insert race") assert.equal(h.state.rejected, true);
+    } else {
+      await assert.rejects(request, {
+        code: scenario === "different key" ? "invalid_fact_flush" : "idempotency_conflict",
+        status: 409, retryable: false, outcome: "rejected",
+      });
+    }
+    assert.equal(committed, true);
+    assert.equal(h.sent.mock.callCount(), 0);
+  });
+}
+
 for (const phase of ["before read", "assignment race", "expired only"] as const) {
   test(`new seal distinguishes withdrawn A from expiry (${phase})`, async (t) => {
     const h = harness(t, []);
@@ -942,6 +1002,55 @@ test("withdrawal after the final check allows that attempt and blocks its retry"
   assert.equal(h.find("SELECT 1 FROM memoia.queue_tasks WHERE id=").length, 2);
 });
 
+for (const changeModel of [false, true]) {
+  test(`Fact retry ${changeModel ? "discards the prefix on a model change" : "only embeds the failed suffix"}`, async (t) => {
+    const h = harness(t, []);
+    h.runtime.env.MEMOIA_CONFIG = "{}";
+    const config = await getConfig(h.runtime, scope.projectId);
+    const facts = Array.from({ length: 65 }, (_, i) => ({ ...unchanged, content: `Fact ${i}` }));
+    const reviewed = { input_revision: "1", facts, embedding: undefined as { vectors: number[][] } | undefined };
+    const batches: string[][] = [];
+    const original = h.runtime.db.query;
+    t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
+      if (sql.startsWith("WITH append AS"))
+        return { rows: [{ attempts: 0, generation: 7, input_revision: "1", reviewed }], rowCount: 1 };
+      return original(sql, args);
+    });
+    h.sent.mock.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body));
+      batches.push(input);
+      if (batches.length === 2)
+        return Response.json({ error: { message: "busy" } }, { status: 503, headers: { "x-should-retry": "false" } });
+      return Response.json({ data: input.map((_: string, index: number) =>
+        ({ index, embedding: Array(config.embedding_dim).fill(batches.length) })) });
+    });
+    const run = () => prepareFactAppend(h.runtime, scope, oldFlush, "owner", appendId,
+      new SliceBudget(Date.now(), undefined), async () => config);
+    await run();
+    const failures = h.find("SET attempts=$6");
+    assert.equal(failures.length, 1);
+    const [failure] = failures;
+    assert.equal(failure.inTx, true);
+    assert.deepEqual(failure.args.slice(5, 8), [1, true, 5]);
+    assert.equal(failure.args.at(-1), 7);
+    assert.equal(h.find("UPDATE memoia.memory_operations o SET").length, 1);
+    if (failure.sql.includes("{fact_review_candidate,embedding}"))
+      reviewed.embedding = JSON.parse(failure.args[10]);
+    if (changeModel) config.embedding_model = "text-embedding-3-small";
+    await run();
+    assert.deepEqual(batches.map((batch) => batch.length), changeModel ? [64, 1, 64, 1] : [64, 1, 1]);
+    assert.equal(reviewed.embedding?.vectors.length, 64);
+    assert.deepEqual(batches.at(-1), ["Fact 64"]);
+    const [saved] = h.find("SET request=jsonb_set(o.request");
+    const prepared = JSON.parse(saved.args[6]);
+    assert.equal(saved.args[5], "fact_prepared");
+    assert.equal(prepared.vectors.length, 65);
+    assert.equal(prepared.vectors[63][0], changeModel ? 3 : 1);
+    assert.equal(prepared.vectors[64][0], batches.length);
+    assert.equal(h.find("INSERT INTO memoia.usage_events").length, batches.length);
+  });
+}
+
 test("a reviewed candidate read before a withdrawal cannot start a later vector batch", async (t) => {
   const h = harness(t);
   h.state.oldLease = true;
@@ -1375,6 +1484,95 @@ for (const phase of ["before first send", "between attempts"] as const) {
     const recoveredBody = String(h.sent.mock.calls.at(-1)!.arguments[1]?.body);
     assert.ok(recoveredBody.includes("surviving B"));
     assert.ok(!recoveredBody.includes("private A"));
+  });
+}
+
+for (const failure of [408, 429, 500, 502, 503, 504, "connection", "timeout", "retry-after"] as const) {
+  test(`Fact retries a sent Flex request with the same input and a fresh check: ${failure}`, async (t) => {
+    const h = harness(t, []);
+    const check = t.mock.fn(async () => true);
+    const timer = new AbortController();
+    if (failure === "timeout") {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      t.mock.method(AbortSignal, "timeout", (ms: number) =>
+        ms === 600_000 && !timer.signal.aborted ? timer.signal : timeout(ms));
+    }
+    const requests: Array<{ service_tier: string; input: unknown }> = [];
+    h.sent.mock.mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+      if (body.service_tier === "flex") {
+        if (failure === "connection")
+          throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+        if (failure === "timeout") {
+          timer.abort(new DOMException("deadline", "TimeoutError"));
+          throw init?.signal?.reason;
+        }
+        return Response.json({ error: { message: "busy" } }, failure === "retry-after"
+          ? { status: 503, headers: { "retry-after": "0.001" } } : { status: failure });
+      }
+      return Response.json({
+        id: "resp_done", status: "completed", model: "gpt-6.1-terra",
+        output: [{ type: "function_call", id: "fc", call_id: "c", status: "completed", name: "finish_facts",
+          arguments: JSON.stringify({ candidate: { messages: [{ message_id: "A", facts: [] }] } }) }],
+      });
+    });
+    const result = await runFactAgent({ ...h.runtime, checkModelRequest: check }, scope,
+      [{ message_id: "A", occurred_at: recorded, role: "user", content: "test" }],
+      new SliceBudget(Date.now(), undefined), null, async () => {});
+    assert.deepEqual(result, []);
+    assert.deepEqual(requests.map((r) => r.service_tier),
+      failure === "retry-after" ? ["flex", "flex", "default"] : ["flex", "default"]);
+    for (const request of requests) assert.deepEqual(request.input, requests[0].input);
+    assert.equal(check.mock.callCount(), requests.length);
+    assert.equal(h.find("INSERT INTO memoia.usage_events").length, requests.length);
+  });
+}
+
+test("canceling a sent Fact request while metering its 502 prevents fallback", async (t) => {
+  const h = harness(t, []);
+  const controller = new AbortController(), reason = new Error("canceled");
+  const query = h.runtime.db.query;
+  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[]) => {
+    if (sql.includes("INSERT INTO memoia.usage_events")) controller.abort(reason);
+    return query(sql, args);
+  });
+  h.sent.mock.mockImplementation(async () => Response.json({ error: { message: "busy" } }, { status: 502 }));
+  await assert.rejects(runFactAgent({ ...h.runtime, signal: controller.signal }, scope,
+    [{ message_id: "A", occurred_at: recorded, role: "user", content: "test" }],
+    new SliceBudget(Date.now(), undefined), null, async () => {}), (error) => error === reason);
+  assert.equal(h.sent.mock.callCount(), 1);
+  assert.equal(h.find("INSERT INTO memoia.usage_events").length, 1);
+});
+
+for (const scenario of ["veto Flex", "veto Standard", "Standard outage", "out of time", "auth", "quota"] as const) {
+  test(`Fact stops the current round without extra paid attempts: ${scenario}`, async (t) => {
+    const h = harness(t, []);
+    let now = Date.now();
+    const budget = new SliceBudget(now, undefined, () => now, undefined, undefined, true);
+    const tiers: string[] = [];
+    h.sent.mock.mockImplementation(async (_url, init) => {
+      const tier = JSON.parse(String(init?.body)).service_tier;
+      tiers.push(tier);
+      if (scenario === "out of time" || (scenario === "veto Standard" && tier === "default"))
+        now = budget.softDeadlineAt;
+      if (scenario === "quota") return Response.json({ error: { code: "insufficient_quota" } }, { status: 429 });
+      if (scenario === "auth") return Response.json({ error: { code: "invalid_api_key" } }, { status: 401 });
+      if (scenario === "veto Flex" || (scenario === "veto Standard" && tier === "default"))
+        return Response.json({ error: { message: "stop" } },
+          { status: 503, headers: { "x-should-retry": "False", "retry-after": "0.001" } });
+      return Response.json({ error: { message: "busy" } }, { status: 502 });
+    });
+    const request = runFactAgent(h.runtime, scope,
+      [{ message_id: "A", occurred_at: recorded, role: "user", content: "test" }], budget, null, async () => {});
+    if (scenario === "out of time") await assert.rejects(request, TaskYield);
+    else await assert.rejects(request, {
+      code: scenario === "auth" ? "model_configuration_rejected"
+        : scenario === "quota" ? "fact_provider_quota_exhausted" : "fact_model_unavailable",
+      retryable: scenario !== "auth",
+    });
+    assert.deepEqual(tiers, scenario === "veto Standard" || scenario === "Standard outage" ? ["flex", "default"] : ["flex"]);
+    assert.equal(h.find("INSERT INTO memoia.usage_events").length, tiers.length);
   });
 }
 

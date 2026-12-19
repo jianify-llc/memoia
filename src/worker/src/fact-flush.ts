@@ -7,6 +7,7 @@ import { pythonHash } from "./canonical.js";
 import {
   assertActive,
   LeaseLostError,
+  type Sql,
   type UserScope,
 } from "./db.js";
 import { ExpiredAppendInputs, SourceError } from "./errors.js";
@@ -49,22 +50,21 @@ export async function flushBlob(
     blob_id: blobId,
     append_operation_ids: appendIds,
   });
-  const row = await runtime.db.transaction(async (tx) => {
+  const readExisting = async (sql: Sql) => {
     const existing = (
-      await tx.query(
+      await sql.query(
         "SELECT * FROM memoia.memory_operations WHERE user_id=$1 AND project_id=$2 AND idempotency_key=$3",
         [scope.userId, scope.projectId, input.idempotency_key],
       )
     ).rows[0];
-    if (existing) {
-      if (existing.kind !== "fact_flush" || existing.request_hash !== hash)
-        throw new SourceError(
-          "idempotency_conflict",
-          "Flush key identifies a different range",
-          409,
-        );
-      return projectOperation(tx, { ...existing, external_id: blobId });
-    }
+    if (!existing) return null;
+    if (existing.kind !== "fact_flush" || existing.request_hash !== hash)
+      throw new SourceError("idempotency_conflict", "Flush key identifies a different range", 409);
+    return projectOperation(sql, { ...existing, external_id: blobId });
+  };
+  const row = await runtime.db.transaction(async (tx) => {
+    const existing = await readExisting(tx);
+    if (existing) return existing;
     const staged = await tx.query(
       `SELECT a.id,a.fact_flush_id,a.status,a.generation,a.error->>'code' AS error_code,b.id AS internal_id,b.source_id
          FROM memoia.memory_operations a JOIN memoia.memory_blobs b ON b.id=a.blob_id
@@ -72,18 +72,23 @@ export async function flushBlob(
           AND a.id=ANY($4::uuid[]) ORDER BY a.created_at,a.id`,
       [scope.userId, scope.projectId, blobId, appendIds],
     );
-    if (staged.rowCount === appendIds.length) rejectWithdrawn(staged.rows);
     if (
       staged.rowCount !== appendIds.length ||
       staged.rows.some(
-        (a) => a.fact_flush_id || !["staged", "failed"].includes(a.status),
+        (a) => a.fact_flush_id || a.error_code === inputWithdrawn.code || !["staged", "failed"].includes(a.status),
       )
-    )
+    ) {
+      // A concurrent seal can even be withdrawn between the two READ COMMITTED
+      // snapshots. Its original key still identifies the canceled task.
+      const concurrent = await readExisting(tx);
+      if (concurrent) return concurrent;
+      if (staged.rowCount === appendIds.length) rejectWithdrawn(staged.rows);
       throw new SourceError(
         "invalid_fact_flush",
         "Append receipt does not belong to this available Blob range",
         409,
       );
+    }
     const blob = staged.rows[0];
     const id = crypto.randomUUID();
     const row = (
@@ -156,12 +161,8 @@ export async function flushBlob(
     return projectFlush({ ...row, external_id: blobId }, task);
   }).catch(async (error) => {
     if ((error as { constraint?: string }).constraint === "memory_operations_user_id_project_id_idempotency_key_key") {
-      const { rows: [existing] } = await runtime.db.query(
-        "SELECT * FROM memoia.memory_operations WHERE user_id=$1 AND project_id=$2 AND idempotency_key=$3",
-        [scope.userId, scope.projectId, input.idempotency_key],
-      );
-      if (existing?.kind === "fact_flush" && existing.request_hash === hash)
-        return projectOperation(runtime.db, { ...existing, external_id: blobId });
+      const existing = await readExisting(runtime.db);
+      if (existing) return existing;
       throw new SourceError("idempotency_conflict", "Flush key identifies a different range", 409);
     }
     throw error;

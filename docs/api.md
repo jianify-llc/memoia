@@ -67,7 +67,7 @@ Fact.created_at 是首次数据库插入时间，updated_at 是最近修改时�
 
 删除消息及人工修改、删除 Fact 都是同步请求。改动、派生处理或维护登记及完成回执在一次短事务提交。请求结果未知时，先按原幂等键查询。已完成就确认，回执缺失或未完成时按原键重交原请求。同键不同请求返回冲突。人工 Fact 请求每次实际写入仍核对 expected_revision。
 
-请求最大 2 MiB，每批最多 1,000 条完整消息。模型拒绝超出上下文容量的抽取请求时，原 Fact flush 回执记录 `fact_model_input_rejected`。旧配置 `source_max_input_tokens` 和 `source_context_window_tokens` 仍可读取，抽取输出由 `source_output_reserve_tokens` 限制。固定抽取指令与 `source_material` 分开，原文和 `visual_description` 按用户资料发送。参数和鉴权错误不会自动重试。embedding 每批默认 64，严格校验索引、条数、维度及有限数值。
+请求最大 2 MiB，每批最多 1,000 条完整消息。模型拒绝超出上下文容量的抽取请求时，原 Fact flush 回执记录 `fact_model_input_rejected`。旧配置 `source_max_input_tokens` 和 `source_context_window_tokens` 仍可读取，抽取输出由 `source_output_reserve_tokens` 限制。固定抽取指令与 `source_material` 分开，原文和 `visual_description` 按用户资料发送。模型拒绝请求参数或凭据时，本轮不立即重发或换档。共享配置或凭据异常时，封批任务保留暂存输入和原有效期，按原任务 ID 退避后重新检查。供应商返回 `x-should-retry: false` 时，本轮也不立即重发或换档，后续按原任务恢复规则处理。embedding 每批默认 64，严格校验索引、条数、维度及有限数值。
 
 模型供应商额度不足时，原 Fact flush 回执记录 `fact_provider_quota_exhausted`。额度恢复后，可在原输入有效期内用同一个 Operation ID 请求重试。
 

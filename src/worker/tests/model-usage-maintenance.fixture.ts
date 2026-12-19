@@ -955,7 +955,8 @@ test("Fact flush stops at an output-limited append and recovers the same overlap
       const current = appends.find(({ id }) => id === values[3])!;
       assert.deepEqual(values.slice(5, 8), [1, false, null]);
       assert.equal(values[9], true);
-      assert.match(sql, /request=CASE WHEN \$10 THEN o\.request/);
+      assert.equal(values[10], null, "an output-limited response has no new vectors");
+      assert.match(sql, /WHEN \$10 THEN o\.request/);
       assert.match(sql, /input_expires_at=CASE WHEN \$10 THEN o\.input_expires_at END/);
       current.status = values[6] ? "processing" : "failed";
       current.attempts = Number(values[5]);

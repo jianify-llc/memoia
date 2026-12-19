@@ -169,10 +169,20 @@ class FactModel extends OpenAIResponsesModel {
             503,
             true,
           );
+        this.budget.assertActive();
+        request.signal?.throwIfAborted();
+        // As with document embeddings, skip another request in this attempt.
+        // The original operation keeps its staged input and normal recovery delay.
+        const noImmediateRetry = error instanceof OpenAI.APIError &&
+          error.headers?.get("x-should-retry")?.toLowerCase() === "false";
+        // A local timeout can also occur while validating the lease, before fetch.
+        // Only a transport attempt can qualify for a second tier.
         if (
-          tier === "flex" &&
+          tier === "flex" && !noImmediateRetry && diagnostics.capture?.sentAt !== undefined &&
           error instanceof OpenAI.APIError &&
-          [429, 503].includes(error.status ?? 0)
+          ([408, 429, 500, 502, 503, 504].includes(error.status ?? 0) ||
+            error instanceof OpenAI.APIConnectionError ||
+            (deadline.aborted && error instanceof OpenAI.APIUserAbortError))
         ) {
           const header = error.headers?.get("retry-after");
           const retryAfterMs = header ? Number(header) * 1000 : NaN;
@@ -190,7 +200,6 @@ class FactModel extends OpenAIResponsesModel {
           }
           continue;
         }
-        this.budget.assertActive();
         if (error instanceof OpenAI.APIError) {
           if (error.status === 413 || error.code === "context_length_exceeded")
             throw new SourceError(
@@ -206,7 +215,7 @@ class FactModel extends OpenAIResponsesModel {
               503,
             );
         }
-        if (this.budget.shouldYield()) throw new FactSoftYield();
+        if (!noImmediateRetry && this.budget.shouldYield()) throw new FactSoftYield();
         if (error instanceof OpenAI.APIError) {
           throw new SourceError(
             "fact_model_unavailable",
