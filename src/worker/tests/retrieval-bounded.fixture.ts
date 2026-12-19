@@ -4,10 +4,142 @@ import { randomUUID } from "node:crypto";
 import { Database } from "../src/db";
 import { getBlob, getSource, stageImport } from "../src/facts";
 import { addEvent, deleteEvent, updateEvent } from "../src/management";
-import { context, getEvent, getEvents, queryFacts, search } from "../src/retrieval";
+import { context, getEvent, getEvents, queryEvents, queryFacts, search } from "../src/retrieval";
+import type { Runtime } from "../src/runtime";
 
 const id = (n: number) =>
   `00000000-0000-0000-0000-${n.toString(16).padStart(12, "0")}`;
+
+test("direct retrieval scopes vector eligibility, usage and detail pages to the queried records", async (t) => {
+  const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
+  const projectId = `direct_${randomUUID()}`, otherProject = `direct_${randomUUID()}`;
+  const userId = randomUUID(), otherUser = randomUUID();
+  const scope = { userId, projectId };
+  const embedding = Array(1536).fill(0.01);
+  const vector = JSON.stringify(embedding);
+  const sent = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ data: [{ index: 0, embedding }], usage: { total_tokens: 7 } }),
+  );
+  const checks: Array<{ sql: string; values: unknown[] }> = [];
+  const pages: string[][] = [];
+  const runtime = {
+    db: {
+      query(sql: string, values: unknown[] = []) {
+        if (sql.startsWith("SELECT") && sql.includes("FROM memoia.users")) checks.push({ sql, values });
+        if (sql.startsWith("SELECT e.*")) pages.push(values.at(-1) as string[]);
+        return db.query(sql, values);
+      },
+      vectorSchema: db.vectorSchema.bind(db),
+      transaction: () => assert.fail("direct retrieval must use standalone statements"),
+    },
+    env: {
+      EMBEDDING_API_KEY: "fixture", EMBEDDING_BASE_URL: "https://fixture.invalid/v1",
+      MEMOIA_CONFIG: '{"embedding_provider":"jina"}',
+    },
+    deadline: Date.now() + 60_000,
+  } as unknown as Runtime;
+
+  const verifyUsage = async (count: number) => {
+    assert.equal(sent.mock.callCount(), count);
+    const events = await db.query(
+      "SELECT user_id,usage FROM memoia.usage_events WHERE project_id=$1", [projectId],
+    );
+    assert.equal(events.rows.length, count);
+    for (const row of events.rows) {
+      assert.equal(row.user_id, userId);
+      assert.equal(row.usage.kind, "embedding");
+      assert.equal(row.usage.input_tokens, 7);
+    }
+  };
+  const explainLastCheck = async (scenario: string) => {
+    const { sql, values } = checks.at(-1)!;
+    assert.match(sql, /EXISTS[\s\S]+embedding IS NOT NULL/);
+    const result = await db.query(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${sql}`, values);
+    const plan = result.rows[0]["QUERY PLAN"][0].Plan;
+    // Scan choice depends on the size and statistics of the isolated database.
+    const scans: unknown[] = [];
+    const visit = (node: any) => {
+      if (node["Relation Name"] || node["Index Name"]) scans.push({
+        relation: node["Relation Name"], scan: node["Node Type"], index: node["Index Name"],
+        rows: node["Actual Rows"], filtered: node["Rows Removed by Filter"],
+        hits: node["Shared Hit Blocks"], reads: node["Shared Read Blocks"],
+      });
+      for (const child of node.Plans ?? []) visit(child);
+    };
+    visit(plan);
+    t.diagnostic(JSON.stringify({ scenario, scans }));
+  };
+  const seedFact = async (user: string, project: string, value: string | null) => {
+    const blob = randomUUID(), fact = randomUUID();
+    await db.query("INSERT INTO memoia.memory_sources(user_id,project_id,source_id) VALUES($1,$2,'s')", [user, project]);
+    await db.query(`INSERT INTO memoia.memory_messages(user_id,project_id,source_id,message_id,content_hash,role,occurred_at)
+      VALUES($1,$2,'s','m',repeat('a',64),'user',now())`, [user, project]);
+    await db.query(`INSERT INTO memoia.memory_blobs(id,user_id,project_id,source_id,message_ids,status)
+      VALUES($3,$1,$2,'s','["m"]','active')`, [user, project, blob]);
+    await db.query(`INSERT INTO memoia.memory_facts(id,user_id,project_id,blob_id,content,support_groups,occurred_at,embedding)
+      VALUES($4,$1,$2,$3,'coffee','[["m"]]',now(),$5)`, [user, project, blob, fact, value]);
+    return fact;
+  };
+
+  try {
+    await db.query(`INSERT INTO memoia.projects(id,project_id,project_secret,status)
+      VALUES($1,$2,'local','active'),($3,$4,'local','active')`, [randomUUID(), projectId, randomUUID(), otherProject]);
+    await db.query("INSERT INTO memoia.users(id,project_id) VALUES($1,$2),($3,$2),($1,$4)",
+      [userId, projectId, otherUser, otherProject]);
+    const input = { query: "coffee" };
+    assert.deepEqual((await queryFacts(runtime, scope, input)).facts, []);
+    assert.deepEqual((await queryEvents(runtime, scope, input)).events, []);
+    await verifyUsage(0);
+    for (const [user, project] of [[otherUser, projectId], [userId, otherProject]]) {
+      await seedFact(user, project, vector);
+      await db.query(`INSERT INTO memoia.user_events(id,user_id,project_id,event_data,embedding)
+        VALUES($1,$2,$3,'{"title":"coffee"}',$4)`, [randomUUID(), user, project, vector]);
+    }
+    const fact = await seedFact(userId, projectId, null);
+    assert.deepEqual((await queryFacts(runtime, scope, input)).facts.map((f) => f.id), [fact]);
+    await explainLastCheck("only other users or projects have fact vectors");
+    assert.deepEqual((await queryEvents(runtime, scope, input)).events, []);
+    await verifyUsage(0);
+    await db.query("UPDATE memoia.memory_facts SET embedding=$1 WHERE id=$2", [vector, fact]);
+    assert.deepEqual((await queryFacts(runtime, scope, { query: "espresso" })).facts.map((f) => f.id), [fact]);
+    await verifyUsage(1);
+
+    const prefix = randomUUID().slice(0, 24);
+    const event = (n: number) => prefix + String(n).padStart(12, "0");
+    await db.query(`INSERT INTO memoia.user_events(id,user_id,project_id,event_data)
+      SELECT ($3::text || lpad(n::text,12,'0'))::uuid,$1,$2,
+        jsonb_build_object('title', CASE WHEN n<500 THEN 'coffee' ELSE 'tea' END,
+          'summary', CASE WHEN n IN (250,749) THEN 'short' ELSE repeat('large ',600) END)
+      FROM generate_series(0,999) n`, [userId, projectId, prefix]);
+    assert.deepEqual((await queryEvents(runtime, scope, { ...input, limit: 1 })).events.map((e) => e.id), [event(0)]);
+    await explainLastCheck("1000 lexical events, only facts have vectors");
+    await verifyUsage(1);
+    await db.query("UPDATE memoia.memory_facts SET embedding=NULL WHERE id=$1", [fact]);
+    await db.query("UPDATE memoia.user_events SET embedding=$1 WHERE user_id=$2 AND project_id=$3 AND id>=$4",
+      [vector, userId, projectId, event(500)]);
+    assert.deepEqual((await queryFacts(runtime, scope, input)).facts.map((f) => f.id), [fact]);
+    const exact = await queryEvents(runtime, scope, { ...input, ids: [event(250)] });
+    assert.deepEqual(exact.events.map((e) => e.id), [event(250)]);
+    await explainLastCheck("one lexical ID among events with vectors");
+    await verifyUsage(1);
+
+    // Each ranker returns 500 disjoint IDs. Equal scores interleave by ID.
+    // Only positions 500 (semantic) and 501 (lexical) fit the budget.
+    pages.length = 0;
+    const result = await queryEvents(runtime, scope, { ...input, ids: [], limit: 100, max_token_size: 512 });
+    assert.deepEqual(result.events.map((e) => e.id), [event(749)]);
+    assert.equal(pages.length, 25);
+    assert.equal(pages.flat().length, 500);
+    assert.equal(pages.at(-1)?.at(-1), event(749));
+    assert.equal(pages.flat().includes(event(250)), false);
+    assert.equal(checks.length, 9);
+    await explainLastCheck("500 lexical and 500 semantic events");
+    await verifyUsage(2);
+  } finally {
+    await db.query("DELETE FROM memoia.projects WHERE project_id IN ($1,$2)", [projectId, otherProject]);
+    await db.close();
+  }
+});
 
 test("search ranks and bounds associated candidates before loading evidence", async (t) => {
   const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);

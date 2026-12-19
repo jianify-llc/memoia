@@ -726,6 +726,8 @@ function embeddingConfigError(): never {
     false,
   );
 }
+export type DirectQueryTarget = { kind: "facts" | "events"; ids?: string[] };
+
 /** One bounded input is sent per batch; query requests are never automatically retried. */
 export async function embeddings(
   runtime: Runtime,
@@ -735,6 +737,7 @@ export async function embeddings(
   userId?: string,
   config?: ModelConfig,
   beforeRequest?: () => void,
+  target?: DirectQueryTarget,
 ): Promise<number[][]> {
   const usageWrites: Promise<void>[] | undefined =
     phase === "query" && runtime.retrievalUsageWrites ? [] : undefined;
@@ -747,6 +750,7 @@ export async function embeddings(
     usageWrites,
     config,
     beforeRequest,
+    target,
   );
   if (usageWrites) {
     // Register at launch because a parallel search query can already fail before usage arrives.
@@ -767,17 +771,27 @@ async function embed(
   usageWrites?: Promise<void>[],
   resolvedConfig?: ModelConfig,
   beforeRequest?: () => void,
+  target?: DirectQueryTarget,
 ): Promise<number[][]> {
   if (!texts.length) return [];
   const config = resolvedConfig ?? (await getConfig(runtime, projectId));
+  let hasVectors = true;
   if (phase === "query" && userId) {
     if (!config.enable_event_embedding) return [];
-    // Empty accounts have no vectors to match and cannot own a billable embedding.
-    const account = await runtime.db.query(
-      "SELECT 1 FROM memoia.users WHERE project_id=$1 AND id=$2",
-      [projectId, userId],
+    // Keep exact-ID reads bounded even if most of the user's rows have no vector.
+    const ids = target?.ids?.length ? target.ids : undefined;
+    const table = target?.kind === "facts" ? "memory_facts" : "user_events";
+    const account = await runtime.db.query<{ has_vectors: boolean }>(
+      target
+        ? `SELECT EXISTS (
+             SELECT 1 FROM memoia.${table} WHERE user_id=$2 AND project_id=$1
+               ${ids ? "AND id=ANY($3::uuid[])" : ""} AND embedding IS NOT NULL
+           ) AS has_vectors FROM memoia.users WHERE project_id=$1 AND id=$2`
+        : "SELECT 1 FROM memoia.users WHERE project_id=$1 AND id=$2",
+      ids ? [projectId, userId, ids] : [projectId, userId],
     );
     if (!account.rows.length) return [];
+    if (target) hasVectors = account.rows[0].has_vectors;
   }
 
   if (texts.some((text) => countTokens(text) > config.embedding_max_token_size))
@@ -806,6 +820,11 @@ async function embed(
     } catch {
       embeddingConfigError();
     }
+  }
+  // Preserve local input and configuration errors even on lexical-only results.
+  if (!hasVectors) {
+    assertRunning(runtime);
+    return [];
   }
   const scope = userId ? { projectId, userId } : undefined;
   const meter = (input: unknown, model = config.embedding_model) => {

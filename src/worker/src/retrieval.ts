@@ -2,7 +2,7 @@ import type { Runtime } from "./runtime";
 import { USAGE_HISTORY_DAYS, type Sql, type UserScope } from "./db";
 import { SourceError } from "./errors";
 import { type SourceObservation, sourceObservations } from "./temporal";
-import { embeddings, countBudgetTokens, getConfig as getModelConfig } from "./models";
+import { embeddings, countBudgetTokens, getConfig as getModelConfig, type DirectQueryTarget } from "./models";
 import { encode as encodePlainTokens, decode as decodePlainTokens } from "gpt-tokenizer/encoding/o200k_base";
 import { parse as parseYaml } from "yaml";
 import { TaskLeaseLost, TaskYield } from "@jianify/legato";
@@ -31,6 +31,7 @@ type Query = {
   };
 };
 const params = (scope: UserScope) => [scope.userId, scope.projectId];
+const MAX_QUERY_CANDIDATES = 500;
 const limit = (input: Query) => input.limit ?? 10;
 const budget = (input: Query) => input.max_token_size ?? 8192;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -58,7 +59,8 @@ async function complete(
       422,
       false,
     );
-  const ranking = await rank(runtime, scope, field, input);
+  // Each ranker gets its own window. Bound direct reads only after combining both scores.
+  const ranking = (await rank(runtime, scope, field, input)).slice(0, MAX_QUERY_CANDIDATES);
   if (!ranking.length) return result;
   const tx = runtime.db;
   for (let start = 0; start < ranking.length; start += 20) {
@@ -248,8 +250,11 @@ async function queryVector(
   runtime: Runtime,
   scope: UserScope,
   query: string,
-  allowLexicalFallback = false,
-  beforeRequest?: () => void,
+  options: {
+    target?: DirectQueryTarget;
+    allowLexicalFallback?: boolean;
+    beforeRequest?: () => void;
+  } = {},
 ): Promise<string | null> {
   const config = await getModelConfig(runtime, scope.projectId);
   if (!config.enable_event_embedding) return null;
@@ -265,13 +270,14 @@ async function queryVector(
       "query",
       scope.userId,
       config,
-      beforeRequest,
+      options.beforeRequest,
+      options.target,
     );
     return embedding ? `[${embedding.join(",")}]` : null;
   } catch (error: any) {
     if (error instanceof TaskYield || error instanceof TaskLeaseLost) throw error;
     if (runtime.signal?.aborted) throw error;
-    if (allowLexicalFallback && error instanceof SourceError &&
+    if (options.allowLexicalFallback && error instanceof SourceError &&
         error.code === "embedding_configuration_rejected") return null;
     const status = error?.status;
     if (
@@ -305,7 +311,7 @@ async function semanticRank(
 }
 
 function rankingCap(count: number) {
-  return Math.min(500, Math.max(50, count * 5));
+  return Math.min(MAX_QUERY_CANDIDATES, Math.max(50, count * 5));
 }
 
 async function rank(
@@ -332,7 +338,8 @@ async function rank(
   );
   const [lex, embedding] = await Promise.all([
     lexical,
-    kind === "profiles" ? null : sharedVector ?? queryVector(runtime, scope, input.query),
+    kind === "profiles" ? null : sharedVector ??
+      queryVector(runtime, scope, input.query, { target: { kind, ids: input.ids } }),
   ]);
   const sem = await semanticRank(
     runtime.db,
@@ -1192,7 +1199,7 @@ export async function search(
       includeEvents: input.include_events !== false,
     },
   };
-  const vector = queryVector(runtime, scope, input.query, allowLexicalFallback, beforeRequest);
+  const vector = queryVector(runtime, scope, input.query, { allowLexicalFallback, beforeRequest });
   const [unseen, seen] = await Promise.all([
     rank(runtime, scope, "facts", query, vector, rankWindow),
     excludedFacts.length

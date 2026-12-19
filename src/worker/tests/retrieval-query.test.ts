@@ -1,11 +1,109 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { queryFacts, search } from "../src/retrieval";
+import { context, queryEvents, queryFacts, search } from "../src/retrieval";
 import type { Runtime } from "../src/runtime";
 
 const userId = "00000000-0000-0000-0000-000000000001";
 const factId = "00000000-0000-0000-0000-000000000002";
 const blobId = "00000000-0000-0000-0000-000000000003";
+
+test("direct retrieval checks the target's vectors in the account read and meters only sent requests", async (t) => {
+  const scope = { userId, projectId: "alpha" };
+  const checks: Array<{ sql: string; values: unknown[] }> = [];
+  const usage: Array<{ kind: string; input_tokens: number | null }> = [];
+  let counters = 0, semanticReads = 0;
+  let available = false;
+  const query = async (sql: string, values: unknown[] = []) => {
+    if (sql.startsWith("SELECT profile_config")) return { rows: [{ profile_config: null }] };
+    if (sql.startsWith("SELECT") && sql.includes("FROM memoia.users")) {
+      checks.push({ sql, values });
+      return { rows: [{ has_vectors: available }] };
+    }
+    if (sql.startsWith("INSERT INTO memoia.usage_events")) {
+      usage.push(JSON.parse(String(values[3])));
+      return { rows: [] };
+    }
+    if (sql.startsWith("INSERT INTO memoia.usage_counters")) {
+      counters++;
+      return { rows: [] };
+    }
+    if (sql.includes("OPERATOR")) semanticReads++;
+    if (sql.startsWith("SELECT e.id")) return { rows: [{ id: factId }] };
+    if (sql.startsWith("SELECT e.*")) return { rows: [{ id: factId, event_data: { title: "coffee" } }] };
+    if (sql.startsWith("SELECT event_id,fact_id") || sql.startsWith("SELECT f.id") ||
+        sql.startsWith("SELECT id,kind")) return { rows: [] };
+    throw new Error(sql);
+  };
+  const env = {
+    OPENAI_API_KEY: "",
+    EMBEDDING_API_KEY: "fixture", EMBEDDING_BASE_URL: "https://fixture.invalid/v1",
+    MEMOIA_CONFIG: '{"embedding_provider":"jina"}',
+  };
+  const runtime = {
+    db: { query, vectorSchema: async () => "public" }, env, deadline: Date.now() + 30_000,
+  } as unknown as Runtime;
+  const sent = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }], usage: { total_tokens: 7 } }),
+  );
+  const input = { query: "coffee" };
+  assert.deepEqual((await queryFacts(runtime, scope, input)).facts, []);
+  const lexical = await queryEvents(runtime, scope, input);
+  assert.equal(lexical.events[0].event_data.title, "coffee");
+  assert.equal(sent.mock.callCount(), 0);
+  assert.equal(usage.length, 0);
+  assert.equal(counters, 0);
+  assert.equal(semanticReads, 0);
+  assert.equal(checks.length, 2);
+  for (const [i, table] of ["memory_facts", "user_events"].entries()) {
+    const check = checks[i];
+    assert.deepEqual(check.values, [scope.projectId, userId]);
+    assert.ok(check.sql.includes(`FROM memoia.${table}`));
+    assert.match(check.sql, /EXISTS[\s\S]+user_id=\$2 AND project_id=\$1[\s\S]+embedding IS NOT NULL/);
+    assert.doesNotMatch(check.sql, /content|search_text|event_data|FOR UPDATE/);
+  }
+  await queryEvents(runtime, scope, { ...input, ids: [factId] });
+  assert.deepEqual(checks.at(-1)?.values, [scope.projectId, userId, [factId]]);
+  assert.ok(checks.at(-1)?.sql.includes("id=ANY($3::uuid[])"));
+
+  // Missing vectors must not hide a bad local configuration on an existing account.
+  const rejected = { code: "query_configuration", status: 422 };
+  await assert.rejects(queryEvents({ ...runtime, env: { ...env, EMBEDDING_API_KEY: "" } }, scope, input), rejected);
+  await assert.rejects(queryEvents({ ...runtime, env: {
+    ...env, MEMOIA_CONFIG: '{"embedding_provider":"jina","embedding_max_token_size":1}',
+  } }, scope, { query: "too many tokens" }), rejected);
+  await assert.rejects(queryEvents({ ...runtime, signal: AbortSignal.abort() }, scope, input),
+    { code: "execution_deadline" });
+  assert.equal(sent.mock.callCount(), 0);
+
+  available = true;
+  await queryFacts(runtime, scope, input);
+  assert.equal(semanticReads, 1);
+  assert.equal(counters, 1);
+  sent.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+  assert.deepEqual(await queryEvents(runtime, scope, input), lexical);
+  sent.mock.mockImplementation(async () => new Response(null, { status: 401 }));
+  await assert.rejects(queryEvents(runtime, scope, input), rejected);
+  assert.equal(sent.mock.callCount(), 3);
+  assert.deepEqual(usage.map((row) => [row.kind, row.input_tokens]),
+    [["embedding", 7], ["embedding", null], ["embedding", null]]);
+  assert.equal(counters, 1);
+
+  // Mixed search still shares one embedding across its two pools. Context
+  // can also use legacy events, so neither route should probe a single type.
+  available = false;
+  sent.mock.mockImplementation(async () =>
+    Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] }),
+  );
+  const beforeRequest = t.mock.fn();
+  await search(runtime, scope, { ...input, exclude_fact_ids: [factId] }, true, beforeRequest);
+  assert.equal(beforeRequest.mock.callCount(), 1);
+  assert.equal(sent.mock.callCount(), 4);
+  await context(runtime, scope, input);
+  assert.equal(sent.mock.callCount(), 5);
+  assert.equal(semanticReads, 4);
+  for (const { sql } of checks.slice(-2)) assert.doesNotMatch(sql, /EXISTS/);
+});
+
 test("fact query scopes both ranking and evidence to one project and honors exclusion before ranking", async () => {
   const calls: Array<{ sql: string; values: unknown[] }> = [];
   const query = async (sql: string, values: unknown[] = []) => {

@@ -136,6 +136,59 @@ test("event pages skip filtered and oversized entries, preserve evidence, and st
   assert.ok(countTokens(JSON.stringify(result)) <= 600);
 });
 
+test("direct queries cap details after fusion and keep the full small-limit window", async (t) => {
+  const provider = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] }),
+  );
+  for (const limit of [1, 100]) {
+    const perRank = limit === 1 ? 50 : 500;
+    // Odd/even IDs tie by rank. The shared last hit gains both scores and
+    // displaces ID 500 to position 501, even though it is also small enough.
+    const lastFit = limit === 1 ? id(51) : id(499);
+    const loaded: string[][] = [];
+    const query = async (sql: string, values: unknown[] = []) => {
+      if (sql.startsWith("SELECT profile_config")) return { rows: [{ profile_config: null }] };
+      if (sql.startsWith("SELECT") && sql.includes("FROM memoia.users")) return { rows: [{ has_vectors: true }] };
+      if (sql.startsWith("INSERT INTO memoia.usage_")) return { rows: [] };
+      if (sql.startsWith("SELECT e.id")) {
+        assert.ok(sql.endsWith(`LIMIT ${perRank}`));
+        const offset = sql.includes("OPERATOR") ? 2 : 1;
+        const rows = Array.from({ length: perRank }, (_, i) => ({ id: id(2 * i + offset) }));
+        rows[perRank - 1].id = id(2 * perRank);
+        return { rows };
+      }
+      if (sql.startsWith("SELECT e.*")) {
+        const page = values.at(-1) as string[];
+        loaded.push(page);
+        return { rows: page.map((eventId) => ({
+          id: eventId,
+          event_data: { title: eventId === lastFit || eventId === id(500) ? "coffee" : "coffee ".repeat(600) },
+          created_at: date, updated_at: date,
+        })) };
+      }
+      if (sql.startsWith("SELECT event_id,fact_id")) return { rows: [] };
+      throw new Error(sql);
+    };
+    const runtime = {
+      db: { query, vectorSchema: async () => "public" },
+      env: { EMBEDDING_API_KEY: "fixture", EMBEDDING_BASE_URL: "https://fixture.invalid/v1",
+        MEMOIA_CONFIG: '{"embedding_provider":"jina"}' },
+      deadline: Date.now() + 30_000,
+    } as unknown as Runtime;
+    const result = await queryEvents(runtime, scope, { query: "coffee", limit, max_token_size: 512 });
+    const details = loaded.flat();
+    assert.equal(details.length, limit === 1 ? 60 : 500);
+    assert.equal(new Set(details).size, details.length);
+    assert.equal(details.includes(id(500)), false);
+    if (limit === 100) {
+      assert.ok(details.includes(id(1000)));
+      assert.equal(details.at(-1), lastFit);
+    }
+    assert.deepEqual(result.events.map((event) => event.id), [lastFit]);
+  }
+  assert.equal(provider.mock.callCount(), 2);
+});
+
 test("fact and profile queries hydrate only the first ranked page when limit is met", async () => {
   for (const kind of ["facts", "profiles"] as const) {
     const loaded: string[][] = [];
