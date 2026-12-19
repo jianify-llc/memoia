@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import dns from "node:dns";
 import { EventEmitter } from "node:events";
 import pg from "pg";
 import { Database, DatabaseUnavailableError } from "../src/db";
@@ -33,6 +34,24 @@ function fixture(
   return { db, releases, client };
 }
 const result = { rows: [{}], rowCount: 1 };
+
+test("temporary DNS failure during pg checkout is retryable without reconnecting", async (t) => {
+  // Keep the real pg socket and pool error path, stopping before any network I/O.
+  const lookup = t.mock.method(dns, "lookup", (host: string, _options: unknown, done: (error: Error) => void) => {
+    process.nextTick(done, Object.assign(new Error(`getaddrinfo EAI_AGAIN ${host}`), {
+      code: "EAI_AGAIN", syscall: "getaddrinfo", hostname: host,
+    }));
+  });
+  const db = new Database("postgres://offline.invalid/test");
+  try {
+    await assert.rejects(db.query("SELECT 1"), {
+      code: "database_unavailable", status: 503, retryable: true, sqlstate: null,
+    });
+    assert.equal(lookup.mock.callCount(), 1);
+  } finally {
+    await db.close();
+  }
+});
 
 test("a blackholed query is bounded and the connection is destroyed without rollback", async () => {
   const queries: string[] = [];

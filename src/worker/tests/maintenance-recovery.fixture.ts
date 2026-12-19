@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import type { QueryResultRow } from "pg";
+import pg, { type QueryResultRow } from "pg";
 import { SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
 import {
   Database,
@@ -2935,7 +2935,7 @@ try {
     assert.equal(done.failureCount, 0);
     assert.equal(calls, 1);
   });
-  await test("a failed fixed-batch read retries the claimed maintenance task", async () => {
+  await test("a temporary DNS failure reading the fixed batch retries the claimed maintenance task", async (t) => {
     const scope = await user();
     const blob = await batch(scope, "added");
     const op = await flush(runtime, scope, "batch-read-failure");
@@ -2952,7 +2952,10 @@ try {
           sql.includes("legacy_changes") && values?.[2] === op.operation_id) {
         const task = await maintenanceTasks.readInTx({ query: originalQuery }, op.operation_id);
         interrupted.push(task?.status);
-        throw new DatabaseUnavailableError();
+        // Fail just this checkout. Recording the failure still needs a working connection.
+        t.mock.method(pg.Pool.prototype, "connect", async () => {
+          throw Object.assign(new Error("getaddrinfo EAI_AGAIN offline.invalid"), { code: "EAI_AGAIN" });
+        }, { times: 1 });
       }
       return originalQuery(sql, values, operation);
     };
@@ -2965,6 +2968,11 @@ try {
     assert.equal(calls, 0);
     const waiting = await maintenanceTasks.readInTx(db, op.operation_id);
     assert.equal(waiting?.status, "retry_wait");
+    const retry = await retryOperation(runtime, scope, op.operation_id);
+    assert.equal(retry.operation_id, op.operation_id);
+    assert.equal(retry.status, "processing");
+    assert.deepEqual(retry.error, { code: "database_unavailable", retryable: true });
+    assert.deepEqual(retry.flush?.available_at, waiting.nextRunAt);
     await db.query(
       "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1",
       [op.operation_id],

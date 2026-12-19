@@ -16,6 +16,7 @@ export function isDatabaseTransportError(error: unknown): boolean {
       "ECONNABORTED",
       "ENETUNREACH",
       "EHOSTUNREACH",
+      "EAI_AGAIN",
       "08000",
       "08001",
       "08003",
