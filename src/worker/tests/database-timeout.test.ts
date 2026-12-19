@@ -4,6 +4,7 @@ import dns from "node:dns";
 import { EventEmitter } from "node:events";
 import pg from "pg";
 import { Database, DatabaseUnavailableError } from "../src/db";
+import { SourceError } from "../src/errors";
 import { createApp } from "../src/http";
 import type { Runtime } from "../src/runtime";
 
@@ -99,6 +100,27 @@ test("transport errors discard connections; ordinary SQL errors roll back and re
     );
     assert.deepEqual(releases, [transport]);
     assert.equal(queries.includes("ROLLBACK"), !transport);
+    await db.close();
+  }
+});
+
+test("a failed rollback preserves other SQL and application errors", async () => {
+  for (const failure of [
+    Object.assign(new pg.DatabaseError("syntax error", 0, "error"), { code: "42601" }),
+    Object.assign(new pg.DatabaseError("deadlock", 0, "error"), { code: "40P01" }),
+    new SourceError("invalid_request", "Invalid request"),
+    Object.assign(new Error("not a PostgreSQL error"), { code: "55P03" }),
+  ]) {
+    const { db, releases } = fixture(async (sql) => {
+      if (sql === "ROLLBACK") throw Object.assign(new Error("socket closed"), { code: "ECONNRESET" });
+      if (sql === "broken") throw failure;
+      return result;
+    });
+    await assert.rejects(db.transaction(async (tx) => {
+      if (failure instanceof pg.DatabaseError) return tx.query("broken");
+      throw failure;
+    }), (error) => error === failure);
+    assert.deepEqual(releases, [true]);
     await db.close();
   }
 });

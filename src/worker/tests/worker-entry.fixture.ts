@@ -4,8 +4,8 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import worker from "../src/index";
-import { Database } from "../src/db";
-import { consume, reconcile } from "../src/maintenance";
+import { Database, DatabaseUnavailableError } from "../src/db";
+import { consume, pollMaintenance, reconcile } from "../src/maintenance";
 
 const env = {
   OPENAI_API_KEY: "unused",
@@ -81,6 +81,77 @@ test("five-minute Cron runs both jobs, daily Cron only expires usage", async (t)
   await worker.scheduled(schedule("0 0 * * *"), env);
   assert.deepEqual(statements, ["DELETE FROM memoia.usage_counters"]);
 });
+
+for (const [entry, scan] of [["Node", pollMaintenance], ["Cron", reconcile]] as const) {
+  test(`${entry} defers only PostgreSQL lock timeouts on individual maintenance candidates`, async (t) => {
+    const { logs } = observe(t);
+    const locked = Object.assign(new pg.DatabaseError("private lock detail", 0, "error"), { code: "55P03" });
+    const expired = { id: crypto.randomUUID(), lease_id: crypto.randomUUID(), user_id: crypto.randomUUID(), project_id: "private" };
+    const due = { id: null, lease_id: null, user_id: crypto.randomUUID(), project_id: "private" };
+    let candidates = [expired, due];
+    let failure: Error = locked;
+    let disconnectOnRollback = false;
+    const steps: string[] = [];
+    const releases: boolean[] = [];
+    t.mock.method(pg.Pool.prototype, "connect", async () => Object.assign(new EventEmitter(), {
+      release(discard: boolean) { releases.push(discard); },
+      async query(sql: string) {
+        if (sql.startsWith("WITH expired AS")) return { rows: candidates };
+        if (sql.startsWith("SELECT * FROM")) steps.push("pending");
+        else if (sql === "BEGIN" || sql === "ROLLBACK") {
+          steps.push(sql);
+          if (sql === "ROLLBACK" && disconnectOnRollback)
+            throw Object.assign(new Error("private disconnect"), { code: "ECONNRESET" });
+        } else {
+          steps.push(sql.startsWith("UPDATE") ? "reclaim" : "seal");
+          throw failure;
+        }
+        return { rows: [] };
+      },
+    }));
+    const db = new Database("postgres://unused");
+    t.after(() => db.close());
+    const runtime = { db, env, deadline: Date.now() + 60_000 };
+    await scan(runtime);
+    assert.deepEqual(steps, ["reclaim", "BEGIN", "seal", "ROLLBACK", "pending"]);
+    assert.deepEqual(releases, [false, false, false, false]);
+    assert.deepEqual(logs.splice(0), ["reclaim", "seal"].map((operation) => ({
+      event: "maintenance_candidate_deferred", operation, outcome: "deferred", sqlstate: "55P03", level: "error",
+    })));
+
+    for (const candidate of [expired, due]) {
+      candidates = [candidate];
+      for (const error of [
+        Object.assign(new pg.DatabaseError("deadlock", 0, "error"), { code: "40P01" }),
+        new DatabaseUnavailableError(locked),
+        Object.assign(new Error("not a PostgreSQL error"), { code: "55P03" }),
+      ]) {
+        failure = error;
+        await assert.rejects(scan(runtime), (caught) => caught === error);
+      }
+    }
+    for (const phase of ["candidates", "pending"]) {
+      const query = t.mock.method(db, "query", async (sql: string) => {
+        if (phase === "pending" && sql.startsWith("WITH expired AS")) return { rows: [] };
+        throw locked;
+      });
+      await assert.rejects(scan(runtime), (error) => error === locked);
+      query.mock.restore();
+    }
+    assert.deepEqual(logs, []);
+
+    candidates = [due];
+    failure = locked;
+    disconnectOnRollback = true;
+    steps.length = releases.length = 0;
+    await assert.rejects(scan(runtime), (error) =>
+      error instanceof DatabaseUnavailableError && error.sqlstate === "55P03" &&
+      error.code === "database_unavailable" && error.status === 503 && error.retryable);
+    assert.deepEqual(steps, ["BEGIN", "seal", "ROLLBACK"]);
+    assert.deepEqual(releases, [false, true]);
+    assert.deepEqual(logs, []);
+  });
+}
 
 test("Cron initialization logs one safe error before any job and propagates the original failure", async (t) => {
   const { ctx, logs, spans } = observe(t);

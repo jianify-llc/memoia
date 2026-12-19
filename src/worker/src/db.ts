@@ -278,6 +278,9 @@ export class Database {
             destroy();
           }
         }
+        // An unconfirmed rollback must not look like a deferrable lock conflict.
+        if (broken && postgresSqlstate(error) === "55P03")
+          throw new DatabaseUnavailableError(error);
         throw error;
       }
     };

@@ -10,6 +10,7 @@ import {
 import {
   MaintenanceContext,
   consume,
+  pollMaintenance,
   reconcile,
   retryFlush,
   flush,
@@ -506,6 +507,58 @@ try {
     assert.ok(resumedInput.input.every((item: any) => item.type === "function_call_output"));
     assert.equal((await db.query("SELECT id FROM memoia.user_events WHERE user_id=$1 AND project_id=$2", [scope.userId, projectId])).rowCount, 1);
   });
+  for (const entry of ["Node", "Cron"]) {
+    await test(`${entry} selects other users while a locked lease and Blob wait for the next scan`, async (t) => {
+      const expired = await user(), blocked = await user(), free = await user(), pending = await user();
+      await batch(expired, "noop");
+      const { operation_id: id } = await flush(runtime, expired, "expired");
+      assert.ok((await maintenanceTasks.claimInTx(db, id))?.leaseId);
+      await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [id]);
+      const before = await maintenanceTasks.readInTx(db, id);
+      await batch(pending, "noop");
+      const ready = await flush(runtime, pending, "pending");
+      const lockedBlob = await batch(blocked, "noop"), freeBlob = await batch(free, "noop");
+      await db.query("UPDATE memoia.memory_blobs SET fact_completed_at=clock_timestamp()-interval '1 minute' WHERE id=ANY($1::uuid[])",
+        [[lockedBlob, freeBlob]]);
+
+      // Limit lock waits only on this test's dedicated scanner connection.
+      const scanner = new Database(process.env.MEMOIA_TEST_DATABASE_URL!, { maxConnections: 1 });
+      t.after(() => scanner.close());
+      await scanner.query("SET lock_timeout='50ms'");
+      const scan = async () => {
+        const scanRuntime = { ...runtime, db: scanner };
+        if (entry === "Node") return (await pollMaintenance(scanRuntime, 100)).map((m) => m.operation_id);
+        const sent: string[] = [];
+        await reconcile({ ...scanRuntime, maintenanceWakeup: { async send(message) {
+          if (message.kind === "flush") sent.push(message.operation_id);
+        } } });
+        return sent;
+      };
+      const first = await db.transaction(async (holder) => {
+        await holder.query("SELECT id FROM memoia.queue_tasks WHERE id=$1 FOR UPDATE", [id]);
+        await holder.query("SELECT id FROM memoia.memory_blobs WHERE id=$1 FOR UPDATE", [lockedBlob]);
+        return scan();
+      });
+      assert.ok(first.includes(ready.operation_id));
+      const sealed = await getStatus(runtime, free);
+      assert.equal(sealed.flushes.length, 1);
+      assert.ok(first.includes(sealed.flushes[0].operation_id));
+      assert.ok(!first.includes(id));
+      assert.deepEqual(await maintenanceTasks.readInTx(db, id), before);
+      assert.deepEqual(await getStatus(runtime, blocked), { pending_blob_count: 1, flushes: [] });
+
+      const next = await scan();
+      assert.equal(next.filter((candidate) => candidate === id).length, 1);
+      const recovered = await maintenanceTasks.readInTx(db, id);
+      assert.equal(recovered?.leaseId, null);
+      assert.equal(recovered.runAttempts, 1);
+      assert.equal(recovered.failureCount, 0);
+      const { flushes } = await getStatus(runtime, blocked);
+      assert.equal(flushes.length, 1);
+      assert.deepEqual(flushes[0].blob_ids, [lockedBlob]);
+      assert.ok(next.includes(flushes[0].operation_id));
+    });
+  }
   for (const entry of ["cron", "retry"] as const) {
     for (const expired of [false, true]) {
       await test(`${entry} ${expired ? "reclaims expired lease without failure" : "keeps a renewed lease"}`, async () => {

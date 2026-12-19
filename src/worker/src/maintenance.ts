@@ -11,7 +11,7 @@ import {
 } from "./db.js";
 import { SourceError } from "./errors.js";
 import { reasoningEffort, type ReasoningEffort } from "./config.js";
-import { diagnose, emitStructuredLog, inSpan } from "./observability.js";
+import { diagnose, emitStructuredLog, inSpan, postgresSqlstate } from "./telemetry.js";
 import { recoverMaintenanceTrace, taskTraces, withTraceSavepoint } from "./trace-store.js";
 import { newTrace, withAppTrace } from "./app-trace.js";
 import {
@@ -875,14 +875,22 @@ async function prepareMaintenance(runtime: Runtime) {
     SELECT NULL,user_id,project_id,NULL FROM due
     ORDER BY id NULLS LAST`);
   for (const row of candidates.rows) {
-    const scope = { userId: row.user_id, projectId: row.project_id };
-    if (row.id === null) {
-      const sealed = await seal(runtime, scope);
-      if (sealed) emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
-        outcome: "created", source_status: "unavailable" });
-      continue;
+    try {
+      if (row.id === null) {
+        const sealed = await seal(runtime, { userId: row.user_id, projectId: row.project_id });
+        if (sealed) emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
+          outcome: "created", source_status: "unavailable" });
+      } else {
+        await maintenanceTasks.reclaimExpiredInTx(runtime.db, row.id, row.lease_id);
+      }
+    } catch (error) {
+      // Defer only this candidate. SQLSTATE 55P03 does not identify the lock level.
+      // The next scan checks eligibility again, including any renewed lease.
+      const sqlstate = postgresSqlstate(error);
+      if (sqlstate !== "55P03") throw error;
+      emitStructuredLog({ event: "maintenance_candidate_deferred",
+        operation: row.id === null ? "seal" : "reclaim", outcome: "deferred", sqlstate }, "error");
     }
-    await maintenanceTasks.reclaimExpiredInTx(runtime.db, row.id, row.lease_id);
   }
 }
 async function pendingMaintenance(
