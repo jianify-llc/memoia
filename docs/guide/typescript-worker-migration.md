@@ -114,12 +114,23 @@ Stop and drain TS ingress and consumers before switching to an earlier compatibl
 | `init` / `upgrade` | `init` is not idempotent. Inspect the real schema/ledger; once initialized, use `upgrade`. Unknown COMMIT must be resolved from the ledger before another attempt. |
 | `copy` | It is one target transaction, not a concurrency lock. Retry only after confirming it did not commit, retained target tables remain empty and the source is still quiescent. Never replay a successful copy or clear unknown state to make it pass. |
 | Usage transfer | The 0600 JSON is written before SQL commit. Read target counters first; retry only into empty counters with a new file path and still-quiescent source. There is no CLI for restoring counters from that JSON. |
-| Snapshot | Export to a new path. Prepare an isolated empty `memoia` schema and the archive's vector extension. A rejected restore rolls back its data and objects. The empty schema created before restore may remain. Verify actual target state and extension before retrying. |
+| Snapshot | Export to a new path. Prepare an isolated empty `memoia` schema and the archive's vector extension. A rejected restore rolls back its data and objects. The empty schema created before restore may remain. Verify the target state before retrying. Complete the [trace access checks](#trace-access-after-snapshot-restore) before resuming the Worker. |
 | Publish / rollback | Read the actual active version, bindings and enablement first; a command failure does not prove that no switch occurred. Historical version flags may be `true`, so rollback alone does not establish a write pause. |
 
 After target writes begin, only a compatible TS release may use that same latest database. Do not point callers back to the stale source. If this first TS release has no compatible accepted predecessor, keep the affected path paused and fix forward rather than inventing an instant rollback.
 
 Copy accepts sources at Alembic revisions 0015_event_time and 0016_source_cascade. The source revision check reads the original schema. The target uses its Drizzle migration ledger and verifies the columns and contents of the retained tables. The source Alembic marker, buffer zones, general Blobs and user statuses are excluded from the transfer. Resolve any remaining business data in those source tables before cutover. Copy validates the retained data against the target constraints without modifying the source.
+
+### Trace access after snapshot restore
+
+Keep the destination offline. A snapshot restored with `snapshot.ts restore` retains trace rows and row-level security. It omits source role grants and the three source-specific trace policies. Provision ordinary destination privileges, including schema usage, separately.
+
+For a snapshot that includes migration 0015, verify the Worker login for the destination. Run the following as the table owner.
+
+- With a separate login, set `MEMOIA_TRACE_RUNTIME_ROLE` to the verified login and leave `MEMOIA_TRACE_SAME_OWNER` unset. Run `migrate.ts upgrade --target-env MEMOIA_MIGRATION_TARGET_URL --restore-trace-access` once. This uses the existing migration transaction to grant trace SELECT, INSERT and DELETE and recreate the three policies. It refuses existing policies.
+- With a shared owner in an isolated environment, set only `MEMOIA_TRACE_SAME_OWNER=1`. For a snapshot older than 0015, use the normal upgrade with the destination identity. The migration creates access when it first installs the table.
+
+Run `migrate.ts upgrade --target-env MEMOIA_MIGRATION_TARGET_URL` to audit the result and verify access with the destination login. If the access step fails, the restored data remains in place. Inspect the role and policies before retrying the access step. Keep the Worker offline until verification passes.
 
 ## Verification evidence
 

@@ -33,6 +33,9 @@ const qualified = (schema: string, table: string) =>
 
 async function migrate(target: pg.Client) {
   const action = process.argv[2];
+  const restoreTrace = process.argv.includes("--restore-trace-access");
+  if (restoreTrace && (action !== "upgrade" || !process.env.MEMOIA_TRACE_RUNTIME_ROLE))
+    throw new Error("Restoring trace access requires upgrade and a verified destination runtime role");
   if (action === "init" || action === "upgrade") {
     await target.connect();
     try {
@@ -106,6 +109,9 @@ async function migrate(target: pg.Client) {
             throw new Error("Migration ledger is not a known journal prefix");
           applied = ledger.rows.length;
         }
+        const traceApplied = entries.slice(0, applied).some((entry) => entry.tag.startsWith("0015_"));
+        if (restoreTrace && !traceApplied)
+          throw new Error("Restoring trace access requires a snapshot with migration 0015");
         for (const entry of entries.slice(applied)) {
           await target.query(entry.sql);
           if (entry.tag.startsWith("0015_")) await traceAccess(target, true);
@@ -117,8 +123,14 @@ async function migrate(target: pg.Client) {
             [entry.hash, entry.when],
           );
         }
-        if (entries.findIndex((entry) => entry.tag.startsWith("0015_")) < applied && entries.some((entry) => entry.tag.startsWith("0015_")))
-          await traceAccess(target, false);
+        if (traceApplied) {
+          // Snapshots retain RLS and omit the source grants and role-bound policies.
+          // Normal upgrades audit existing access and never reconfigure it.
+          if (restoreTrace && (await target.query(
+            "SELECT 1 FROM pg_policies WHERE schemaname='memoia' AND tablename='task_trace_sources' LIMIT 1"
+          )).rowCount) throw new Error("Trace policies already exist; run a normal upgrade to audit them");
+          await traceAccess(target, restoreTrace);
+        }
         await target.query("COMMIT");
         process.stdout.write(
           `memoia migrate ${action} ok: applied=${entries.length - applied}, total=${entries.length}, latest=${entries[entries.length - 1].tag}\n`,
@@ -178,7 +190,7 @@ async function migrate(target: pg.Client) {
   }
   if (action !== "copy")
     throw new Error(
-      "Usage: migrate.ts <init|upgrade|bootstrap|copy> (--target URL | --target-env VAR_NAME). Options: bootstrap [--usage-token-limit-active N]; copy --source URL --source-schema NAME --source-quiesced",
+      "Usage: migrate.ts <init|upgrade|bootstrap|copy> (--target URL | --target-env VAR_NAME). Options: upgrade [--restore-trace-access], bootstrap [--usage-token-limit-active N], copy --source URL --source-schema NAME --source-quiesced",
     );
   if (!process.argv.includes("--source-quiesced"))
     throw new Error(
