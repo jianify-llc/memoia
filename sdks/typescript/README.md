@@ -107,3 +107,9 @@ Import messages may include the original IANA `time_zone`. `occurred_at` is the 
 `search` and `getContext` send private queries in POST JSON bodies and use read timeouts/retry classification. User, profiles, events, project config/usage and source operations all use this same client. Query retrieval fuses lexical/vector rankings per Fact independently of Event; context keeps their global order. Temporary query embedding failure preserves lexical retrieval; input or configuration rejection fails explicitly. No query date parsing or temporal score is added.
 
 `getContext` returns required ordered `entries: string[]` and `context === entries.join("\n\n")`; the SDK validates both the generated shape and this equality. Each entry contains a complete fact with available time/source evidence. Token packing skips entries that do not fit, without truncating evidence. Consumers retain these boundaries for their final wrapped prompt budget; profiles are read independently. Old stored events remain readable, but old string-only context responses are not accepted by this contract. DELETE user means permanent forgetting and requires the same-UUID tombstone acknowledgement. User-level flush is separate from completed Fact imports/deletions; it only maintains derived content.
+
+## License
+
+Jianify-authored portions of `@jianify/memoia` are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`), Copyright (c) 2026 Jianify. `MITNC-1.0` is a **source-available** license (not OSI Open Source or FSF Free Software) that excludes Anthropic, PBC and does not prohibit commercial use.
+
+Upstream Memobase attribution and the full [Apache License 2.0](LICENSES/Apache-2.0-Memobase.txt) text are preserved for reference. Bundled runtime validators include MIT-licensed helpers from Ajv 8.20.0 and ajv-formats 3.0.1; see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) and [NOTICE](NOTICE).

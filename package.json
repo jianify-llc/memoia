@@ -2,7 +2,7 @@
   "name": "memoia",
   "private": true,
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "packageManager": "pnpm@10.34.10",
   "scripts": {
     "verify": "src/worker/node_modules/.bin/tsx scripts/verify.ts full",

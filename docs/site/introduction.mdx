@@ -2,7 +2,7 @@
 title: Memoia
 ---
 
-Memoia is a TypeScript memory service for Cloudflare Workers and PostgreSQL/pgvector, derived from Memobase under Apache-2.0.
+Memoia is a TypeScript memory service for Cloudflare Workers and PostgreSQL/pgvector, independently maintained from Memobase. Jianify-authored portions are licensed under MITNC-1.0 (`LicenseRef-MITNC-1.0`, source-available, not OSI Open Source, excluding Anthropic, PBC); inherited upstream Memobase portions remain under Apache-2.0.
 
 Message imports append to a session Blob and return a staged Operation receipt. A Fact flush fixes the append IDs for an extraction task; the task saves source-supported Facts and completes the receipt. Background maintenance then organizes committed Fact changes into Profiles and Events. The service exposes one authenticated `/api` contract, shared by the TypeScript SDK, Luvel Service Binding and Inspector HTTP client.
 

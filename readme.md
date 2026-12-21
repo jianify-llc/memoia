@@ -106,4 +106,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification. Contributions
 
 ## License
 
-Memoia is derived from [Memobase](https://github.com/memodb-io/memobase) and is distributed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+Jianify-authored portions of Memoia are licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`), Copyright (c) 2026 Jianify. `MITNC-1.0` is a **source-available** license (not OSI Open Source or FSF Free Software) that excludes Anthropic, PBC and does not prohibit commercial use.
+
+Inherited upstream [Memobase](https://github.com/memodb-io/memobase) portions remain under the [Apache License 2.0](LICENSES/Apache-2.0-Memobase.txt) (`Copyright 2024 Memobase`). Third-party components retain their original licenses. See [NOTICE](NOTICE) for file-level scope and attribution details. This change does not relicense upstream or third-party material, revoke prior Apache-2.0 grants, or offer a dual-license choice over Jianify-authored `MITNC-1.0` portions.

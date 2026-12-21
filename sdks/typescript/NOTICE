@@ -1,10 +1,22 @@
-Memoia TypeScript SDK v2
-Copyright 2026 Jianify
+Memoia TypeScript SDK
+Copyright (c) 2026 Jianify
+
+Jianify-authored SDK code, generated bindings, types, tests, and documentation
+are licensed under the MIT + NO CLAUDE License (MITNC-1.0, SPDX identifier:
+LicenseRef-MITNC-1.0); see LICENSE. MITNC-1.0 is a source-available license
+(not OSI Open Source or FSF Free Software) that excludes Anthropic, PBC and
+does not prohibit commercial use.
 
 Memoia is maintained independently from the Apache-2.0 Memobase project.
 Upstream Memobase copyright and source: Copyright 2024 Memobase,
-https://github.com/memodb-io/memobase.
+https://github.com/memodb-io/memobase (baseline
+358c16bbc6d687937d79bc2f984a11c3be8da901). The full Apache License 2.0 text is
+preserved in LICENSES/Apache-2.0-Memobase.txt.
 
-Standalone runtime validators include MIT-licensed helpers from Ajv 8.17.1
+Standalone runtime validators include MIT-licensed helpers from Ajv 8.20.0
 and ajv-formats 3.0.1. Their copyright and license text is included in
 THIRD_PARTY_NOTICES.
+
+This notice does not relicense upstream Memobase or third-party material, does
+not revoke prior Apache-2.0 grants, and does not grant a dual-license option
+to use Jianify-authored MITNC-1.0 portions under Apache-2.0.

@@ -2,12 +2,13 @@
   "name": "@jianify/memoia",
   "version": "0.13.0",
   "description": "Typed, bounded Memoia client for Node.js and Workers",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "files": [
     "dist",
     "README.md",
     "LICENSE",
+    "LICENSES",
     "NOTICE",
     "THIRD_PARTY_NOTICES",
     "src/generated/manifest.json"

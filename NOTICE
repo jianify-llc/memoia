@@ -1,12 +1,61 @@
 Memoia
 https://github.com/jianify-llc/memoia
 
+Jianify-authored portions (including TypeScript Worker, SDK, MCP adapter,
+documentation, tests, and Jianify modifications to mixed files) are
+Copyright (c) 2026 Jianify and licensed under the MIT + NO CLAUDE License
+(MITNC-1.0, SPDX identifier: LicenseRef-MITNC-1.0); see LICENSE.
+MITNC-1.0 is a source-available license (not OSI Open Source or FSF Free
+Software) that excludes Anthropic, PBC and does not prohibit commercial use.
+
 Independently maintained from Memobase:
 https://github.com/memodb-io/memobase
+Upstream baseline: 358c16bbc6d687937d79bc2f984a11c3be8da901
 Original copyright: Copyright 2024 Memobase
+Original license: Apache License 2.0 (full text in LICENSES/Apache-2.0-Memobase.txt)
+
+Scope of inherited upstream Memobase material (remains Apache-2.0):
+All upstream Memobase code, text, fixtures, and assets retained anywhere in
+this repository — including material moved, renamed, split, extracted, or
+copied into new paths — remain under Apache License 2.0 (Copyright 2024
+Memobase) regardless of path. For convenience, the same-path comparison
+against baseline 358c16bbc6d687937d79bc2f984a11c3be8da901 is listed below
+(this is a same-path inventory, not an exhaustive boundary of retained
+upstream portions):
+- Same-path unchanged files from baseline 358c16bbc6d687937d79bc2f984a11c3be8da901 (26 files, excluding replaced root LICENSE):
+  .github/CODEOWNERS, ROADMAP.md, assets/images/*,
+  docs/experiments/900-chats/{full_mem0.txt,full_memobase.txt,sharegpt_test_7uOhOjo.json},
+  docs/experiments/chat_sessions/chats/mock_user/{1.json,2.json},
+  docs/experiments/locomo-benchmark/.gitignore,
+  docs/experiments/locomo-benchmark/fixture/memobase/*,
+  docs/experiments/locomo-benchmark/src/memobase_client/config.yaml,
+  docs/site/images/*, docs/site/logo/*,
+  src/mcp/.gitattributes, src/mcp/.gitignore.
+- Same-path modified (mixed) files since 358c16bbc6d687937d79bc2f984a11c3be8da901 (12 files):
+  .gitignore, CONTRIBUTING.md, Changelog.md,
+  docs/experiments/900-chats/readme.md,
+  docs/experiments/locomo-benchmark/README.md,
+  docs/site/api-reference/overview.mdx, docs/site/docs.json,
+  docs/site/introduction.mdx, docs/site/openapi.json,
+  docs/site/quickstart.mdx, readme.md, src/mcp/README.md.
+  Inherited upstream portions remain Apache-2.0; Jianify additions and
+  modifications are licensed under MITNC-1.0.
+
+Third-party and separate packaged components:
+- src/worker/vendor/jianify-legato-0.1.1-mvp.18.tgz (active dependency in
+  src/worker/package.json) and
+  src/worker/vendor/jianify-legato-0.1.1-mvp.16.tgz (retained earlier
+  tarball): separate Jianify packages under Apache License 2.0 (unchanged).
+- pg-cloudflare@1.4.1 (patched by src/worker/patches/pg-cloudflare@1.4.1.patch):
+  MIT License (retained in the dependency package).
+- sdks/typescript standalone validators (also bundled into the Worker via
+  src/worker/src/http.ts): include MIT-licensed helpers from Ajv 8.20.0 and
+  ajv-formats 3.0.1; see sdks/typescript/THIRD_PARTY_NOTICES.
 
 The internal server package was relocated to memoia_server by Memoia.
 The Memobase HTTP protocol, SDK namespaces and persisted identifiers are retained.
-The original Apache-2.0 license is included in LICENSE.
 
-This notice identifies the fork and does not imply upstream sponsorship or support.
+This notice does not relicense upstream Memobase or third-party material, does
+not revoke prior Apache-2.0 grants, and does not grant a dual-license option
+to use Jianify-authored MITNC-1.0 portions under Apache-2.0. It identifies the
+fork and does not imply upstream sponsorship or support.

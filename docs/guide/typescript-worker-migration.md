@@ -4,7 +4,7 @@ This guide describes the Cloudflare TypeScript runtime and coordinated Test data
 
 ## Ownership and execution
 
-Memoia remains an independent Apache-2.0 repository. Its Test Worker is `memoia-test`. Memoia owns the `memoia` schema and `memoia.__drizzle_migrations`. User UUID values are shared, without cross-schema foreign keys or automatic account cascades.
+Memoia remains an independent repository. Jianify-authored portions are licensed under MITNC-1.0 (`LicenseRef-MITNC-1.0`, source-available, excluding Anthropic, PBC), and inherited upstream Memobase portions remain under Apache-2.0; see `NOTICE`. Its Test Worker is `memoia-test`. Memoia owns the `memoia` schema and `memoia.__drizzle_migrations`. User UUID values are shared, without cross-schema foreign keys or automatic account cascades.
 
 Luvel appends messages through the SDK and Service Binding. The Session ID identifies its Blob. After the Session ends, a flush fixes the unprocessed range and registers a Fact task. Luvel follows the original receipt, polling every five minutes while it is pending. A committed append acknowledges staging only. It does not acknowledge Fact extraction.
 

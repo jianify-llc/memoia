@@ -1,11 +1,14 @@
 **
 !LICENSE
 !NOTICE
+!LICENSES/
+!LICENSES/**
 !src/
 !src/worker/
 !src/worker/**
 !sdks/
 !sdks/typescript/
+!sdks/typescript/THIRD_PARTY_NOTICES
 !sdks/typescript/src/
 !sdks/typescript/src/generated/
 !sdks/typescript/src/generated/**
