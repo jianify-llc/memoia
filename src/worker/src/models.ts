@@ -23,7 +23,7 @@ import {
   JINA_EMBEDDING_MODEL,
   readServiceConfig,
 } from "./config.js";
-import { writeUsageEvent } from "./usage.js";
+import { usageEventIdForCall, writeUsageEvent } from "./usage.js";
 import type { components } from "../../../sdks/typescript/src/generated/openapi";
 
 const quotaErrors = new Set([
@@ -500,8 +500,22 @@ export function emitResponsesObservationLog(
   });
 }
 
-async function emitExternalBillingDebit(runtime: Runtime, projectId: string, totalUsage: number, operationId: string | null) {
+export type ExternalDebitOutcome = {
+  outcome: "not_applicable" | "ok" | "unsent" | "unconfirmed" | "failed";
+  requestSent: boolean;
+  httpStatus: number | null;
+  requestId: string | null;
+};
+
+async function emitExternalBillingDebit(
+  runtime: Runtime,
+  projectId: string,
+  totalUsage: number,
+  operationId: string | null,
+  deterministicRequestId?: string,
+): Promise<ExternalDebitOutcome> {
   const timeout = 10_000;
+  const requestId = deterministicRequestId ?? crypto.randomUUID();
   const attrs = {
     provider_call_id: crypto.randomUUID(), provider: "admin_billing",
     operation: "billing_debit", transport: "admin_http", http_method: "PUT",
@@ -509,6 +523,8 @@ async function emitExternalBillingDebit(runtime: Runtime, projectId: string, tot
     operation_id: operationId, timeout_ms: timeout, timeout_kind: "client_abort_signal",
   };
   let snapshot: Record<string, unknown> | undefined;
+  let requestSent = false;
+  let httpStatus: number | null = null;
   try {
     await inSpan(runtime.tracing, "memoia.billing", attrs, async (span) => {
       const capture: TransportCapture = {};
@@ -521,14 +537,16 @@ async function emitExternalBillingDebit(runtime: Runtime, projectId: string, tot
         signal = AbortSignal.timeout(timeout);
         const body = JSON.stringify({ usage: totalUsage });
         markSent(capture, body);
+        requestSent = true;
         const response = await fetch(endpoint, {
           method: "PUT", signal, body,
           headers: {
             Authorization: `Bearer ${runtime.env.ADMIN_TOKEN ?? ""}`,
             "Content-Type": "application/json",
-            "X-Request-ID": crypto.randomUUID(),
+            "X-Request-ID": requestId,
           },
         });
+        httpStatus = response.status;
         Object.assign(capture, responseHeaders(response.status, response.headers));
         outcome = "http_error";
         if (response.status === 200) {
@@ -551,10 +569,18 @@ async function emitExternalBillingDebit(runtime: Runtime, projectId: string, tot
       }
     });
     if (snapshot) logProviderCall(runtime, snapshot, "billing_debit");
+    return { outcome: "ok", requestSent: true, httpStatus, requestId };
   } catch {
+    const debitState = !requestSent
+      ? "unsent"
+      : httpStatus === null || httpStatus >= 500 || httpStatus === 408
+        ? "unconfirmed"
+        : "failed";
     logProviderCall(runtime, {
       ...attrs, outcome: "error", ...snapshot, error_code: "billing_debit_failed",
+      debit_state: debitState, request_sent: requestSent,
     });
+    return { outcome: debitState, requestSent, httpStatus, requestId };
   }
 }
 
@@ -671,6 +697,174 @@ export async function recordUsage(
       "Provider exceeded the single-response output budget",
       502,
     );
+}
+
+/**
+ * Durable cross-turn, crash-safe usage & billing recorder for Background responses.
+ * Uses a deterministic, PII-free UUID in `memoia.usage_events.id` so duplicate
+ * webhooks, expired takeovers, or overwritten checkpoints never double-bill.
+ * When no external ADMIN_URL is configured, the dedup row, counters, and local
+ * billing debit commit atomically in one short transaction.
+ */
+export async function recordUsageOnce(
+  runtime: Runtime,
+  projectId: string,
+  dedupKey: string,
+  usage: unknown,
+  kind: "fact_extraction" | "agent_loop",
+  providerMetadata: {
+    model?: string | null;
+    service_tier?: string | null;
+    userId: string;
+    requestedModel?: string;
+  },
+): Promise<{ recorded: boolean; eventId: string; externalDebit: ExternalDebitOutcome }> {
+  const occurredAt = new Date();
+  const data = usage as Record<string, unknown> | null;
+  const input = data?.input_tokens;
+  const output = data?.output_tokens;
+  const total = data?.total_tokens;
+  const invalidTokens = data?.invalid_token_usage === true || invalidTokenUsage(data);
+  const malformed = kind === "agent_loop" && invalidTokens;
+  const invalidCache = data?.invalid_cache_usage === true || invalidCacheUsage(data);
+  const complete =
+    !malformed &&
+    Number.isSafeInteger(input) &&
+    Number.isSafeInteger(output) &&
+    Number.isSafeInteger(total) &&
+    Number(input) >= 0 &&
+    Number(output) >= 0 &&
+    Number(total) >= 0 &&
+    Number(total) === Number(input) + Number(output);
+  const details = summarizeCacheUsage(usage);
+  const tooLong = !malformed && kind === "agent_loop" && output != null && Number(output) > 32768;
+  const eventId = await usageEventIdForCall(dedupKey);
+  const meterPayload = {
+    kind,
+    provider: "openai" as const,
+    model: providerMetadata.model ?? providerMetadata.requestedModel ?? null,
+    service_tier: providerMetadata.service_tier ?? null,
+    usage_valid: !invalidTokens && !invalidCache && consistentCacheUsage(safeUsageValue(input), details),
+    input_tokens: complete ? Number(input) : null,
+    output_tokens: complete ? Number(output) : null,
+    ...details,
+  };
+
+  let inserted = false;
+  let externalDebit: ExternalDebitOutcome = { outcome: "not_applicable", requestSent: false, httpStatus: null, requestId: null };
+  const totalUsage = complete ? Number(input) + Number(output) : 0;
+  if (!runtime.env.ADMIN_URL) {
+    inserted = await runtime.db.transaction(async (tx) => {
+      const receipt = await writeUsageEvent(
+        tx,
+        { projectId, userId: providerMetadata.userId },
+        occurredAt,
+        meterPayload,
+        eventId,
+      );
+      if (!receipt.inserted) return false;
+      if (!complete) {
+        await addUsage(tx, projectId, { llm_usage_unknown: 1 });
+      } else {
+        await addUsage(tx, projectId, {
+          llm_input_tokens: Number(input),
+          llm_output_tokens: Number(output),
+        });
+        await debitBilling(tx, projectId, Number(input), Number(output));
+      }
+      return true;
+    });
+  } else {
+    const initialDebit = complete
+      ? {
+          state: "pending_send" as const,
+          request_id: eventId,
+          total_usage: totalUsage,
+          request_sent: false,
+          http_status: null,
+          updated_at: occurredAt.toISOString(),
+        }
+      : undefined;
+    inserted = await runtime.db.transaction(async (tx) => {
+      const receipt = await writeUsageEvent(
+        tx,
+        { projectId, userId: providerMetadata.userId },
+        occurredAt,
+        initialDebit ? { ...meterPayload, external_debit: initialDebit } : meterPayload,
+        eventId,
+      );
+      if (!receipt.inserted) return false;
+      if (!complete) {
+        await addUsage(tx, projectId, { llm_usage_unknown: 1 });
+      } else {
+        await addUsage(tx, projectId, {
+          llm_input_tokens: Number(input),
+          llm_output_tokens: Number(output),
+        });
+      }
+      return true;
+    });
+    if (inserted && complete) {
+      externalDebit = await emitExternalBillingDebit(
+        runtime,
+        projectId,
+        totalUsage,
+        runtime.operationId ?? null,
+        eventId,
+      );
+      const nextState =
+        externalDebit.outcome === "ok"
+          ? "ok"
+          : externalDebit.outcome === "unsent"
+            ? "unsent"
+            : "needs_reconciliation";
+      try {
+        await runtime.db.query(
+          `UPDATE memoia.usage_events
+              SET usage = jsonb_set(usage, '{external_debit}', $2::jsonb)
+            WHERE id = $1`,
+          [
+            eventId,
+            JSON.stringify({
+              state: nextState,
+              request_id: eventId,
+              total_usage: totalUsage,
+              request_sent: externalDebit.requestSent,
+              http_status: externalDebit.httpStatus,
+              updated_at: new Date().toISOString(),
+            }),
+          ],
+        );
+      } catch {
+        // Leave pending_send in place: unknown state must never be auto-resent.
+        logProviderCall(runtime, {
+          provider: "admin_billing",
+          operation: "billing_debit_state_persist",
+          outcome: "error",
+          provider_call_id: crypto.randomUUID(),
+          project_id: projectId,
+          error_code: "billing_debit_state_persist_failed",
+        });
+      }
+    }
+  }
+
+  // Validate malformed usage / output overrun regardless of `inserted` so replay never hides an invalid response.
+  if (malformed) {
+    throw new SourceError(
+      "maintenance_usage_invalid",
+      "Provider returned invalid token usage",
+      502,
+    );
+  }
+  if (tooLong) {
+    throw new SourceError(
+      "maintenance_completion_length",
+      "Provider exceeded the single-response output budget",
+      502,
+    );
+  }
+  return { recorded: inserted, eventId, externalDebit };
 }
 function validatedVectors(
   rows: unknown,

@@ -38,6 +38,7 @@ import {
   claimTask,
   taskHeartbeat,
   publishTaskResult,
+  publishBackgroundTaskResult,
   maintenanceRetryPolicy,
   operationReceiptQuery,
   projectOperation,
@@ -48,6 +49,7 @@ import {
   runSlice,
   TaskYield,
   TaskLeaseLost,
+  type BackgroundOwner,
   type TaskRecord,
   type Json,
 } from "@jianify/legato";
@@ -290,7 +292,8 @@ async function supportMap(
 }
 export function progress(row: QueryResultRow) {
   const running =
-    row.lease_owner && new Date(row.lease_until).getTime() > Date.now();
+    row.task_status === "model_running" ||
+    (row.lease_owner && new Date(row.lease_until).getTime() > Date.now());
   return {
     operation_id: row.id,
     status:
@@ -419,19 +422,84 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
   );
   const operations = [...fixed.rows.map((r) => r.flush_operation_id).filter(Boolean), ...pages.rows.map((r) => r.id)];
   // A different page may already have read the withdrawn entry through a tool.
-  // Clear its continuation too, without cancelling the remaining changes.
+  // Clear its continuation too (including background `maintenance.refs`), without cancelling remaining changes.
   const invalid = await tx.query(
-    `UPDATE memoia.queue_tasks SET execution_state=NULL,updated_at=clock_timestamp()
+    `UPDATE memoia.queue_tasks
+        SET execution_state=CASE
+              WHEN execution_mode='background'
+                AND (coalesce(execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
+                     OR execution_state ? 'pendingBindResponseId')
+                AND (lease_id IS NULL OR lease_id NOT LIKE 'resp_%')
+                THEN jsonb_strip_nulls(jsonb_build_object(
+                  'backgroundTurn', execution_state->'backgroundTurn',
+                  'pendingBindResponseId', execution_state->'pendingBindResponseId',
+                  'withdrawnPendingReconcile', true
+                ))
+              ELSE NULL
+            END,
+            updated_at=clock_timestamp()
      WHERE user_id=$1 AND biz_params->>'project_id'=$2 AND type='maintenance_flush'
        AND status<>'succeeded' AND (id=ANY($4::uuid[])
          OR execution_state#>'{refs,facts}' ?| $3::text[]
          OR execution_state#>'{refs,profiles}' ?| $5::text[]
-         OR execution_state#>'{refs,events}' ?| $6::text[])
-     RETURNING id,lease_id`,
+         OR execution_state#>'{refs,events}' ?| $6::text[]
+         OR execution_state#>'{maintenance,refs,facts}' ?| $3::text[]
+         OR execution_state#>'{maintenance,refs,profiles}' ?| $5::text[]
+         OR execution_state#>'{maintenance,refs,events}' ?| $6::text[])
+     RETURNING id,lease_id,execution_mode,status,
+               coalesce((execution_state->>'withdrawnPendingReconcile')::boolean, false) AS unconfirmed_submit`,
     [...args, operations, profiles, events],
   );
-  for (const row of invalid.rows)
-    if (row.lease_id) await maintenanceTasks.yieldInTx(tx, row.id, row.lease_id, null);
+  const responseIdsToCancel: string[] = [];
+  for (const row of invalid.rows) {
+    if (row.execution_mode === "background" && row.unconfirmed_submit) {
+      // Never reset an unconfirmed in-flight submit to pending or wipe its correlationId!
+      await tx.query(
+        `UPDATE memoia.queue_tasks
+            SET status='manual', result_code='background_submit_unknown',
+                lease_id=NULL, lease_expires_at=NULL, started_at=NULL,
+                finished_at=NULL,
+                next_dispatch_at=NULL, updated_at=clock_timestamp()
+          WHERE id=$1 AND execution_mode='background' AND status<>'succeeded'`,
+        [row.id],
+      );
+      continue;
+    }
+    if (!row.lease_id) continue;
+    if (row.execution_mode === "background") {
+      if (typeof row.lease_id === "string" && row.lease_id.startsWith("resp_")) {
+        responseIdsToCancel.push(row.lease_id);
+      }
+      const { rows: [left] } = await tx.query<{ has_work: boolean }>(
+        `SELECT (
+           EXISTS (
+             SELECT 1 FROM memoia.memory_blobs b
+             WHERE b.flush_operation_id=$1 AND jsonb_array_length(coalesce(b.fact_changes,'[]'::jsonb))>0
+           ) OR EXISTS (
+             SELECT 1 FROM memoia.memory_operations o
+             WHERE o.id=$1 AND jsonb_array_length(coalesce(o.request->'legacy_changes','[]'::jsonb))>0
+           )
+         ) AS has_work`,
+        [row.id],
+      );
+      if (left?.has_work) {
+        // Mixed page: revoke old owner & clear stale continuation, keep remaining changes pending.
+        await tx.query(
+          `UPDATE memoia.queue_tasks
+              SET status='pending', lease_id=NULL, lease_expires_at=NULL, started_at=NULL,
+                  execution_state=NULL, next_run_at=clock_timestamp(), next_dispatch_at=NULL,
+                  updated_at=clock_timestamp()
+            WHERE id=$1 AND execution_mode='background' AND status<>'succeeded'`,
+          [row.id],
+        );
+      } else {
+        await maintenanceTasks.cancelInTx(tx, row.id, "input_withdrawn");
+      }
+    } else {
+      await maintenanceTasks.yieldInTx(tx, row.id, row.lease_id, null);
+    }
+  }
+  return responseIdsToCancel;
 }
 
 async function sendWakeup(
@@ -639,6 +707,7 @@ async function seal(
       id,
       requestKey: id,
       businessKey: id,
+      executionMode: runtime.env.OPENAI_WEBHOOK_SECRET?.trim() ? "background" : "queue",
       type: "maintenance_flush",
       userId: scope.userId,
       bizParams: { project_id: scope.projectId, ...(effort === undefined ? {} : { reasoning_effort: effort }) },
@@ -715,7 +784,17 @@ async function seal(
 export async function flush(runtime: Runtime, scope: UserScope, key: string) {
   const row = await seal(runtime, scope, key);
   if (!row) throw new Error("Explicit flush has no receipt");
-  if (row.status === "processing") await dispatch(runtime, row);
+  if (row.status === "processing") {
+    if (row.execution_mode === "background") {
+      const { startBackgroundTask } = await import("./background-runtime.js");
+      await startBackgroundTask(runtime, row.id).catch(() => {
+        emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+      });
+      const latest = await projectOperation(runtime.db, row);
+      return receipt(latest);
+    }
+    await dispatch(runtime, row);
+  }
   return receipt(row);
 }
 export async function getStatus(runtime: Runtime, scope: UserScope) {
@@ -747,7 +826,7 @@ export async function retryFlush(
   if (!op) fail("operation_not_found", "Operation not found");
   let task = await maintenanceTasks.readInTx(db, id);
   if (!task) throw new Error("Flush execution task is missing");
-  if (task.status === "running" && task.leaseId) {
+  if (task.status === "running" && task.leaseId && task.executionMode === "queue") {
     const expired = await maintenanceTasks.reclaimExpiredInTx(db, id, task.leaseId);
     task = expired ?? await maintenanceTasks.readInTx(db, id);
     if (!task) throw new Error("Flush execution task is missing");
@@ -758,12 +837,22 @@ export async function retryFlush(
     if (!task) throw new Error("Flush execution task is missing");
   }
   const row = projectFlush(op, task);
-  if (row.status === "processing") await dispatch(runtime, row);
+  if (row.status === "processing") {
+    if (row.execution_mode === "background") {
+      const { startBackgroundTask } = await import("./background-runtime.js");
+      await startBackgroundTask(runtime, row.id).catch(() => {
+        emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+      });
+      return receipt(await projectOperation(runtime.db, row));
+    }
+    await dispatch(runtime, row);
+  }
   return receipt(row);
 }
 export async function dispatch(runtime: Runtime, row: QueryResultRow) {
   if (runtime.env.MAINTENANCE_ENABLED !== "true" || !runtime.maintenanceWakeup)
     return;
+  if (row.execution_mode === "background") return;
   const { db } = runtime;
   try {
     const reserved = await maintenanceTasks.reserveDispatchInTx(
@@ -856,8 +945,8 @@ function maintenanceEnabled(runtime: Runtime): boolean {
 async function prepareMaintenance(runtime: Runtime) {
   const candidates = await runtime.db.query<{
     user_id: string; project_id: string;
-  } & ({ id: string; lease_id: string } | { id: null; lease_id: null })>(`WITH expired AS (
-      SELECT o.id,o.user_id,o.project_id,t.lease_id
+  } & ({ id: string; lease_id: string; execution_mode: "queue" | "background"; run_attempts: number } | { id: null; lease_id: null; execution_mode: null; run_attempts: null })>(`WITH expired AS (
+      SELECT o.id,o.user_id,o.project_id,t.lease_id,t.execution_mode,t.run_attempts
       FROM memoia.memory_operations o JOIN memoia.queue_tasks t ON t.id=o.id
       WHERE o.kind IN ('flush','fact_flush') AND t.status='running'
         AND t.lease_expires_at<=clock_timestamp()
@@ -870,17 +959,29 @@ async function prepareMaintenance(runtime: Runtime) {
       HAVING least(max(fact_completed_at)+interval '30 seconds',min(fact_completed_at)+interval '120 seconds')<=clock_timestamp()
       LIMIT 100
     )
-    SELECT id,user_id,project_id,lease_id FROM expired
+    SELECT id,user_id,project_id,lease_id,execution_mode,run_attempts FROM expired
     UNION ALL
-    SELECT NULL,user_id,project_id,NULL FROM due
+    SELECT NULL,user_id,project_id,NULL,NULL,NULL FROM due
     ORDER BY id NULLS LAST`);
   for (const row of candidates.rows) {
     try {
       if (row.id === null) {
         const sealed = await seal(runtime, { userId: row.user_id, projectId: row.project_id });
-        if (sealed) emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
-          outcome: "created", source_status: "unavailable" });
-      } else {
+        if (sealed) {
+          emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
+            outcome: "created", source_status: "unavailable" });
+          if (sealed.status === "processing" && sealed.execution_mode === "background") {
+            if (runtime.scheduleBackgroundStart) {
+              runtime.scheduleBackgroundStart(sealed.id);
+            } else {
+              const { startBackgroundTask } = await import("./background-runtime.js");
+              await startBackgroundTask(runtime, sealed.id).catch(() => {
+                emitStructuredLog({ event: "background_start_deferred", operation_id: sealed.id }, "error");
+              });
+            }
+          }
+        }
+      } else if (row.execution_mode === "queue") {
         await maintenanceTasks.reclaimExpiredInTx(runtime.db, row.id, row.lease_id);
       }
     } catch (error) {
@@ -900,9 +1001,9 @@ async function pendingMaintenance(
 ) {
   const pending = await runtime.db.query(
     `SELECT * FROM (
-    SELECT DISTINCT ON (o.project_id,o.user_id,o.kind) o.id,o.user_id,o.project_id,o.kind,t.next_run_at FROM memoia.memory_operations o JOIN memoia.queue_tasks t ON t.id=o.id WHERE o.kind IN ('flush','fact_flush') AND t.status IN ('pending','queued','retry_wait')
+    SELECT DISTINCT ON (o.project_id,o.user_id,o.kind) o.id,o.user_id,o.project_id,o.kind,t.next_run_at FROM memoia.memory_operations o JOIN memoia.queue_tasks t ON t.id=o.id WHERE o.kind IN ('flush','fact_flush') AND t.execution_mode='queue' AND t.status IN ('pending','queued','retry_wait')
     AND t.next_run_at<=clock_timestamp() AND (NOT $1::boolean OR t.next_dispatch_at IS NULL OR t.next_dispatch_at<=clock_timestamp())
-    AND NOT EXISTS(SELECT 1 FROM memoia.memory_operations held JOIN memoia.queue_tasks ht ON ht.id=held.id WHERE held.project_id=o.project_id AND held.user_id=o.user_id AND held.kind=o.kind AND ht.status='running')
+    AND NOT EXISTS(SELECT 1 FROM memoia.memory_operations held JOIN memoia.queue_tasks ht ON ht.id=held.id WHERE held.project_id=o.project_id AND held.user_id=o.user_id AND held.kind=o.kind AND ht.status IN ('running','model_running'))
     ORDER BY o.project_id,o.user_id,o.kind,t.next_run_at,o.id) candidates ORDER BY next_run_at,id LIMIT $2`,
     [notifications, limit],
   );
@@ -913,6 +1014,10 @@ export async function reconcile(runtime: Runtime) {
   await prepareMaintenance(runtime);
   const pending = await pendingMaintenance(runtime, 100, true);
   for (const row of pending) await dispatch(runtime, row);
+  if (runtime.env.OPENAI_WEBHOOK_SECRET?.trim()) {
+    const { reconcileBackgroundTasks } = await import("./background-runtime.js");
+    await reconcileBackgroundTasks(runtime);
+  }
 }
 
 /** Node polls execution state directly; Cloudflare notification reservations are not execution leases. */
@@ -959,7 +1064,16 @@ export async function consume(runtime: Runtime, message: Wakeup) {
       return;
     }
     const row = await seal(runtime, { userId: message.user_id, projectId: message.project_id });
-    if (row?.status === "processing") await dispatch(runtime, row);
+    if (row?.status === "processing") {
+      if (row.execution_mode === "background") {
+        const { startBackgroundTask } = await import("./background-runtime.js");
+        await startBackgroundTask(runtime, row.id).catch(() => {
+          emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+        });
+      } else {
+        await dispatch(runtime, row);
+      }
+    }
     return;
   }
   const c = await claim(runtime, message);
@@ -1262,6 +1376,7 @@ export class MaintenanceContext {
     readonly startWork: () => void = active,
     readonly workSignal: AbortSignal | undefined = runtime.signal,
     readonly finishRound: () => void = startWork,
+    readonly backgroundOwner?: BackgroundOwner,
   ) {}
   snapshot(): MaintenanceState {
     return {
@@ -1891,30 +2006,52 @@ export class MaintenanceContext {
       [...this.staged[kind]]
         .filter(([, change]) => change.action === "upsert")
         .map(([id]) => id);
-    const completed = await maintenanceTasks.completeInTx(
-      db,
-      this.claim.id,
-      this.claim.owner,
-      {
-        resultCode: "COMPLETED",
-        result: {
-          blob_ids: this.claim.blobIds,
-          memory_version: Math.max(
-            0,
-            ...this.claim.changes.map((c) => c.version ?? 0),
-          ),
-          profile_ids: ids("profiles"),
-          event_ids: ids("events"),
-        },
-        executionState: null,
-      },
-    );
+    const completed = this.backgroundOwner
+      ? await maintenanceTasks.completeBackgroundInTx(
+          db,
+          this.claim.id,
+          this.backgroundOwner,
+          {
+            resultCode: "COMPLETED",
+            result: {
+              blob_ids: this.claim.blobIds,
+              memory_version: Math.max(
+                0,
+                ...this.claim.changes.map((c) => c.version ?? 0),
+              ),
+              profile_ids: ids("profiles"),
+              event_ids: ids("events"),
+            },
+            executionState: null,
+          },
+        )
+      : await maintenanceTasks.completeInTx(
+          db,
+          this.claim.id,
+          this.claim.owner,
+          {
+            resultCode: "COMPLETED",
+            result: {
+              blob_ids: this.claim.blobIds,
+              memory_version: Math.max(
+                0,
+                ...this.claim.changes.map((c) => c.version ?? 0),
+              ),
+              profile_ids: ids("profiles"),
+              event_ids: ids("events"),
+            },
+            executionState: null,
+          },
+        );
     if (!completed) throw new TaskLeaseLost();
   }
 
   private async publishStatement(sql: string, values: unknown[]) {
-    const result = await publishTaskResult(this.runtime.db, this.claim.id, this.claim.owner,
-      (tx) => tx.query(sql, values));
+    const result = this.backgroundOwner
+      ? await publishBackgroundTaskResult(this.runtime.db, this.claim.id, this.backgroundOwner,
+          (tx) => tx.query(sql, values))
+      : await publishTaskResult(this.runtime.db, this.claim.id, this.claim.owner,
+          (tx) => tx.query(sql, values));
     if (result.rowCount) this.publicationWrites++;
     return result;
   }

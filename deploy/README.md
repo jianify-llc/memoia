@@ -63,7 +63,7 @@ Test 的资源清单、首次注册、停写迁移顺序、命令及完整链路
 
 `src/worker/wrangler.jsonc` 声明目标 Worker 和现有 Hyperdrive ID，并关闭 workers.dev 与 preview URLs。发布器核对已有的 Hyperdrive、Queue consumer 和 Cron，缺失或漂移会阻断发布。Test 候选启用写入与维护，资源切换时由负责人协调 Luvel、Inspector 和 Queue 投递。Online 的 Worker 环境配置尚未完成。
 
-对应的 GitHub Environment 提供运行时 Secrets。`ACCESS_TOKEN` 和 `OPENAI_API_KEY` 必填。`OPENAI_BASE_URL`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`MEMOIA_CONFIG`、`ADMIN_URL` 和 `ADMIN_TOKEN` 按需提供。发布器验证 `MEMOIA_CONFIG` 是 JSON 对象，并将本次提供的值写入 `0700` 临时目录中的 `0600` JSON 文件。占位 Worker 可以从空的密钥配置开始。省略可选值时，Wrangler 保留该 Worker 版本已有的同名密钥。
+对应的 GitHub Environment 提供运行时 Secrets。`ACCESS_TOKEN` 和 `OPENAI_API_KEY` 必填。`OPENAI_BASE_URL`、`OPENAI_WEBHOOK_SECRET`、`EMBEDDING_API_KEY`、`EMBEDDING_BASE_URL`、`MEMOIA_CONFIG`、`ADMIN_URL` 和 `ADMIN_TOKEN` 按需提供。发布器验证 `MEMOIA_CONFIG` 是 JSON 对象，并将本次提供的值写入 `0700` 临时目录中的 `0600` JSON 文件。占位 Worker 可以从空的密钥配置开始。省略可选值时，Wrangler 保留该 Worker 版本已有的同名密钥。`OPENAI_WEBHOOK_SECRET` 仅作用于 `POST /webhooks/openai` 验签与开启新任务的 OpenAI Background 模式；缺省时 `/webhooks/openai` fail-closed 返回 503，不影响普通 `/api/*` 与存量 `queue` 模式。`0016_background_execution` 迁移前须先停止所有旧写入者并排空在途写入。
 
 新增五分钟输入清理和每日用量清理触发器时，资源负责人先按 [Test 切换清单](../docs/guide/typescript-worker-migration.md#test-cutover-checklist) 登记，Actions 会核对实际配置。
 

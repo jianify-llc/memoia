@@ -235,3 +235,15 @@ SDK 0.10.0 新增 `queryFacts`、`queryEvents`、`queryProfiles`，分别对应 
 `date` 按明细写入时的 UTC 日过滤，`occurred_at` 用于按发生时间归账。使用明细 ID 去重。明细包括实际 Fact 抽取、派生维护和 embedding 的供应商、模型、服务层级及可用的 Token 数据。暂存、封批登记和回执查询不记模型用量。缺少供应商计量时数值为 `null`。
 
 永久遗忘立即生效。删除用户时，逐次用量只清空 `user_id`，保留明细 ID、入账顺序和计费数据。删除后返回的在途模型用量也按项目匿名入账。项目导出包含 `user_id: null` 的记录，按用户过滤时仅返回仍与该用户关联的记录。同步方按明细 ID 去重，对匿名记录及本地已无对应用户的记录继续按成本入账。删除项目时清理该项目的全部明细。
+
+## Background Webhook 与执行边界
+
+OpenAI Background 异步回调使用独立入口 `POST /webhooks/openai`（不走 `/api/*` Bearer 鉴权）：
+
+- 凭据与容差：通过可选服务端环境变量/Secret `OPENAI_WEBHOOK_SECRET` 验签，采用原始请求体与 OpenAI SDK 默认 300 秒时间戳容差；缺密钥返回 `503 webhook_secret_missing`、签名无效返回 `401 webhook_signature_invalid`（fail-closed），不影响普通 `/api/*`。
+- 默认接线：已接入 Cloudflare 与 Node 默认入口（`POST /webhooks/openai` 直连共享后台处理器），三类任务创建/重试后立即直交 OpenAI Background，Cloudflare `*/5 * * * *` Cron 与 Node worker 每五分钟巡检补漏。
+- 计费说明：可选 `ADMIN_URL` 外部扣费的 `external_debit` 对账状态仅保留在服务端数据库内部字段，不通过 `/api/project/usage/events` 对外返回。
+- 归属与隐私：只处理 `response.completed`、`response.failed`、`response.incomplete`、`response.cancelled`；服务端结合可信租户/项目状态、任务轮次及随请求发送的无个人信息随机关联标识交叉核对响应归属。OpenAI Response ID 仅用于服务端内部对账，不下发公开响应，也不写入普通日志。按决定 `e7263`，新事实提取 Background 物理请求显式设置 `store: true`（标准设置下至少保存 30 天，无 `previous_response_id`；上游实际留存期尚未实测，本地撤回/删除不会抹除上游已存储响应），画像与事件维护保持 `store: true` 与原响应链，存量 Queue 及历史非 Background 事实提取入口维持 `store: false`。
+- 公开回执兼容性：既有公开操作状态（`staged`、`processing`、`completed`、`failed`）与 `maintenance.flushes[].status`（`pending`、`running`、`completed`、`failed`）保持不变；`model_running` 对外映射为 `processing` / `running`。
+
+完整模块规格、事务/锁边界、撤回/过期恢复与反例清单见 [开发文档：OpenAI Background 直交执行与规格](development.md#openai-background-直交执行与规格按模块)。

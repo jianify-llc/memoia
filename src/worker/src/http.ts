@@ -294,6 +294,27 @@ export function createApp(
     if (c.req.path === HEALTH_PATH && c.res.status === 200) return;
     diagnose(() => observeResponse(c, route, requestId, startedAt));
   })());
+  // Independent of /api/* Bearer auth: verifies raw body against OPENAI_WEBHOOK_SECRET.
+  app.post("/webhooks/openai", async (c) => {
+    const rawBody = await readRequestBody(c.req.raw);
+    const runtime = createRuntime(c.env, c.req.raw.signal);
+    try {
+      const secret = runtime.env.OPENAI_WEBHOOK_SECRET;
+      if (runtime.backgroundWebhook) {
+        const result = await runtime.backgroundWebhook({
+          rawBody,
+          headers: c.req.raw.headers,
+          webhookSecret: secret,
+        });
+        return c.json(result.body, result.status as any);
+      }
+      const { handleDefaultBackgroundWebhook } = await import("./background-runtime.js");
+      const result = await handleDefaultBackgroundWebhook(runtime, rawBody, c.req.raw.headers);
+      return c.json(result.body, result.status as any);
+    } finally {
+      await closeRuntime(runtime);
+    }
+  });
   app.use("/api/*", async (c, next) => {
     const runtime = createRuntime(c.env, c.req.raw.signal);
     if (runtime.waitUntil) runtime.retrievalUsageWrites = [];

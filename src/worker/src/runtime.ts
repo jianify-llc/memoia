@@ -27,6 +27,7 @@ export interface RuntimeEnv
   DATABASE_URL?: string;
   OPENAI_API_KEY: string;
   OPENAI_BASE_URL?: string;
+  OPENAI_WEBHOOK_SECRET?: string;
   EMBEDDING_API_KEY?: string;
   EMBEDDING_BASE_URL?: string;
   ACCESS_TOKEN?: string;
@@ -42,6 +43,8 @@ export interface Runtime {
   ownsDatabase?: boolean;
   maintenanceWakeup?: MaintenanceWakeup;
   waitUntil?: (work: Promise<void>) => void;
+  /** Optional asynchronous background starter used by Node worker auto-seal so slow POSTs never stall Queue polling. */
+  scheduleBackgroundStart?: (taskId: string) => void;
   modelFetch?: typeof fetch;
   // Check the prepared request before releasing the database connection.
   startModelRequest?: (tx: Sql) => Promise<boolean>;
@@ -53,6 +56,12 @@ export interface Runtime {
   tracing?: Tracing;
   operationId?: string;
   retrievalUsageWrites?: Promise<void>[];
+  /** Optional handler invoked by POST /webhooks/openai after raw-body signature verification. */
+  backgroundWebhook?: (params: {
+    rawBody: string;
+    headers: Headers;
+    webhookSecret: string | undefined;
+  }) => Promise<{ status: number; body: Record<string, unknown> }>;
 }
 export function usesOpenAIBaseUrl(base: string | undefined): boolean {
   if (base === undefined) return true;

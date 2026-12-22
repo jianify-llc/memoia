@@ -295,10 +295,13 @@ export const queueTasksInMemoia = memoia.table(
     ...taskConstraints(table),
     uniqueIndex("uq_memoia_running_task_scope")
       .on(table.userId, sql`(${table.bizParams}->>'project_id')`, table.type)
-      .where(sql`status='running' AND type IN ('fact_flush','maintenance_flush')`),
+      .where(sql`status IN ('running','model_running') AND type IN ('fact_flush','maintenance_flush')`),
     uniqueIndex("uq_memoia_active_fact_blob")
       .on(sql`(${table.bizParams}->>'blob_id')`)
-      .where(sql`type='fact_flush' AND status IN ('pending','queued','running','retry_wait')`),
+      .where(sql`type='fact_flush' AND status IN ('pending','queued','running','model_running','retry_wait')`),
+    index("idx_queue_tasks_background_response")
+      .on(table.leaseId)
+      .where(sql`execution_mode='background' AND status IN ('model_running','running')`),
     foreignKey({
       columns: [table.id],
       foreignColumns: [memoryOperationsInMemoia.id],

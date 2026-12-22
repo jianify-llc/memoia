@@ -19,6 +19,8 @@ export function startMaintenanceWorker(
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1)
     throw new Error("Invalid maintenance poll interval");
   const active = new Set<Promise<void>>();
+  const activeBackgroundStarts = new Set<Promise<void>>();
+  let activeBackgroundSweep: Promise<void> | undefined;
   let stopping = false;
   let wake: (() => void) | undefined;
   let nextCleanup = 0;
@@ -53,6 +55,21 @@ export function startMaintenanceWorker(
           try {
             await purgeExpiredInputs(runtime);
             await purgeExpiredTraceSources(database);
+            if (env.OPENAI_WEBHOOK_SECRET?.trim() && !activeBackgroundSweep) {
+              // Run Background sweep independently so slow provider GETs never block 5s Queue polling.
+              const sweepRuntime = createRuntime(env, undefined, database);
+              activeBackgroundSweep = (async () => {
+                try {
+                  const { reconcileBackgroundTasks } = await import("./background-runtime.js");
+                  await reconcileBackgroundTasks(sweepRuntime);
+                } catch {
+                  emitStructuredLog({ event: "background_sweep_failed",
+                    app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId }, "error");
+                } finally {
+                  activeBackgroundSweep = undefined;
+                }
+              })();
+            }
             emitStructuredLog({ event: "maintenance_cleanup_complete", job: "input_cleanup",
               app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId, outcome: "ok",
               scheduled_at_ms: cleanupScheduledAt, triggered_at_ms: cleanupTriggeredAt });
@@ -78,7 +95,21 @@ export function startMaintenanceWorker(
             }
           }
         }
-        const ready = await withAppTrace(pollTrace, () => pollMaintenance(runtime, concurrency - active.size));
+        const pollRuntime = createRuntime(env, undefined, database);
+        pollRuntime.scheduleBackgroundStart = (taskId: string) => {
+          if (stopping || activeBackgroundStarts.size >= concurrency * 2) return;
+          const run = (async () => {
+            try {
+              const { startBackgroundTask } = await import("./background-runtime.js");
+              await startBackgroundTask(createRuntime(env, undefined, database), taskId);
+            } catch {
+              emitStructuredLog({ event: "background_start_deferred", operation_id: taskId }, "error");
+            }
+          })();
+          activeBackgroundStarts.add(run);
+          void run.finally(() => activeBackgroundStarts.delete(run));
+        };
+        const ready = await withAppTrace(pollTrace, () => pollMaintenance(pollRuntime, concurrency - active.size));
         if (ready.length) {
           emitStructuredLog({ event: "maintenance_poll_selected", app_trace_id: pollTrace?.traceId,
             app_span_id: pollTrace?.spanId, selected_count: ready.length });
@@ -104,7 +135,11 @@ export function startMaintenanceWorker(
         wake = done;
       });
     }
-    await Promise.allSettled([...active]);
+    await Promise.allSettled([
+      ...active,
+      ...activeBackgroundStarts,
+      ...(activeBackgroundSweep ? [activeBackgroundSweep] : []),
+    ]);
   })();
   return {
     stop(timeoutMs = 15 * 60_000): Promise<boolean> {

@@ -144,6 +144,7 @@ export async function flushBlob(
       id,
       requestKey: id,
       businessKey: id,
+      executionMode: runtime.env.OPENAI_WEBHOOK_SECRET?.trim() ? "background" : "queue",
       type: "fact_flush",
       userId: scope.userId,
       bizParams: { project_id: scope.projectId, blob_id: blob.internal_id },
@@ -167,7 +168,16 @@ export async function flushBlob(
     }
     throw error;
   });
-  if (row.status === "processing") await dispatch(runtime, row);
+  if (row.status === "processing") {
+    if (row.execution_mode === "background") {
+      const { startBackgroundTask } = await import("./background-runtime.js");
+      await startBackgroundTask(runtime, row.id).catch(() => {
+        emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+      });
+      return publicOperation(await projectOperation(runtime.db, row));
+    }
+    await dispatch(runtime, row);
+  }
   return publicOperation(row);
 }
 
@@ -233,7 +243,16 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
     throw error;
   });
   const receipt = await getOperation(runtime, scope, { operationId: id });
-  if (result && receipt.status === "processing") await dispatch(runtime, result);
+  if (result && receipt.status === "processing") {
+    if ((await maintenanceTasks.readInTx(runtime.db, id))?.executionMode === "background") {
+      const { startBackgroundTask } = await import("./background-runtime.js");
+      await startBackgroundTask(runtime, id).catch(() => {
+        emitStructuredLog({ event: "background_start_deferred", operation_id: id }, "error");
+      });
+      return getOperation(runtime, scope, { operationId: id });
+    }
+    await dispatch(runtime, result);
+  }
   return receipt;
 }
 
@@ -250,7 +269,7 @@ function startFactRequest(runtime: Runtime, id: string, owner: string, appendIds
          FROM memoia.queue_tasks t
          JOIN memoia.memory_operations f ON f.id=t.id
          LEFT JOIN memoia.memory_operations a ON a.fact_flush_id=t.id
-        WHERE t.id=$1 AND t.lease_id=$2
+        WHERE t.id=$1 AND t.execution_mode='queue' AND t.lease_id=$2
         ORDER BY a.id`,
       [id, owner],
     );

@@ -1,5 +1,5 @@
 import type { QueryResultRow } from "pg";
-import { type SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
+import { type BackgroundOwner, type SliceBudget, TaskLeaseLost, TaskYield } from "@jianify/legato";
 import {
   pythonHash,
   pythonJson,
@@ -242,9 +242,40 @@ export async function getSource(
       facts.rows.length > limit ? evidenceOffset + limit : null,
   };
 }
+function scheduleBestEffortCancels(runtime: Runtime, responseIds: string[]) {
+  if (!responseIds.length || !runtime.env.OPENAI_API_KEY) return;
+  const uniqueIds = [...new Set(responseIds)];
+  const run = (async () => {
+    try {
+      const [{ cancelResponseBestEffort }, { provider }] = await Promise.all([
+        import("./openai-background.js"),
+        import("./models.js"),
+      ]);
+      const client = provider(runtime);
+      for (const responseId of uniqueIds) {
+        await cancelResponseBestEffort(client, responseId, AbortSignal.timeout(5_000));
+      }
+    } catch {
+      // Best-effort post-commit cancel never blocks or rolls back deletion/forgetting.
+    }
+  })();
+  if (runtime.waitUntil) {
+    runtime.waitUntil(run);
+  } else {
+    void run;
+  }
+}
+
 export async function forgetUser(runtime: Runtime, scope: UserScope) {
-  await runtime.db.transaction(async (tx) => {
+  const responseIdsToCancel = await runtime.db.transaction(async (tx) => {
     await lockIdentity(tx, scope);
+    const { rows: activeResponses } = await tx.query<{ lease_id: string }>(
+      `SELECT lease_id FROM memoia.queue_tasks
+        WHERE user_id=$1 AND biz_params->>'project_id'=$2
+          AND execution_mode='background' AND status IN ('model_running','running')
+          AND lease_id LIKE 'resp_%'`,
+      [scope.userId, scope.projectId],
+    );
     await tx.query(
       `INSERT INTO memoia.users (id,project_id)
        SELECT $1::uuid,$2::varchar WHERE NOT EXISTS (
@@ -260,7 +291,10 @@ export async function forgetUser(runtime: Runtime, scope: UserScope) {
       scope.userId,
       scope.projectId,
     ]);
+    return activeResponses.map((row) => row.lease_id);
   });
+  // External cancel runs asynchronously post-commit and never blocks forgetting.
+  scheduleBestEffortCancels(runtime, responseIdsToCancel);
   return { user_id: scope.userId, forgotten: true };
 }
 
@@ -731,7 +765,7 @@ export async function prepareFactAppend(
   if (!op) return false;
   const activeInput = `SELECT 1 FROM memoia.memory_operations o
     JOIN memoia.memory_operations f ON f.id=o.fact_flush_id JOIN memoia.queue_tasks t ON t.id=o.fact_flush_id
-    WHERE t.id=$1 AND o.id=$2 AND t.lease_id=$3
+    WHERE t.id=$1 AND o.id=$2 AND t.execution_mode='queue' AND t.lease_id=$3
       AND coalesce(f.request->>'input_revision','0')=$4
       AND o.status='processing' AND o.input_expires_at>clock_timestamp()`;
   const inputIdentity = [flushId, appendId, owner, op.input_revision];
@@ -872,7 +906,7 @@ export async function prepareFactAppend(
 }
 
 export async function commitFactFlush(
-  runtime: Runtime, scope: UserScope, flushId: string, owner: string, budget: SliceBudget,
+  runtime: Runtime, scope: UserScope, flushId: string, owner: string | BackgroundOwner, budget: SliceBudget,
   rows: { id: string; blob_id: string; prepared: PreparedAppend; maintenance_effort: ReasoningEffort | null }[],
   onCommitted?: (factCount: number) => void,
 ) {
@@ -932,9 +966,14 @@ export async function commitFactFlush(
       if (bindings.length) await taskTraces.attachInTx(tx, bindings);
     });
     budget.assertActive();
-    if (!await maintenanceTasks.completeInTx(tx, flushId, owner, {
-      resultCode: "COMPLETED", result: output, executionState: null,
-    })) throw new TaskLeaseLost();
+    const completed = typeof owner === "object"
+      ? await maintenanceTasks.completeBackgroundInTx(tx, flushId, owner, {
+          resultCode: "COMPLETED", result: output, executionState: null,
+        })
+      : await maintenanceTasks.completeInTx(tx, flushId, owner, {
+          resultCode: "COMPLETED", result: output, executionState: null,
+        });
+    if (!completed) throw new TaskLeaseLost();
     return output;
   });
   try { onCommitted?.(output.fact_ids.length); } catch { /* diagnostics must not affect committed work */ }
@@ -1107,10 +1146,20 @@ export async function deleteMessages(
       // cannot invalidate that range, even when it uses the same session Blob.
       const flushes = [...new Set(retracted.rows.map((r) => r.fact_flush_id).filter(Boolean))];
       let rebindings: { flushId: string; revision: string; appendId: string; generation: string }[] = [];
+      const responseIdsToCancel: string[] = [];
       if (!allow) {
         // Every append in a sealed range could read the withdrawn message. Release
         // the remaining input for an explicitly new seal, never for the old retry.
         const empty = retracted.rows.filter((r) => r.empty).map((r) => r.id);
+        if (flushes.length) {
+          const { rows: activeResponses } = await tx.query<{ lease_id: string }>(
+            `SELECT lease_id FROM memoia.queue_tasks
+              WHERE id=ANY($1::uuid[]) AND execution_mode='background'
+                AND status IN ('model_running','running') AND lease_id LIKE 'resp_%'`,
+            [flushes],
+          );
+          responseIdsToCancel.push(...activeResponses.map((r) => r.lease_id));
+        }
         if (flushes.length || empty.length) await tx.query(
           `UPDATE memoia.memory_operations SET fact_flush_id=NULL,attempts=0,available_at=NULL,
              generation=coalesce(generation,0)+1,
@@ -1138,6 +1187,70 @@ export async function deleteMessages(
             RETURNING id,fact_flush_id,generation,jsonb_array_length(coalesce(request->'messages','[]'::jsonb)) AS input_count`,
           [flushes],
         );
+        // Revoke active background leases and clear stale tool outputs copied into queue_tasks.execution_state.
+        // Capture pre-update lease_id/execution_state in CTE because RETURNING returns post-update values.
+        // If phase is submitting/unknown_submit (or pendingBindResponseId exists) with NO cancellable resp_* lease,
+        // park in manual preserving minimal reconciliation fields so the in-flight request is NEVER blindly resent!
+        const { rows: revokedBg } = await tx.query<{ lease_id: string | null }>(
+          `WITH target AS (
+             SELECT id, lease_id, status, execution_state,
+                    (
+                      (coalesce(execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
+                       OR execution_state ? 'pendingBindResponseId')
+                      AND (lease_id IS NULL OR lease_id NOT LIKE 'resp_%')
+                    ) AS unconfirmed_submit
+               FROM memoia.queue_tasks
+              WHERE id=ANY($1::uuid[]) AND execution_mode='background' AND status<>'succeeded'
+              FOR UPDATE
+           ),
+           updated AS (
+             UPDATE memoia.queue_tasks t
+                SET execution_state=CASE
+                      WHEN target.unconfirmed_submit THEN
+                        jsonb_strip_nulls(jsonb_build_object(
+                          'backgroundTurn', target.execution_state->'backgroundTurn',
+                          'pendingBindResponseId', target.execution_state->'pendingBindResponseId',
+                          'withdrawnPendingReconcile', true
+                        ))
+                      ELSE NULL
+                    END,
+                    status=CASE
+                      WHEN target.unconfirmed_submit THEN 'manual'
+                      WHEN target.status IN ('running','model_running') THEN 'pending'
+                      ELSE target.status
+                    END,
+                    result_code=CASE
+                      WHEN target.unconfirmed_submit THEN 'background_submit_unknown'
+                      ELSE t.result_code
+                    END,
+                    lease_id=CASE
+                      WHEN target.unconfirmed_submit OR target.status IN ('running','model_running') THEN NULL
+                      ELSE t.lease_id
+                    END,
+                    lease_expires_at=CASE
+                      WHEN target.unconfirmed_submit OR target.status IN ('running','model_running') THEN NULL
+                      ELSE t.lease_expires_at
+                    END,
+                    started_at=CASE
+                      WHEN target.unconfirmed_submit OR target.status IN ('running','model_running') THEN NULL
+                      ELSE t.started_at
+                    END,
+                    finished_at=CASE
+                      WHEN target.unconfirmed_submit THEN NULL
+                      ELSE t.finished_at
+                    END,
+                    next_run_at=clock_timestamp(), next_dispatch_at=NULL, updated_at=clock_timestamp()
+               FROM target
+              WHERE t.id=target.id
+           )
+           SELECT lease_id FROM target`,
+          [flushes],
+        );
+        for (const r of revokedBg) {
+          if (typeof r.lease_id === "string" && r.lease_id.startsWith("resp_")) {
+            responseIdsToCancel.push(r.lease_id);
+          }
+        }
         const versions = new Map(revised.rows.map((row) => [row.id, row.revision]));
         rebindings = members.rows.flatMap((row) => {
           const revision = versions.get(row.fact_flush_id);
@@ -1147,7 +1260,10 @@ export async function deleteMessages(
       }
       const changedIds = rows.map((f) => f.id);
       // Event support rows cascade when the last Fact is removed.
-      if (!allow && changedIds.length) await withdrawDerived(tx, scope, changedIds);
+      if (!allow && changedIds.length) {
+        const derivedCancels = await withdrawDerived(tx, scope, changedIds);
+        responseIdsToCancel.push(...derivedCancels);
+      }
       if (removed.length)
         await tx.query(
           "DELETE FROM memoia.memory_facts WHERE user_id=$1 AND project_id=$2 AND id=ANY($3::uuid[])",
@@ -1183,14 +1299,16 @@ export async function deleteMessages(
         memory_version: version,
       };
       assertRunning(runtime);
-      return completeFactChange(tx, scope, change, {
+      const resultRow = await completeFactChange(tx, scope, change, {
         prior, sourceId, messageIds: input.message_ids,
         audit: allow ? payload : { ...payload, allow_model_calls: false },
         result, changes: allow ? changes : [], rebindings,
       });
+      return { resultRow, responseIdsToCancel };
     });
+    scheduleBestEffortCancels(runtime, completed.responseIdsToCancel);
     if (allow && changes.length) await notifyUser(runtime, scope);
-    return completed;
+    return completed.resultRow;
   });
 }
 type CorrectionBase = {
@@ -1396,17 +1514,79 @@ async function correctFact(
 }
 export async function purgeExpiredInputs(runtime: Runtime) {
   await runtime.db.query(
-    `UPDATE memoia.memory_operations
-        SET request=CASE WHEN kind IN ('import','append')
-              THEN jsonb_build_object('source_id',source_id,'idempotency_key',idempotency_key)
-              ELSE request-'content'-'subject'-'reporter'-'certainty'-'support_groups'-'fact_time' END,
-            input_expires_at=NULL,available_at=NULL,
-            error=CASE WHEN (kind='correct' AND status='processing') OR (kind IN ('import','append') AND status IN ('staged','processing'))
-              THEN jsonb_build_object('code','input_required','retryable',false) ELSE error END,
-            status=CASE WHEN (kind='correct' AND status='processing') OR (kind IN ('import','append') AND status IN ('staged','processing')) THEN 'failed' ELSE status END
-      WHERE (kind IN ('import','append') AND input_expires_at<=clock_timestamp())
-         OR (kind='correct' AND status<>'completed'
-             AND (input_expires_at<=clock_timestamp() OR (input_expires_at IS NULL AND status='processing')))`,
+    `WITH purged AS (
+       UPDATE memoia.memory_operations
+          SET request=CASE WHEN kind IN ('import','append')
+                THEN jsonb_build_object('source_id',source_id,'idempotency_key',idempotency_key)
+                ELSE request-'content'-'subject'-'reporter'-'certainty'-'support_groups'-'fact_time' END,
+              input_expires_at=NULL,available_at=NULL,
+              error=CASE WHEN (kind='correct' AND status='processing') OR (kind IN ('import','append') AND status IN ('staged','processing'))
+                THEN jsonb_build_object('code','input_required','retryable',false) ELSE error END,
+              status=CASE WHEN (kind='correct' AND status='processing') OR (kind IN ('import','append') AND status IN ('staged','processing')) THEN 'failed' ELSE status END
+        WHERE (kind IN ('import','append') AND input_expires_at<=clock_timestamp())
+           OR (kind='correct' AND status<>'completed'
+               AND (input_expires_at<=clock_timestamp() OR (input_expires_at IS NULL AND status='processing')))
+        RETURNING fact_flush_id
+     )
+     UPDATE memoia.queue_tasks t
+        SET execution_state=CASE
+              WHEN t.execution_mode='background'
+                AND ((t.status IN ('running','model_running') AND t.lease_id LIKE 'resp_%')
+                     OR coalesce(t.execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
+                     OR coalesce(t.execution_state, '{}'::jsonb) ? 'pendingBindResponseId')
+                THEN jsonb_strip_nulls(jsonb_build_object(
+                  'backgroundTurn', t.execution_state->'backgroundTurn',
+                  'pendingBindResponseId', COALESCE(
+                    t.execution_state->'pendingBindResponseId',
+                    CASE WHEN t.lease_id LIKE 'resp_%' THEN to_jsonb(t.lease_id) ELSE NULL END
+                  ),
+                  'inputExpired', true
+                ))
+              ELSE NULL
+            END,
+            status=CASE
+              WHEN t.status IN ('pending','queued','retry_wait','failed','manual') THEN 'failed'
+              WHEN t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp() THEN 'failed'
+              WHEN t.execution_mode='background' AND t.status IN ('running','model_running') THEN 'failed'
+              ELSE t.status
+            END,
+            result_code=CASE
+              WHEN t.status IN ('pending','queued','retry_wait','failed','manual') THEN 'input_required'
+              WHEN t.status IN ('running','model_running') THEN 'input_required'
+              ELSE t.result_code
+            END,
+            lease_id=CASE
+              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
+                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
+                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
+                THEN NULL
+              ELSE t.lease_id
+            END,
+            lease_expires_at=CASE
+              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
+                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
+                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
+                THEN NULL
+              ELSE t.lease_expires_at
+            END,
+            started_at=CASE
+              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
+                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
+                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
+                THEN NULL
+              ELSE t.started_at
+            END,
+            finished_at=CASE
+              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
+                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
+                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
+                THEN COALESCE(t.finished_at, clock_timestamp())
+              ELSE t.finished_at
+            END,
+            next_dispatch_at=NULL,
+            updated_at=clock_timestamp()
+      WHERE t.type='fact_flush' AND t.status<>'succeeded'
+        AND t.id IN (SELECT fact_flush_id FROM purged WHERE fact_flush_id IS NOT NULL)`,
     undefined,
     "purge_expired_inputs",
   );

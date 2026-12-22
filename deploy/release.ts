@@ -9,7 +9,8 @@ const worker = resolve(import.meta.dirname, '../src/worker');
 const wrangler = resolve(worker, 'node_modules/.bin/wrangler');
 const requiredSecretNames = ['ACCESS_TOKEN', 'OPENAI_API_KEY'];
 const runtimeSecretNames = [
-  ...requiredSecretNames, 'OPENAI_BASE_URL', 'EMBEDDING_API_KEY', 'EMBEDDING_BASE_URL',
+  ...requiredSecretNames, 'OPENAI_BASE_URL', 'OPENAI_WEBHOOK_SECRET',
+  'EMBEDDING_API_KEY', 'EMBEDDING_BASE_URL',
   'MEMOIA_CONFIG', 'ADMIN_URL', 'ADMIN_TOKEN',
 ];
 function observabilityFields(observability: any) {

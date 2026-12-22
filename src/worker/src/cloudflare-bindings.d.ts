@@ -9,6 +9,7 @@ interface __BaseEnv_CloudflareBindings {
 	OPENAI_TRANSPORT: string;
 	ACCESS_TOKEN: string;
 	OPENAI_API_KEY: string;
+	OPENAI_WEBHOOK_SECRET?: string;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

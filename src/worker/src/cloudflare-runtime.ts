@@ -1,5 +1,6 @@
 import { createRuntime, usesOpenAIBaseUrl, type Runtime, type RuntimeEnv } from "./runtime.js";
 import { SourceError } from "./errors.js";
+import { isValidResponseId } from "./openai-background.js";
 
 export interface CloudflareRuntimeEnv extends RuntimeEnv {
   waitUntil?: Runtime["waitUntil"];
@@ -37,19 +38,47 @@ export function createCloudflareRuntime(
   );
   if (usesRelay && relay) {
     runtime.modelFetch = async (input, init) => {
+      const rawInput =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      // Reject encoded slashes/dots or literal traversal segments before URL normalization.
+      if (/(?:^|\/)\.\.(?:\/|$|\?|#)|%2e%2e|%2f|%5c|\\/i.test(rawInput)) {
+        throw new SourceError(
+          "model_configuration_rejected",
+          "OpenAI relay request is not allowed",
+          503,
+        );
+      }
       const request = new Request(input instanceof URL ? input.href : input, {
         ...init,
         redirect: "manual",
       });
       const url = new URL(request.url);
-      const allowedPath =
-        url.pathname === "/v1/responses" || url.pathname === "/v1/embeddings";
+      const segments = url.pathname.split("/");
+      // Exact allowlist: POST /v1/responses, POST /v1/embeddings,
+      // GET /v1/responses/<valid_resp_id>, POST /v1/responses/<valid_resp_id>/cancel.
+      const allowedRequest =
+        (request.method === "POST" &&
+          (url.pathname === "/v1/responses" || url.pathname === "/v1/embeddings")) ||
+        (request.method === "GET" &&
+          segments.length === 4 &&
+          segments[1] === "v1" &&
+          segments[2] === "responses" &&
+          isValidResponseId(segments[3])) ||
+        (request.method === "POST" &&
+          segments.length === 5 &&
+          segments[1] === "v1" &&
+          segments[2] === "responses" &&
+          isValidResponseId(segments[3]) &&
+          segments[4] === "cancel");
       if (
         url.origin !== "https://api.openai.com" ||
         url.username ||
         url.password ||
-        !allowedPath ||
-        request.method !== "POST"
+        !allowedRequest
       )
         throw new SourceError(
           "model_configuration_rejected",
