@@ -433,6 +433,7 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
                 THEN jsonb_strip_nulls(jsonb_build_object(
                   'backgroundTurn', execution_state->'backgroundTurn',
                   'pendingBindResponseId', execution_state->'pendingBindResponseId',
+                  'handledWebhookIds', execution_state->'handledWebhookIds',
                   'withdrawnPendingReconcile', true
                 ))
               ELSE NULL

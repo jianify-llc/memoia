@@ -2,7 +2,7 @@ import { TaskLeaseLost, TaskRepository, type BackgroundOwner, type TaskRecord } 
 import type { QueryResultRow } from "pg";
 import type { Database, Sql } from "./db.js";
 import type { BackgroundTaskPort, BackgroundTaskSnapshot, BackgroundTurnState } from "./openai-background.js";
-import { withTurnState } from "./openai-background.js";
+import { hasHandledWebhookId, withHandledWebhookId, withTurnState } from "./openai-background.js";
 
 const taskPolicy = { finishAfterHeartbeatExpiry: true } as const;
 export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid", taskPolicy);
@@ -147,13 +147,58 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
       const handedOff = await maintenanceTasks.awaitBackgroundResponseInTx(db, id, owner, params);
       return handedOff ? toBackgroundSnapshot(handedOff) : null;
     },
-    async claimResponse(id, responseId, requestedLeaseMs) {
-      const claimed = await maintenanceTasks.claimBackgroundResponseInTx(db, id, responseId, {
-        leaseMs: requestedLeaseMs,
+    async claimResponse(id, responseId, requestedLeaseMs, options) {
+      const webhookId =
+        typeof options?.webhookId === "string" && options.webhookId.trim()
+          ? options.webhookId.trim()
+          : null;
+      if (webhookId === null) {
+        const claimed = await maintenanceTasks.claimBackgroundResponseInTx(db, id, responseId, {
+          leaseMs: requestedLeaseMs,
+        });
+        if (!claimed?.leaseId) return null;
+        const snap = toBackgroundSnapshot(claimed);
+        return snap ? { task: snap, owner: { leaseId: claimed.leaseId, runAttempt: claimed.runAttempts } } : null;
+      }
+
+      return db.transaction(async (tx) => {
+        const { rows: [locked] } = await tx.query<{
+          execution_state: Record<string, unknown> | null;
+        }>(
+          `SELECT execution_state
+             FROM memoia.queue_tasks
+            WHERE id = $1
+              AND execution_mode = 'background'
+              AND lease_id = $2
+            FOR NO KEY UPDATE`,
+          [id, responseId],
+        );
+        if (!locked) return null;
+        if (hasHandledWebhookId(locked.execution_state, webhookId)) {
+          return { duplicate: true as const };
+        }
+        const claimed = await maintenanceTasks.claimBackgroundResponseInTx(tx, id, responseId, {
+          leaseMs: requestedLeaseMs,
+        });
+        if (!claimed?.leaseId) return null;
+        const owner: BackgroundOwner = { leaseId: claimed.leaseId, runAttempt: claimed.runAttempts };
+        const nextState = withHandledWebhookId(claimed.executionState, webhookId);
+        const saved = await maintenanceTasks.saveBackgroundCheckpointInTx(
+          tx,
+          id,
+          owner,
+          claimed.executionState,
+          nextState,
+        );
+        if (!saved) {
+          throw new Error("Failed to persist handledWebhookIds during background response claim");
+        }
+        const snap = toBackgroundSnapshot(saved);
+        if (!snap) {
+          throw new Error("Failed to snapshot claimed background task");
+        }
+        return { task: snap, owner };
       });
-      if (!claimed?.leaseId) return null;
-      const snap = toBackgroundSnapshot(claimed);
-      return snap ? { task: snap, owner: { leaseId: claimed.leaseId, runAttempt: claimed.runAttempts } } : null;
     },
     async deferCheck(id, responseId, nextRunAt) {
       const res = await db.query(

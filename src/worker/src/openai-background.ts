@@ -15,6 +15,85 @@ export const BACKGROUND_MAX_LEASE_MS = 900_000;
 export const BACKGROUND_SHORT_RETENTION_CHECK_MS = 240_000; // 4 min (for pre-upgrade in-flight store:false responses)
 export const BACKGROUND_STANDARD_CHECK_MS = 300_000; // 5 min cron window
 export const BACKGROUND_WEBHOOK_CALLBACK_LEASE_MS = 25_000; // Safe margin inside Workers 30s waitUntil window
+export const MAX_HANDLED_WEBHOOK_IDS = 64;
+
+/** Case-insensitive extraction and normalization of `webhook-id` header. Blank/missing -> null. */
+export function normalizeWebhookId(
+  headers: Headers | Record<string, string | undefined>,
+): string | null {
+  let raw: string | null | undefined;
+  if (headers instanceof Headers) {
+    raw = headers.get("webhook-id");
+  } else {
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === "webhook-id") {
+        raw = value;
+        break;
+      }
+    }
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/** Returns deduplicated, trimmed handled webhook IDs bounded to the newest 64 (FIFO). */
+export function extractHandledWebhookIds(
+  executionState: Record<string, unknown> | null,
+): string[] {
+  const raw = executionState?.handledWebhookIds;
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > MAX_HANDLED_WEBHOOK_IDS
+    ? out.slice(out.length - MAX_HANDLED_WEBHOOK_IDS)
+    : out;
+}
+
+export function hasHandledWebhookId(
+  executionState: Record<string, unknown> | null,
+  webhookId: string | null | undefined,
+): boolean {
+  if (typeof webhookId !== "string") return false;
+  const normalized = webhookId.trim();
+  if (!normalized) return false;
+  return extractHandledWebhookIds(executionState).includes(normalized);
+}
+
+/** Appends a non-blank webhook ID once, evicting oldest entries past 64 (FIFO). */
+export function withHandledWebhookId(
+  executionState: Record<string, unknown> | null,
+  webhookId: string | null | undefined,
+): Record<string, unknown> {
+  const base = executionState ?? {};
+  const normalized = typeof webhookId === "string" ? webhookId.trim() : "";
+  if (!normalized) return { ...base };
+  const existing = extractHandledWebhookIds(base);
+  if (existing.includes(normalized)) {
+    return { ...base, handledWebhookIds: existing };
+  }
+  const next = [...existing, normalized];
+  const bounded = next.length > MAX_HANDLED_WEBHOOK_IDS
+    ? next.slice(next.length - MAX_HANDLED_WEBHOOK_IDS)
+    : next;
+  return { ...base, handledWebhookIds: bounded };
+}
+
+/** Carries over existing `handledWebhookIds` when constructing a replacement checkpoint object. */
+export function preserveHandledWebhookIds(
+  source: Record<string, unknown> | null | undefined,
+  target: Record<string, unknown>,
+): Record<string, unknown> {
+  const ids = extractHandledWebhookIds(source ?? null);
+  return ids.length ? { ...target, handledWebhookIds: ids } : target;
+}
 
 /** Strict single-segment OpenAI response ID (no slashes, traversal, whitespace, or extra segments). */
 const RESPONSE_ID_PATTERN = /^resp_[A-Za-z0-9_-]{1,128}$/;
@@ -87,6 +166,10 @@ export type BackgroundTaskSnapshot = {
   bizParams?: Record<string, unknown> | null;
 };
 
+export type ClaimResponseResult =
+  | { task: BackgroundTaskSnapshot; owner: BackgroundOwner; duplicate?: false }
+  | { duplicate: true };
+
 /**
  * Persistence port matching the proposed @jianify/legato 0.1.1-mvp.19 contract.
  * Actual SQL wiring lands once the released .19 archive is vendored.
@@ -105,7 +188,12 @@ export interface BackgroundTaskPort {
       executionState?: { previous: Record<string, unknown> | null; next: Record<string, unknown> };
     },
   ): Promise<BackgroundTaskSnapshot | null>;
-  claimResponse(id: string, responseId: string, leaseMs: number): Promise<{ task: BackgroundTaskSnapshot; owner: BackgroundOwner } | null>;
+  claimResponse(
+    id: string,
+    responseId: string,
+    leaseMs: number,
+    options?: { webhookId?: string | null },
+  ): Promise<ClaimResponseResult | null>;
   /** Advances next_run_at while staying in model_running when a polled response is still queued/in_progress. */
   deferCheck?(id: string, responseId: string, nextRunAt: Date): Promise<boolean>;
   /** Immediately expires a running lease (preserving lease_id/run_attempts/execution_state) so Cron can reclaim prepared turns. */
@@ -750,6 +838,8 @@ export async function processBackgroundResponse(params: {
   taskId: string;
   responseId: string;
   leaseMs: number;
+  /** Normalized `webhook-id` from a verified webhook; `null` for 5-minute reconcile or blank header. */
+  webhookId?: string | null;
   /** True only when invoked from a verified terminal Webhook event. */
   verifiedTerminal?: boolean;
   expectedTenant: { projectId: string; userId: string; projectActive: boolean; userForgotten: boolean };
@@ -808,9 +898,21 @@ export async function processBackgroundResponse(params: {
     }
   }
 
-  const claimed = await port.claimResponse(taskId, responseId, clampBackgroundLeaseMs(params.leaseMs));
+  const normalizedWebhookId =
+    typeof params.webhookId === "string" && params.webhookId.trim()
+      ? params.webhookId.trim()
+      : null;
+  const claimed = await port.claimResponse(
+    taskId,
+    responseId,
+    clampBackgroundLeaseMs(params.leaseMs),
+    { webhookId: normalizedWebhookId },
+  );
   if (!claimed) {
     return { outcome: "ack_duplicate" };
+  }
+  if (claimed.duplicate) {
+    return { outcome: "ignored" };
   }
 
   const { task, owner } = claimed;
@@ -1040,6 +1142,7 @@ export async function handleBackgroundWebhook(params: {
     return { outcome: "ignored" };
   }
   await params.afterVerify?.();
+  const webhookId = normalizeWebhookId(params.headers);
   const { responseId } = verified.event;
   const found = await params.port.lookupByResponseId(responseId);
   if (!found) {
@@ -1079,6 +1182,10 @@ export async function handleBackgroundWebhook(params: {
   }
   // Never claim or extend a lease when the task has already advanced to the next `prepared` turn.
   if (extractTurnState(effectiveTask.executionState)?.phase === "prepared") {
+    // Preserve priority of suspended/forgotten business rejections over dedup.
+    if (projectActive && !userForgotten && webhookId && hasHandledWebhookId(effectiveTask.executionState, webhookId)) {
+      return { outcome: "ignored" };
+    }
     return { outcome: "ack_duplicate" };
   }
   return processBackgroundResponse({
@@ -1087,6 +1194,7 @@ export async function handleBackgroundWebhook(params: {
     taskId: effectiveTask.id,
     responseId,
     leaseMs: params.leaseMs ?? BACKGROUND_WEBHOOK_CALLBACK_LEASE_MS,
+    webhookId,
     verifiedTerminal: true,
     expectedTenant: {
       projectId: operationProjectId,
@@ -1141,8 +1249,10 @@ export async function reconcileBackgroundTask(params: {
     if (task.status === "running") {
       const turn = extractTurnState(task.executionState);
       if (turn && (turn.phase === "submitting" || turn.phase === "unknown_submit")) {
-        const reclaimed = await port.claimResponse(task.id, task.leaseId, clampBackgroundLeaseMs(leaseMs));
-        if (!reclaimed) return { outcome: "ack_duplicate" };
+        const reclaimed = await port.claimResponse(task.id, task.leaseId, clampBackgroundLeaseMs(leaseMs), {
+          webhookId: null,
+        });
+        if (!reclaimed || reclaimed.duplicate) return { outcome: "ack_duplicate" };
         await port.fail(
           reclaimed.task.id,
           reclaimed.owner,
@@ -1156,8 +1266,10 @@ export async function reconcileBackgroundTask(params: {
         return { outcome: "manual_review" };
       }
       if (turn && turn.phase === "prepared") {
-        const reclaimed = await port.claimResponse(task.id, task.leaseId, clampBackgroundLeaseMs(leaseMs));
-        if (!reclaimed) return { outcome: "ack_duplicate" };
+        const reclaimed = await port.claimResponse(task.id, task.leaseId, clampBackgroundLeaseMs(leaseMs), {
+          webhookId: null,
+        });
+        if (!reclaimed || reclaimed.duplicate) return { outcome: "ack_duplicate" };
         await params.onPreparedOwner({ task: reclaimed.task, owner: reclaimed.owner, turn });
         return { outcome: "processed" };
       }
@@ -1168,6 +1280,7 @@ export async function reconcileBackgroundTask(params: {
       taskId: task.id,
       responseId: task.leaseId,
       leaseMs,
+      webhookId: null,
       expectedTenant: params.expectedTenant,
       refreshTenant: params.refreshTenant,
       classifyTerminalError: params.classifyTerminalError,

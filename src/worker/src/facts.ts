@@ -1210,6 +1210,7 @@ export async function deleteMessages(
                         jsonb_strip_nulls(jsonb_build_object(
                           'backgroundTurn', target.execution_state->'backgroundTurn',
                           'pendingBindResponseId', target.execution_state->'pendingBindResponseId',
+                          'handledWebhookIds', target.execution_state->'handledWebhookIds',
                           'withdrawnPendingReconcile', true
                         ))
                       ELSE NULL

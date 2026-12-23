@@ -256,7 +256,7 @@ test(
 
       // Claim terminal response keeping resp1, expire it, Worker B takes over keeping resp1 (runAttempt 3 -> 4).
       const workerA = await port.claimResponse(factTaskId, resp1, 30_000);
-      assert.ok(workerA);
+      assert.ok(workerA && !workerA.duplicate);
       assert.equal(workerA.owner.leaseId, resp1);
       assert.equal(workerA.owner.runAttempt, 3);
       // Duplicate claim while active returns null.
@@ -267,7 +267,7 @@ test(
         [factTaskId],
       );
       const workerB = await port.claimResponse(factTaskId, resp1, 30_000);
-      assert.ok(workerB);
+      assert.ok(workerB && !workerB.duplicate);
       assert.equal(workerB.owner.leaseId, resp1);
       assert.equal(workerB.owner.runAttempt, 4);
 
@@ -537,6 +537,121 @@ test(
         (paused?.executionMs ?? 999_999) >= 18_000 && (paused?.executionMs ?? 999_999) <= 25_000,
         `expected capped pause executionMs ~20000ms, got ${paused?.executionMs}`,
       );
+
+      // (e) Real PostgreSQL dual-connection FOR NO KEY UPDATE lock wait + cross-round handledWebhookIds ([W1, W2]).
+      // Pending execution in Docker-authorized isolated PostgreSQL environment.
+      const whTaskId = crypto.randomUUID();
+      await seedOperation(admin, whTaskId, projectId, user4, "flush");
+      await maintenanceTasks.createInTx(db, {
+        id: whTaskId,
+        requestKey: whTaskId,
+        businessKey: whTaskId,
+        executionMode: "background",
+        type: "maintenance_flush",
+        userId: user4,
+        bizParams: { project_id: projectId },
+      });
+      const whResp1 = "resp_pg_wh_r1";
+      const whResp2 = "resp_pg_wh_r2";
+      const whStart = await port.claimStart(whTaskId, 60_000, {
+        phase: "prepared",
+        turnId: crypto.randomUUID(),
+        correlationId: crypto.randomUUID(),
+        kind: "agent_loop",
+        requestedModel: "gpt-6-luna",
+        requestedServiceTier: "flex",
+        requestNumber: 1,
+        attempt: 1,
+        store: true,
+      });
+      assert.ok(whStart);
+      const whAwaiting1 = await port.awaitResponse(whTaskId, whStart.owner, {
+        responseId: whResp1,
+        nextRunAt: new Date(Date.now() + 240_000),
+      });
+      assert.ok(whAwaiting1);
+
+      const db2 = new Database(dbUrl!, { maxConnections: 2 });
+      const holder = new pg.Client({ connectionString: dbUrl! });
+      try {
+        await holder.connect();
+        await holder.query("BEGIN");
+        const lockedHolder = await maintenanceTasks.claimBackgroundResponseInTx(holder, whTaskId, whResp1, { leaseMs: 30_000 });
+        assert.ok(lockedHolder?.leaseId);
+        const holderOwner = { leaseId: lockedHolder.leaseId, runAttempt: lockedHolder.runAttempts };
+        const holderSaved = await maintenanceTasks.saveBackgroundCheckpointInTx(
+          holder,
+          whTaskId,
+          holderOwner,
+          lockedHolder.executionState,
+          { ...(lockedHolder.executionState ?? {}), handledWebhookIds: ["wh_pg_w1"] },
+        );
+        assert.ok(holderSaved);
+
+        // Concurrent waiter blocks on FOR NO KEY UPDATE until holder commits, then sees ["wh_pg_w1"] and returns duplicate.
+        const { rows: [holderPidRow] } = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+        const holderPid = holderPidRow.pid;
+        const port2 = createLegatoBackgroundPort(db2);
+        const waiterPromise = port2.claimResponse(whTaskId, whResp1, 30_000, { webhookId: "wh_pg_w1" });
+        const lockDeadline = Date.now() + 3_000;
+        let waiterBlocked = false;
+        while (Date.now() < lockDeadline) {
+          const { rows } = await admin.query<{ pid: number }>(
+            `SELECT a.pid
+               FROM pg_stat_activity a
+              WHERE a.datname = current_database()
+                AND $1 = ANY(pg_blocking_pids(a.pid))`,
+            [holderPid],
+          );
+          if (rows.length > 0) {
+            waiterBlocked = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        assert.equal(waiterBlocked, true, "expected second connection to block on holder row lock before COMMIT");
+        await holder.query("COMMIT");
+        const waiterRes = await waiterPromise;
+        assert.deepEqual(waiterRes, { duplicate: true });
+
+        const { rows: [afterRace] } = await admin.query<{ run_attempts: number; ids: unknown }>(
+          `SELECT run_attempts, execution_state->'handledWebhookIds' AS ids FROM memoia.queue_tasks WHERE id=$1`,
+          [whTaskId],
+        );
+        assert.equal(Number(afterRace.run_attempts), Number(lockedHolder.runAttempts));
+        assert.deepEqual(afterRace.ids, ["wh_pg_w1"]);
+
+        // Transition R1 -> R2 while retaining handledWebhookIds, then claim R2 with W2 and verify raw [W1, W2].
+        const whAwaiting2 = await port.awaitResponse(whTaskId, holderOwner, {
+          responseId: whResp2,
+          nextRunAt: new Date(Date.now() + 240_000),
+          executionState: {
+            previous: holderSaved.executionState,
+            next: { ...(holderSaved.executionState ?? {}) },
+          },
+        });
+        assert.ok(whAwaiting2);
+        const claimR2 = await port2.claimResponse(whTaskId, whResp2, 30_000, { webhookId: "wh_pg_w2" });
+        assert.ok(claimR2 && !claimR2.duplicate);
+        const { rows: [afterR2] } = await admin.query<{ ids: unknown }>(
+          `SELECT execution_state->'handledWebhookIds' AS ids FROM memoia.queue_tasks WHERE id=$1`,
+          [whTaskId],
+        );
+        assert.deepEqual(afterR2.ids, ["wh_pg_w1", "wh_pg_w2"]);
+
+        // Terminal completion clears execution_state and reclaims handledWebhookIds.
+        const whDone = await port2.complete(whTaskId, claimR2.owner, { resultCode: "COMPLETED", result: {}, executionState: null });
+        assert.equal(whDone?.status, "succeeded");
+        const { rows: [afterDone] } = await admin.query<{ execution_state: unknown }>(
+          `SELECT execution_state FROM memoia.queue_tasks WHERE id=$1`,
+          [whTaskId],
+        );
+        assert.equal(afterDone.execution_state, null);
+      } finally {
+        await holder.query("ROLLBACK").catch(() => {});
+        await holder.end().catch(() => {});
+        await db2.close();
+      }
     } finally {
       await admin.query("DELETE FROM memoia.projects WHERE project_id=$1", [projectId]).catch(() => {});
       await db.close();

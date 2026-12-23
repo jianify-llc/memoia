@@ -49,6 +49,7 @@ import {
   extractTurnState,
   handleBackgroundWebhook,
   isValidResponseId,
+  preserveHandledWebhookIds,
   reconcileBackgroundTask,
   submitBackgroundTurn,
   withTurnState,
@@ -412,7 +413,7 @@ async function prepareAndCommitFactAppend(params: {
       task.id,
       owner,
       task.executionState,
-      { backgroundTurn: nextTurn },
+      preserveHandledWebhookIds(task.executionState, { backgroundTurn: nextTurn }),
     );
     if (!saved) return;
     await submitFactTurnForOwner({
@@ -866,7 +867,7 @@ async function submitMaintenanceTurnForOwner(params: {
           task.id,
           owner,
           withTurnState(state, outcome.turn),
-          {
+          preserveHandledWebhookIds(state, {
             backgroundTurn: freshTurn,
             maintenance: {
               identity: rebuilt.identity,
@@ -874,7 +875,7 @@ async function submitMaintenanceTurnForOwner(params: {
               state: rebuilt.context.snapshot(),
               ...(rebuilt.firstBatchInput ? { firstBatchInput: rebuilt.firstBatchInput } : {}),
             },
-          },
+          }),
         );
         if (!saved) return;
         state = saved.executionState;
@@ -1362,15 +1363,20 @@ async function handleTerminal(
     const freshTurn = createInitialMaintenanceTurn({ config: prepared.context.config });
     const rebuilt = await prepareMaintenanceContextForBackground(runtime, { ...task, executionState: null }, owner);
     if (!rebuilt || rebuilt.kind !== "ready") return;
-    const saved = await port.saveCheckpoint(task.id, owner, task.executionState, {
-      backgroundTurn: freshTurn,
-      maintenance: {
-        identity: rebuilt.identity,
-        refs: rebuilt.refs.snapshot(),
-        state: rebuilt.context.snapshot(),
-        ...(rebuilt.firstBatchInput ? { firstBatchInput: rebuilt.firstBatchInput } : {}),
-      },
-    });
+    const saved = await port.saveCheckpoint(
+      task.id,
+      owner,
+      task.executionState,
+      preserveHandledWebhookIds(task.executionState, {
+        backgroundTurn: freshTurn,
+        maintenance: {
+          identity: rebuilt.identity,
+          refs: rebuilt.refs.snapshot(),
+          state: rebuilt.context.snapshot(),
+          ...(rebuilt.firstBatchInput ? { firstBatchInput: rebuilt.firstBatchInput } : {}),
+        },
+      }),
+    );
     if (!saved) return;
     await submitMaintenanceTurnForOwner({ runtime, port, client, task: saved, owner, turn: freshTurn, prepared: rebuilt });
     return;
