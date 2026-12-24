@@ -803,7 +803,7 @@ test("Astra 033c final review: loopback HTTP + dual-conn PG + real entrypoints",
       assert.equal(bRow.result_code, "background_bind_failed");
       assert.equal(bRow.execution_state.pendingBindResponseId, bindOut.responseId);
 
-      // --- 6. purgeExpiredInputs across queue & background + by-key / by-id public receipts ---
+      // --- 6. purgeExpiredInputs across background tasks + by-key / by-id public receipts ---
       lb.reset();
       const uPurge = crypto.randomUUID();
       await seedProjectUser(db, projectId, uPurge);
@@ -811,8 +811,6 @@ test("Astra 033c final review: loopback HTTP + dual-conn PG + real entrypoints",
         { name: "bg_pending", mode: "background" as const, status: "pending", leaseId: null, phase: null },
         { name: "bg_retry_wait", mode: "background" as const, status: "retry_wait", leaseId: null, phase: null },
         { name: "bg_manual", mode: "background" as const, status: "manual", leaseId: null, phase: null },
-        { name: "q_pending", mode: "queue" as const, status: "pending", leaseId: null, phase: null },
-        { name: "q_queued", mode: "queue" as const, status: "queued", leaseId: null, phase: null },
         { name: "bg_model_running", mode: "background" as const, status: "model_running", leaseId: "resp_prg_mr", phase: "awaiting_response" },
       ];
       const createdPurge: Array<{ name: string; flushId: string; key: string; mode: string; status: string }> = [];

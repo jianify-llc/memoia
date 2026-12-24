@@ -1040,46 +1040,6 @@ test(
       } finally {
         globalThis.fetch = origFetch;
       }
-
-      // ──────────────────────────────────────────────────────────────
-      // 8. Legacy `execution_mode = 'queue'` coexistence & regression
-      // ──────────────────────────────────────────────────────────────
-      fake.reset();
-      const qUser = crypto.randomUUID();
-      await admin.query("INSERT INTO memoia.users (id, project_id, additional_fields) VALUES ($1,$2,'{}'::jsonb)", [qUser, projectId]);
-      const qb = await app.request(
-        `http://memoia.example/api/users/${qUser}/blobs`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
-            idempotency_key: "e2e-queue-append-1",
-            source_id: "conv_queue",
-            messages: [{ message_id: "mq1", role: "user", content: "普通 Queue 回归消息。", occurred_at: "2026-12-22T04:00:00Z" }],
-          }),
-        },
-        noSecretEnv,
-      );
-      const qbJson = (await qb.json()) as { operation_id: string; blob_id: string };
-      const qf = await app.request(
-        `http://memoia.example/api/users/${qUser}/blobs/flush?blob_id=${encodeURIComponent(qbJson.blob_id)}`,
-        {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({ idempotency_key: "e2e-queue-flush-1", append_operation_ids: [qbJson.operation_id] }),
-        },
-        noSecretEnv,
-      );
-      const qfId = ((await qf.json()) as { operation_id: string }).operation_id;
-      assert.equal(fake.created.length, 0, "Legacy queue mode must not direct-submit to Background");
-      const qRow = (await admin.query("SELECT execution_mode, status FROM memoia.queue_tasks WHERE id=$1", [qfId])).rows[0];
-      assert.equal(qRow.execution_mode, "queue");
-      assert.equal(qRow.status, "pending");
-
-      const claimed = await maintenanceTasks.claimInTx(db, qfId, { type: "fact_flush" });
-      assert.ok(claimed?.leaseId);
-      const completed = await maintenanceTasks.completeInTx(db, qfId, claimed!.leaseId!, { resultCode: "COMPLETED" });
-      assert.equal(completed?.status, "succeeded");
     } finally {
       await db.close().catch(() => {});
       await admin.end().catch(() => {});

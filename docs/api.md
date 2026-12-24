@@ -95,7 +95,7 @@ Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和�
 
 切换只重做当前模型请求，沿用原输入、父响应、缓存组装和分片预算，不重跑已执行的工具。各档的正常响应和供应商 API 错误分别计量。维护 Agent 遇到 HTTP 200 但响应体无法解析等非 API 错误时只记诊断，不计用量。跨档缓存收益须实际观测。维护 Agent 每轮最多发出两次 Responses 请求。Standard 失败后本轮停止，需恢复的任务由 Legato 沿原 Operation 续跑。下次模型调用仍先用 Flex。
 
-单次生成最多 32768 tokens；维护和 Fact 任务在开始执行 12 分钟后，于下一个安全点收尾。已发出的请求沿用自身超时。任务处理完当前结果。若已有记录足以续跑，就直接退出，否则先保存尚在内存里的进度。退出后停止续租。尚未完成的任务保留原租约；最后一次续租满 3 分钟后，扫描器可以回收租约。原执行者只要仍持有同一租约，就能续租或提交结果。扫描器成功清除该租约后才重新调度原任务，不增加失败次数。单次维护模型调用最多 10 分钟；不再使用旧的 Loop 整体 900 秒上限，不设模型请求次数或累计 64K 上限，用量仍记录。Responses 使用 store=true、previous_response_id 增量续接，原生 context_management.compact_threshold=256000（十进制）；不增加摘要模型调用，数据库读集和暂存修改不压缩。模型/入口真实兼容性单独验收。
+单次生成最多 32768 tokens；维护和 Fact 任务以 OpenAI Background 异步执行，等待模型期间不持有数据库事务、连接或心跳续租。每次本地执行权由 `(execution_mode='background', status='running', lease_id, run_attempts, lease_expires_at > clock_timestamp())` 严格校验；过期租约不能续租或发布，须经五分钟巡检回收（临时启动租约用 `reclaimExpiredBackgroundInTx`，终态响应接手用 `claimBackgroundResponseInTx`）后才继续推进原任务。Responses 使用 store=true、previous_response_id 增量续接，原生 context_management.compact_threshold=256000（十进制）；不增加摘要模型调用，数据库读集和暂存修改不压缩。模型/入口真实兼容性单独验收。
 
 首轮 maintenance_batch 只提供变化数量 change_count 及第一页变更（items/next_cursor），不传后台水位 through_version 或批次数 blob_count，复用 read_changes 的有界读取、读集和覆盖登记。每项含当前有效 Fact（不存在时为 null）；初始输入与后续工具共用本轮短引用。超出单页才由 read_changes 续读，遗漏任一非 noop 变更不能完成，全部检查后不生成派生修改可合法完成。read_memory 用于已知 ID、分页和单字段内不区分大小写的连续文本片段过滤，不拆分关键词；search_memory 用于语义/关键词探索，复用同用户混合搜索。已有完整结果直接使用，不要求两个工具互相确认；stage_profile/stage_event 批量暂存。读取/修改工具以完整条目分页，单页/批最多 64 KiB、200 条，首轮加载最多 200 条、工具读取默认 100 条，混合搜索最多 20 条；超限不截断正文。取消全局 100 个暂存目标限制。工具读当前数据并登记版本，不按旧 flush 水位过滤，不接受 project/user，不加载全部历史。覆盖校验不能证明模型语义判断正确，真实样例仍需验收。
 
@@ -113,9 +113,9 @@ Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和�
 
 可变 Fact/Profile/Event 集合使用稳定 ID 游标，与本轮暂存修改按同一 ID 顺序合并；不建立快照表。游标停在最后实际返回的完整条目，字节预算不足不截断或跳过未消费项。普通条目返回完整正文；必处理条目的旧正文、标题、子主题等自由文本不返回给模型，保留 ID、version、顶级 topic 和完整支撑 ID，以当前有效 Fact 重建原 ID。自己的暂存新正文仍可读。缺少旧关联标记 support_unknown，需搜索当前 Fact，不自动删除；支撑正文超预算通过现有 Fact 分页补读，不截断支撑 ID。单条超出字节预算明确失败。固定 read_changes 列表仍用 offset。待删除派生条目保留 pending_delete 导航信息；旧文本不是证据。关联按页批量读取，发布前按集合核对 Fact 的 revision 与 Profile/Event 的 version。
 
-鉴权、排名、正文与证据使用普通 SELECT，空排名直接返回。相关读取限定项目和用户，并过滤已失效依据。维护和抽取都在事务外等待模型或 Queue。
+鉴权、排名、正文与证据使用普通 SELECT，空排名直接返回。相关读取限定项目和用户，并过滤已失效依据。事实抽取与维护的外部模型调用都在事务外经 OpenAI Background 异步执行；`MAINTENANCE_QUEUE` 仅用于用户批次的 30 秒防抖封箱提示。
 
-维护阶段用 watchdog 检查运行权。发布前校验项目配置、Fact 和目标版本，写入语句继续限定当前用户与有效租约。Profile 和 Event 各按条目的 version 条件写入。画像历史只登记实际生效的修改，每条 Event 的正文和证据同一条 SQL 写入。已成功的写入保留，全部处理完成后由 Legato 用一次条件更新确认任务成功。原任务恢复时使用既有检查点，按版本和内容识别已经生效的修改，相关证据或目标发生其他变化时重新整理。永久遗忘阻断迟到写入。
+发布前校验项目配置、Fact 和目标版本，写入语句继续限定当前用户与严格 Background 执权（`execution_mode='background'`、`status='running'`、`lease_id`、`run_attempts` 与数据库未过期租约，等待模型期间无心跳续租）。Profile 和 Event 各按条目的 version 条件写入。画像历史只登记实际生效的修改，每条 Event 的正文和证据同一条 SQL 写入。已成功的写入保留，全部处理完成后由 Legato 用 `completeBackgroundInTx` 确认任务成功。原任务恢复时使用既有检查点，按版本和内容识别已经生效的修改，相关证据或目标发生其他变化时重新整理。永久遗忘阻断迟到写入。
 
 必处理集合复用本轮准备时查到的保守影响范围，不因普通搜索或额外读取扩大。工具条目的 `review_required` 标明该范围；首轮变化页、后续读取和暂存回执中的 `remaining_review` 按 Profile/Event 返回剩余 count 和至多 20 个 ID，接受决定后列表推进，无需额外游标或任务状态。短引用仍由同一映射生成；清单只有身份，不代表正文或支撑已读，模型对已有条目做决定前必须读取目标（必处理项为定位与支撑）及所需有效 Fact。已接受的重写或移除（包括已知全部失去支撑的自动删除）退出剩余清单，被拒绝的重提仍保持未完成。结束时先检查本轮剩余项，发布前再检查当前数据库范围与版本；并发新增影响不能被旧清单掩盖。
 
@@ -240,10 +240,10 @@ SDK 0.10.0 新增 `queryFacts`、`queryEvents`、`queryProfiles`，分别对应 
 
 OpenAI Background 异步回调使用独立入口 `POST /webhooks/openai`（不走 `/api/*` Bearer 鉴权）：
 
-- 凭据与容差：通过可选服务端环境变量/Secret `OPENAI_WEBHOOK_SECRET` 验签，采用原始请求体与 OpenAI SDK 默认 300 秒时间戳容差；缺密钥返回 `503 webhook_secret_missing`、签名无效返回 `401 webhook_signature_invalid`（fail-closed），不影响普通 `/api/*`。
-- 默认接线：已接入 Cloudflare 与 Node 默认入口（`POST /webhooks/openai` 直连共享后台处理器），三类任务创建/重试后立即直交 OpenAI Background，Cloudflare `*/5 * * * *` Cron 与 Node worker 每五分钟巡检补漏。
+- 凭据与容差：通过服务端环境变量/Secret `OPENAI_WEBHOOK_SECRET` 验签，采用原始请求体与 OpenAI SDK 默认 300 秒时间戳容差；缺密钥返回 `503 webhook_secret_missing`、签名无效返回 `401 webhook_signature_invalid`（fail-closed），不影响普通 `/api/*`。
+- 默认接线：已接入 Cloudflare 与 Node 默认入口（`POST /webhooks/openai` 直连共享后台处理器）；在写入与维护启用时，三类任务（事实提取、画像维护、事件维护）**无条件走 OpenAI Background，不依赖签名密钥 `OPENAI_WEBHOOK_SECRET`**（已移除按密钥切换旧 Queue 回退与条件巡检开关），Cloudflare `*/5 * * * *` Cron 与 Node worker 每五分钟巡检无条件运行。
 - 计费说明：可选 `ADMIN_URL` 外部扣费的 `external_debit` 对账状态仅保留在服务端数据库内部字段，不通过 `/api/project/usage/events` 对外返回。
-- 归属与隐私：只处理 `response.completed`、`response.failed`、`response.incomplete`、`response.cancelled`；服务端结合可信租户/项目状态、任务轮次及随请求发送的无个人信息随机关联标识交叉核对响应归属。OpenAI Response ID 仅用于服务端内部对账，不下发公开响应，也不写入普通日志。按决定 `e7263`，新事实提取 Background 物理请求显式设置 `store: true`（标准设置下至少保存 30 天，无 `previous_response_id`；上游实际留存期尚未实测，本地撤回/删除不会抹除上游已存储响应），画像与事件维护保持 `store: true` 与原响应链，存量 Queue 及历史非 Background 事实提取入口维持 `store: false`。
+- 归属与隐私：只处理 `response.completed`、`response.failed`、`response.incomplete`、`response.cancelled`；服务端结合可信租户/项目状态、任务轮次及随请求发送的无个人信息随机关联标识交叉核对响应归属。OpenAI Response ID 仅用于服务端内部对账，不下发公开响应，也不写入普通日志。按决定 `e7263`，新事实提取 Background 物理请求显式设置 `store: true`（标准设置下至少保存 30 天，无 `previous_response_id`；上游实际留存期尚未实测，本地撤回/删除不会抹除上游已存储响应），画像与事件维护保持 `store: true` 与原响应链，历史非 Background 事实提取辅助代码（`fact-agent.ts`）维持 `store: false`。
 - Webhook 幂等去重：OpenAI SDK 验签要求携带 `webhook-id` 请求头（缺失直接返回 `401 webhook_signature_invalid`）；验签通过后按大小写不敏感读取该头（若出现空串或纯空白则规范化为 `null`，不写入、不拦截）。前置错误（缺密钥 `503`、验签失败 `401`、停写 `503`）优先于去重；在待绑号路径（`pendingBindResponseId`）与进入 `processBackgroundResponse` 的路径中，已遗忘用户返回 `rejected_tenant`（并取消响应）、项目悬停返回 `still_in_progress`（延后复核）。已处理 ID 原子记入任务 `execution_state.handledWebhookIds`（去重且最多保留 `64` 条，超限按 FIFO 淘汰最早条目）。在以下两种场景中，同 `webhook-id` 重投均返回 HTTP `200`（`{ "accepted": true, "outcome": "ignored" }`），不重领、不递增执行次数、不触发取回/工具/计费：① 任务经 `yieldExpiredLease` 令 `running` 租约过期（仍处过期 `running`）；② 任务处于 `model_running`。在同号 `prepared` 提前返回分支中，仅当项目活跃、用户未遗忘且 `webhook-id` 已记录在 `handledWebhookIds` 时返回 `ignored`；其余情形（未记录的新 `webhook-id`，或该分支下项目暂停/存在遗忘标记）沿用基线返回 `ack_duplicate` 且不重领（若真实遗忘已删除用户导致查不到任务，则在更早的查询未命中处直接返回 `ignored`）。仅 `model_running` 或租约已过期的 `running` 允许接手；未接手成功（如未过期 `running`、终态、`response_id` 不匹配）不写入去重集合。五分钟巡检不携带 `webhook-id`，在 `yieldExpiredLease` 过期或 `model_running` 状态下仍可正常接手恢复；任务进入终态清理 `execution_state` 时去重集合自然回收。
 - 公开回执兼容性：既有公开操作状态（`staged`、`processing`、`completed`、`failed`）与 `maintenance.flushes[].status`（`pending`、`running`、`completed`、`failed`）保持不变；`model_running` 对外映射为 `processing` / `running`。
 

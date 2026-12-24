@@ -1,9 +1,7 @@
-/** Fixed Blobs and existing Operations own maintenance; Queue messages only wake them. */
+/** Fixed Blobs and existing Operations own maintenance; Queue carries only 30s user debounce hints to seal into Background tasks. */
 import type { QueryResultRow } from "pg";
 import { isDeepStrictEqual } from "node:util";
 import {
-  assertActive,
-  isRetryableDatabaseError,
   memoryVersion,
   LeaseLostError,
   type Sql,
@@ -11,12 +9,10 @@ import {
 } from "./db.js";
 import { SourceError } from "./errors.js";
 import { reasoningEffort, type ReasoningEffort } from "./config.js";
-import { diagnose, emitStructuredLog, inSpan, postgresSqlstate } from "./telemetry.js";
-import { recoverMaintenanceTrace, taskTraces, withTraceSavepoint } from "./trace-store.js";
-import { newTrace, withAppTrace } from "./app-trace.js";
+import { emitStructuredLog, postgresSqlstate } from "./telemetry.js";
+import { taskTraces, withTraceSavepoint } from "./trace-store.js";
 import {
   assertRunning,
-  withUsageTag,
   type Runtime,
   type Wakeup,
 } from "./runtime.js";
@@ -28,32 +24,20 @@ import {
   getConfigSnapshot,
   type ModelConfig,
 } from "./models.js";
-import {
-  maintenancePromptHash,
-  runMaintenance,
-  type MaintenanceContinuation,
-} from "./maintenance-agent.js";
 import { z } from "zod";
 import {
   maintenanceTasks,
-  startLeasedRequest,
-  claimTask,
-  taskHeartbeat,
-  publishTaskResult,
   publishBackgroundTaskResult,
-  maintenanceRetryPolicy,
   operationReceiptQuery,
   projectOperation,
   projectReceipt,
   projectFlush,
 } from "./maintenance-task.js";
 import {
-  runSlice,
   TaskYield,
   TaskLeaseLost,
   type BackgroundOwner,
   type TaskRecord,
-  type Json,
 } from "@jianify/legato";
 
 export type Change = {
@@ -169,38 +153,6 @@ export const maintenanceStateSchema = z.object({
   unresolved: checkpointPairs,
 });
 export type MaintenanceState = z.infer<typeof maintenanceStateSchema>;
-// Memoia owns this contract; increment it when tool definitions, model settings, or checkpoint serialization change.
-const MAINTENANCE_CHECKPOINT_VERSION = 1;
-const checkpointSchema = z.object({
-  version: z.literal(MAINTENANCE_CHECKPOINT_VERSION),
-  identity: z.string(),
-  phase: z.enum(["new", "agent_running", "agent_completed"]),
-  referenceTime: z.object({
-    current_date: z.string(),
-    time_zone: z.string(),
-    time_zone_source: z.string(),
-  }),
-  state: maintenanceStateSchema.optional(),
-  refs: z
-    .object({
-      facts: z.array(z.string()),
-      profiles: z.array(z.string()),
-      events: z.array(z.string()),
-    })
-    .optional(),
-  parentId: z.string().optional(),
-  callIds: z.array(z.string()).optional(),
-  input: z.array(z.unknown()).optional(),
-});
-async function digest(value: unknown): Promise<string> {
-  const result = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(JSON.stringify(value)),
-  );
-  return Array.from(new Uint8Array(result), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-}
 function configuredMutation(
   kind: "profiles" | "events",
   change: Mutation,
@@ -428,10 +380,9 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
   const invalid = await tx.query(
     `UPDATE memoia.queue_tasks
         SET execution_state=CASE
-              WHEN execution_mode='background'
-                AND (coalesce(execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
-                     OR execution_state ? 'pendingBindResponseId')
-                AND (lease_id IS NULL OR lease_id NOT LIKE 'resp_%')
+              WHEN (coalesce(execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
+                    OR execution_state ? 'pendingBindResponseId')
+                   AND (lease_id IS NULL OR lease_id NOT LIKE 'resp_%')
                 THEN jsonb_strip_nulls(jsonb_build_object(
                   'backgroundTurn', execution_state->'backgroundTurn',
                   'pendingBindResponseId', execution_state->'pendingBindResponseId',
@@ -442,20 +393,18 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
             END,
             updated_at=clock_timestamp()
      WHERE user_id=$1 AND biz_params->>'project_id'=$2 AND type='maintenance_flush'
+       AND execution_mode='background'
        AND status<>'succeeded' AND (id=ANY($4::uuid[])
-         OR execution_state#>'{refs,facts}' ?| $3::text[]
-         OR execution_state#>'{refs,profiles}' ?| $5::text[]
-         OR execution_state#>'{refs,events}' ?| $6::text[]
          OR execution_state#>'{maintenance,refs,facts}' ?| $3::text[]
          OR execution_state#>'{maintenance,refs,profiles}' ?| $5::text[]
          OR execution_state#>'{maintenance,refs,events}' ?| $6::text[])
-     RETURNING id,lease_id,execution_mode,status,
+     RETURNING id,lease_id,status,
                coalesce((execution_state->>'withdrawnPendingReconcile')::boolean, false) AS unconfirmed_submit`,
     [...args, operations, profiles, events],
   );
   const responseIdsToCancel: string[] = [];
   for (const row of invalid.rows) {
-    if (row.execution_mode === "background" && row.unconfirmed_submit) {
+    if (row.unconfirmed_submit) {
       // Never reset an unconfirmed in-flight submit to pending or wipe its correlationId!
       await tx.query(
         `UPDATE memoia.queue_tasks
@@ -469,37 +418,33 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
       continue;
     }
     if (!row.lease_id) continue;
-    if (row.execution_mode === "background") {
-      if (typeof row.lease_id === "string" && row.lease_id.startsWith("resp_")) {
-        responseIdsToCancel.push(row.lease_id);
-      }
-      const { rows: [left] } = await tx.query<{ has_work: boolean }>(
-        `SELECT (
-           EXISTS (
-             SELECT 1 FROM memoia.memory_blobs b
-             WHERE b.flush_operation_id=$1 AND jsonb_array_length(coalesce(b.fact_changes,'[]'::jsonb))>0
-           ) OR EXISTS (
-             SELECT 1 FROM memoia.memory_operations o
-             WHERE o.id=$1 AND jsonb_array_length(coalesce(o.request->'legacy_changes','[]'::jsonb))>0
-           )
-         ) AS has_work`,
+    if (typeof row.lease_id === "string" && row.lease_id.startsWith("resp_")) {
+      responseIdsToCancel.push(row.lease_id);
+    }
+    const { rows: [left] } = await tx.query<{ has_work: boolean }>(
+      `SELECT (
+         EXISTS (
+           SELECT 1 FROM memoia.memory_blobs b
+           WHERE b.flush_operation_id=$1 AND jsonb_array_length(coalesce(b.fact_changes,'[]'::jsonb))>0
+         ) OR EXISTS (
+           SELECT 1 FROM memoia.memory_operations o
+           WHERE o.id=$1 AND jsonb_array_length(coalesce(o.request->'legacy_changes','[]'::jsonb))>0
+         )
+       ) AS has_work`,
+      [row.id],
+    );
+    if (left?.has_work) {
+      // Mixed page: revoke old owner & clear stale continuation, keep remaining changes pending.
+      await tx.query(
+        `UPDATE memoia.queue_tasks
+            SET status='pending', lease_id=NULL, lease_expires_at=NULL, started_at=NULL,
+                execution_state=NULL, next_run_at=clock_timestamp(), next_dispatch_at=NULL,
+                updated_at=clock_timestamp()
+          WHERE id=$1 AND execution_mode='background' AND status<>'succeeded'`,
         [row.id],
       );
-      if (left?.has_work) {
-        // Mixed page: revoke old owner & clear stale continuation, keep remaining changes pending.
-        await tx.query(
-          `UPDATE memoia.queue_tasks
-              SET status='pending', lease_id=NULL, lease_expires_at=NULL, started_at=NULL,
-                  execution_state=NULL, next_run_at=clock_timestamp(), next_dispatch_at=NULL,
-                  updated_at=clock_timestamp()
-            WHERE id=$1 AND execution_mode='background' AND status<>'succeeded'`,
-          [row.id],
-        );
-      } else {
-        await maintenanceTasks.cancelInTx(tx, row.id, "input_withdrawn");
-      }
     } else {
-      await maintenanceTasks.yieldInTx(tx, row.id, row.lease_id, null);
+      await maintenanceTasks.cancelInTx(tx, row.id, "input_withdrawn");
     }
   }
   return responseIdsToCancel;
@@ -729,7 +674,7 @@ async function seal(
       id,
       requestKey: id,
       businessKey: id,
-      executionMode: runtime.env.OPENAI_WEBHOOK_SECRET?.trim() ? "background" : "queue",
+      executionMode: "background",
       type: "maintenance_flush",
       userId: scope.userId,
       bizParams: {
@@ -740,10 +685,18 @@ async function seal(
     });
     if (!task) throw new Error("Could not create flush task");
     if (empty) {
-      task = await maintenanceTasks.completeUnstartedInTx(tx, id, {
-        resultCode: "COMPLETED",
-        result: row.result,
-      });
+      // Legato 0.1.1-mvp.20 completeUnstartedInTx still hardcodes execution_mode='queue'.
+      // Complete empty background flushes atomically without incrementing run_attempts.
+      const completed = await tx.query(
+        `UPDATE memoia.queue_tasks
+            SET status='succeeded', result=$2::jsonb, result_code='COMPLETED',
+                finished_at=clock_timestamp(), execution_state=NULL,
+                next_dispatch_at=NULL, updated_at=clock_timestamp()
+          WHERE id=$1 AND execution_mode='background' AND status='pending'
+            AND run_attempts=0 AND lease_id IS NULL`,
+        [id, JSON.stringify(row.result ?? null)],
+      );
+      task = completed.rowCount ? await maintenanceTasks.readInTx(tx, id) : null;
     } else if (size > 262144) {
       task = await maintenanceTasks.decideInTx(
         tx,
@@ -816,15 +769,12 @@ export async function flush(
   const row = await seal(runtime, scope, key, usageTag);
   if (!row) throw new Error("Explicit flush has no receipt");
   if (row.status === "processing") {
-    if (row.execution_mode === "background") {
-      const { startBackgroundTask } = await import("./background-runtime.js");
-      await startBackgroundTask(runtime, row.id).catch(() => {
-        emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
-      });
-      const latest = await projectOperation(runtime.db, row);
-      return receipt(latest);
-    }
-    await dispatch(runtime, row);
+    const { startBackgroundTask } = await import("./background-runtime.js");
+    await startBackgroundTask(runtime, row.id).catch(() => {
+      emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+    });
+    const latest = await projectOperation(runtime.db, row);
+    return receipt(latest);
   }
   return receipt(row);
 }
@@ -857,11 +807,6 @@ export async function retryFlush(
   if (!op) fail("operation_not_found", "Operation not found");
   let task = await maintenanceTasks.readInTx(db, id);
   if (!task) throw new Error("Flush execution task is missing");
-  if (task.status === "running" && task.leaseId && task.executionMode === "queue") {
-    const expired = await maintenanceTasks.reclaimExpiredInTx(db, id, task.leaseId);
-    task = expired ?? await maintenanceTasks.readInTx(db, id);
-    if (!task) throw new Error("Flush execution task is missing");
-  }
   if ((task.status === "failed" || task.status === "manual") &&
       projectFlush(op, task).error?.retryable !== false) {
     task = await maintenanceTasks.recoverInTx(db, id, task) ?? await maintenanceTasks.readInTx(db, id);
@@ -869,52 +814,13 @@ export async function retryFlush(
   }
   const row = projectFlush(op, task);
   if (row.status === "processing") {
-    if (row.execution_mode === "background") {
-      const { startBackgroundTask } = await import("./background-runtime.js");
-      await startBackgroundTask(runtime, row.id).catch(() => {
-        emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
-      });
-      return receipt(await projectOperation(runtime.db, row));
-    }
-    await dispatch(runtime, row);
+    const { startBackgroundTask } = await import("./background-runtime.js");
+    await startBackgroundTask(runtime, row.id).catch(() => {
+      emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+    });
+    return receipt(await projectOperation(runtime.db, row));
   }
   return receipt(row);
-}
-export async function dispatch(runtime: Runtime, row: QueryResultRow) {
-  if (runtime.env.MAINTENANCE_ENABLED !== "true" || !runtime.maintenanceWakeup)
-    return;
-  if (row.execution_mode === "background") return;
-  const { db } = runtime;
-  try {
-    const reserved = await maintenanceTasks.reserveDispatchInTx(
-      db, row.id, row.kind === "flush" ? maintenanceRetryPolicy.limit : undefined,
-    );
-    if (!reserved) return;
-    const delay = Math.max(
-      0,
-      Math.min(86400, Math.ceil((reserved.nextRunAt.getTime() - Date.now()) / 1000)),
-    );
-    await sendWakeup(
-      runtime,
-      {
-        kind: row.kind === "fact_flush" ? "fact_flush" : "flush",
-        operation_id: row.id,
-        user_id: row.user_id,
-        project_id: row.project_id,
-      },
-      delay,
-    );
-    emitStructuredLog({ event: "maintenance_notification_sent", operation_id: row.id,
-      kind: row.kind, attempt_at_ms: diagnose(() => reserved.lastDispatchAttemptAt?.getTime()), outcome: "sent" });
-    if (reserved.lastDispatchAttemptAt)
-      await maintenanceTasks.acknowledgeDispatchInTx(
-        db,
-        row.id,
-        reserved.lastDispatchAttemptAt,
-      );
-  } catch {
-    emitStructuredLog({ event: "maintenance_dispatch_unconfirmed", operation_id: row.id }, "error");
-  }
 }
 export interface Claim extends UserScope {
   id: string;
@@ -923,49 +829,6 @@ export interface Claim extends UserScope {
   changes: Change[];
   initialVersion?: string;
   task?: TaskRecord<string>;
-}
-async function claim(
-  runtime: Runtime,
-  message: Extract<Wakeup, { kind: "flush" }>,
-): Promise<Claim | null> {
-  const scope = { userId: message.user_id, projectId: message.project_id };
-  const { rows: [row] } = await runtime.db.query(
-    `SELECT o.id,o.request->'blob_ids' AS blob_ids,COALESCE(s.version,0) AS version
-     FROM memoia.memory_operations o LEFT JOIN memoia.memory_user_states s
-       ON s.user_id=o.user_id AND s.project_id=o.project_id
-     WHERE o.user_id=$1 AND o.project_id=$2 AND o.id=$3 AND o.kind='flush'`,
-    [...scoped(scope), message.operation_id],
-  );
-  if (!row) {
-    await assertActive(runtime.db, scope);
-    return null;
-  }
-  const task = await claimTask(runtime.db, row.id, "maintenance_flush");
-  if (!task?.leaseId) return null;
-  return {
-    ...scope, id: row.id, owner: task.leaseId, task,
-    blobIds: row.blob_ids,
-    changes: [], initialVersion: row.version,
-  };
-}
-
-async function failClaim(runtime: Runtime, c: Claim, error: unknown) {
-  const retryable = error instanceof LeaseLostError ||
-    (error instanceof SourceError ? error.retryable : isRetryableDatabaseError(error));
-  const code =
-    error instanceof LeaseLostError
-      ? "maintenance_writer_busy"
-      : error instanceof SourceError
-        ? error.code
-        : "maintenance_failed";
-  // A successful or superseded task no longer matches this failure update.
-  return maintenanceTasks.failInTx(
-    runtime.db,
-    c.id,
-    c.owner,
-    { code, retryable },
-    maintenanceRetryPolicy,
-  );
 }
 function maintenanceEnabled(runtime: Runtime): boolean {
   return (
@@ -976,97 +839,58 @@ function maintenanceEnabled(runtime: Runtime): boolean {
 async function prepareMaintenance(runtime: Runtime) {
   const candidates = await runtime.db.query<{
     user_id: string; project_id: string;
-  } & ({ id: string; lease_id: string; execution_mode: "queue" | "background"; run_attempts: number } | { id: null; lease_id: null; execution_mode: null; run_attempts: null })>(`WITH expired AS (
-      SELECT o.id,o.user_id,o.project_id,t.lease_id,t.execution_mode,t.run_attempts
-      FROM memoia.memory_operations o JOIN memoia.queue_tasks t ON t.id=o.id
-      WHERE o.kind IN ('flush','fact_flush') AND t.status='running'
-        AND t.lease_expires_at<=clock_timestamp()
-      LIMIT 100
-    ), due AS (
-      SELECT user_id,project_id
+  }>(`SELECT user_id,project_id
       FROM memoia.memory_blobs
       WHERE fact_completed_at IS NOT NULL AND flush_operation_id IS NULL
       GROUP BY user_id,project_id
       HAVING least(max(fact_completed_at)+interval '30 seconds',min(fact_completed_at)+interval '120 seconds')<=clock_timestamp()
-      LIMIT 100
-    )
-    SELECT id,user_id,project_id,lease_id,execution_mode,run_attempts FROM expired
-    UNION ALL
-    SELECT NULL,user_id,project_id,NULL,NULL,NULL FROM due
-    ORDER BY id NULLS LAST`);
+      LIMIT 100`);
   for (const row of candidates.rows) {
     try {
-      if (row.id === null) {
-        const sealed = await seal(runtime, { userId: row.user_id, projectId: row.project_id });
-        if (sealed) {
-          emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
-            outcome: "created", source_status: "unavailable" });
-          if (sealed.status === "processing" && sealed.execution_mode === "background") {
-            if (runtime.scheduleBackgroundStart) {
-              runtime.scheduleBackgroundStart(sealed.id);
-            } else {
-              const { startBackgroundTask } = await import("./background-runtime.js");
-              await startBackgroundTask(runtime, sealed.id).catch(() => {
-                emitStructuredLog({ event: "background_start_deferred", operation_id: sealed.id }, "error");
-              });
-            }
+      const sealed = await seal(runtime, { userId: row.user_id, projectId: row.project_id });
+      if (sealed) {
+        emitStructuredLog({ event: "maintenance_batch_sealed", operation_id: sealed.id,
+          outcome: "created", source_status: "unavailable" });
+        if (sealed.status === "processing") {
+          if (runtime.scheduleBackgroundStart) {
+            runtime.scheduleBackgroundStart(sealed.id);
+          } else {
+            const { startBackgroundTask } = await import("./background-runtime.js");
+            await startBackgroundTask(runtime, sealed.id).catch(() => {
+              emitStructuredLog({ event: "background_start_deferred", operation_id: sealed.id }, "error");
+            });
           }
         }
-      } else if (row.execution_mode === "queue") {
-        await maintenanceTasks.reclaimExpiredInTx(runtime.db, row.id, row.lease_id);
       }
     } catch (error) {
       // Defer only this candidate. SQLSTATE 55P03 does not identify the lock level.
-      // The next scan checks eligibility again, including any renewed lease.
+      // The next scan checks eligibility again.
       const sqlstate = postgresSqlstate(error);
       if (sqlstate !== "55P03") throw error;
       emitStructuredLog({ event: "maintenance_candidate_deferred",
-        operation: row.id === null ? "seal" : "reclaim", outcome: "deferred", sqlstate }, "error");
+        operation: "seal", outcome: "deferred", sqlstate }, "error");
     }
   }
 }
-async function pendingMaintenance(
-  runtime: Runtime,
-  limit: number,
-  notifications: boolean,
-) {
-  const pending = await runtime.db.query(
-    `SELECT * FROM (
-    SELECT DISTINCT ON (o.project_id,o.user_id,o.kind) o.id,o.user_id,o.project_id,o.kind,t.next_run_at FROM memoia.memory_operations o JOIN memoia.queue_tasks t ON t.id=o.id WHERE o.kind IN ('flush','fact_flush') AND t.execution_mode='queue' AND t.status IN ('pending','queued','retry_wait')
-    AND t.next_run_at<=clock_timestamp() AND (NOT $1::boolean OR t.next_dispatch_at IS NULL OR t.next_dispatch_at<=clock_timestamp())
-    AND NOT EXISTS(SELECT 1 FROM memoia.memory_operations held JOIN memoia.queue_tasks ht ON ht.id=held.id WHERE held.project_id=o.project_id AND held.user_id=o.user_id AND held.kind=o.kind AND ht.status IN ('running','model_running'))
-    ORDER BY o.project_id,o.user_id,o.kind,t.next_run_at,o.id) candidates ORDER BY next_run_at,id LIMIT $2`,
-    [notifications, limit],
-  );
-  return pending.rows;
-}
 export async function reconcile(runtime: Runtime) {
   if (!maintenanceEnabled(runtime)) return;
-  await prepareMaintenance(runtime);
-  const pending = await pendingMaintenance(runtime, 100, true);
-  for (const row of pending) await dispatch(runtime, row);
-  if (runtime.env.OPENAI_WEBHOOK_SECRET?.trim()) {
-    const { reconcileBackgroundTasks } = await import("./background-runtime.js");
-    await reconcileBackgroundTasks(runtime);
+  let sealError: unknown;
+  let hasSealError = false;
+  try {
+    await prepareMaintenance(runtime);
+  } catch (error) {
+    sealError = error;
+    hasSealError = true;
   }
+  const { reconcileBackgroundTasks } = await import("./background-runtime.js");
+  await reconcileBackgroundTasks(runtime);
+  if (hasSealError) throw sealError;
 }
 
-/** Node polls execution state directly; Cloudflare notification reservations are not execution leases. */
-export async function pollMaintenance(
-  runtime: Runtime,
-  limit = 4,
-): Promise<Extract<Wakeup, { kind: "flush" | "fact_flush" }>[]> {
-  if (!Number.isInteger(limit) || limit < 0 || limit > 100)
-    throw new RangeError("Invalid maintenance poll limit");
-  if (!maintenanceEnabled(runtime)) return [];
+/** Node polls durable PostgreSQL state to auto-seal due batches into Background tasks. */
+export async function pollMaintenance(runtime: Runtime): Promise<void> {
+  if (!maintenanceEnabled(runtime)) return;
   await prepareMaintenance(runtime);
-  if (limit === 0) return [];
-  return (await pendingMaintenance(runtime, limit, false)).map((row) => ({
-    kind: row.kind === "fact_flush" ? "fact_flush" : "flush",
-    operation_id: row.id,
-    user_id: row.user_id,
-    project_id: row.project_id,
-  }));
 }
 export async function consume(runtime: Runtime, message: Wakeup) {
   if (
@@ -1074,295 +898,29 @@ export async function consume(runtime: Runtime, message: Wakeup) {
     runtime.env.MAINTENANCE_ENABLED !== "true"
   )
     return;
-  if (message.kind === "fact_flush") {
-    await (await import("./fact-flush.js")).consumeFactFlush(runtime, message);
-    return;
-  }
-  if (message.kind === "user") {
-    const result = await runtime.db.query(
-      `SELECT least(max(fact_completed_at)+interval '30 seconds',min(fact_completed_at)+interval '120 seconds') AS due
-      FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND fact_completed_at IS NOT NULL AND flush_operation_id IS NULL`,
-      [message.user_id, message.project_id],
+  if (message.kind !== "user") return;
+  const result = await runtime.db.query(
+    `SELECT least(max(fact_completed_at)+interval '30 seconds',min(fact_completed_at)+interval '120 seconds') AS due
+    FROM memoia.memory_blobs WHERE user_id=$1 AND project_id=$2 AND fact_completed_at IS NOT NULL AND flush_operation_id IS NULL`,
+    [message.user_id, message.project_id],
+  );
+  const due = result.rows[0]?.due;
+  if (!due) return;
+  if (new Date(due).getTime() > Date.now()) {
+    await sendWakeup(
+      runtime,
+      message,
+      Math.max(1, Math.ceil((new Date(due).getTime() - Date.now()) / 1000)),
     );
-    const due = result.rows[0]?.due;
-    if (!due) return;
-    if (new Date(due).getTime() > Date.now()) {
-      await sendWakeup(
-        runtime,
-        message,
-        Math.max(1, Math.ceil((new Date(due).getTime() - Date.now()) / 1000)),
-      );
-      return;
-    }
-    const row = await seal(runtime, { userId: message.user_id, projectId: message.project_id });
-    if (row?.status === "processing") {
-      if (row.execution_mode === "background") {
-        const { startBackgroundTask } = await import("./background-runtime.js");
-        await startBackgroundTask(runtime, row.id).catch(() => {
-          emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
-        });
-      } else {
-        await dispatch(runtime, row);
-      }
-    }
     return;
   }
-  const c = await claim(runtime, message);
-  if (!c) return;
-  const claimed = c.task;
-  const attemptId = diagnose(() => crypto.randomUUID());
-  emitStructuredLog({ event: "task_claimed", operation_id: c.id, kind: "flush", source_status: "unavailable",
-    attempt: claimed?.runAttempts, attempt_id: attemptId, occurred_at_ms: Date.now() });
-  if (!claimed?.startedAt || !claimed.leaseExpiresAt)
-    throw new Error("Claim has no slice timing");
-  const { startedAt, leaseExpiresAt } = claimed;
-  const appTrace = diagnose(() => newTrace()) ?? null;
-  let saved: Json | null = claimed.executionState;
-  await withAppTrace(appTrace, () => inSpan(runtime.tracing, "memoia.task", { operation_id: c.id }, () =>
-      runSlice({
-        startedAt,
-        leaseExpiresAt,
-        signal: runtime.signal,
-        ...taskHeartbeat(runtime.db, c.id, c.owner),
-        execute: async (budget) => {
-          try {
-            const sliceRuntime: Runtime = withUsageTag({
-              ...runtime,
-              operationId: c.id,
-              deadline: Infinity,
-              startModelRequest: startLeasedRequest(c.id, c.owner, (tx) => context.checkModelInput(tx)),
-            }, claimed.bizParams?.usage_tag);
-            // A withdrawal can trim either representation before this lease is won.
-            const batches = await sliceRuntime.db.query(
-              `SELECT fact_changes,fact_completed_at,id FROM memoia.memory_blobs
-                 WHERE user_id=$1 AND project_id=$2 AND flush_operation_id=$3 AND external_id IS NULL
-               UNION ALL SELECT COALESCE(request->'legacy_changes','[]'::jsonb),NULL,id
-                 FROM memoia.memory_operations WHERE user_id=$1 AND project_id=$2 AND id=$3
-               ORDER BY fact_completed_at NULLS LAST,id`,
-              [...scoped(c), c.id],
-            );
-            budget.assertActive();
-            c.changes = batches.rows.flatMap((batch) => batch.fact_changes);
-            const sourceResolution = await recoverMaintenanceTrace(runtime.db, c.id, c.changes);
-            const executionTrace = diagnose(() => newTrace(sourceResolution.parent));
-            if (appTrace && executionTrace) Object.assign(appTrace, executionTrace);
-            emitStructuredLog({ event: "task_trace_restored", operation_id: c.id,
-              source_status: sourceResolution.complete ? "complete" : "incomplete",
-              app_trace_id: appTrace?.traceId, app_span_id: appTrace?.spanId, attempt_id: attemptId,
-              link_count: sourceResolution.links.length, snapshot_generation: sourceResolution.snapshotGeneration,
-              snapshot_refs: sourceResolution.snapshotRefs, snapshot_ref_count: sourceResolution.snapshotRefs?.length,
-              reason: sourceResolution.reason, occurred_at_ms: Date.now() });
-            const makeContext = async () => {
-              const result = new MaintenanceContext(
-                sliceRuntime, c, () => budget.assertActive(),
-                () => budget.assertCanStartWork(), budget.signal, () => budget.assertCanFinishRound(),
-              );
-              await result.prepare();
-              return result;
-            };
-            let context = await makeContext();
-            const prompt = await maintenancePromptHash();
-            const contextIdentity = () => digest({
-              version: MAINTENANCE_CHECKPOINT_VERSION,
-              inputProtocolVersion: 4,
-              prompt,
-              config: context.config,
-              ...(context.effortOverride === undefined
-                ? {}
-                : { reasoning_effort: context.effortOverride }),
-              provider: {
-                modelBaseUrl: runtime.env.OPENAI_BASE_URL ?? null,
-                embeddingBaseUrl: runtime.env.EMBEDDING_BASE_URL ?? null,
-                configuration: runtime.env.MEMOIA_CONFIG ?? null,
-              },
-              blobIds: c.blobIds,
-              changes: c.changes,
-            });
-            let identity = await contextIdentity();
-            const parsed = checkpointSchema.safeParse(saved);
-            const timezone = context.config.use_timezone ?? "UTC";
-            const referenceTime = parsed.success
-              ? parsed.data.referenceTime
-              : {
-                  current_date: new Intl.DateTimeFormat("en-CA", {
-                    timeZone: timezone,
-                    year: "numeric",
-                    month: "2-digit",
-                    day: "2-digit",
-                  }).format(new Date()),
-                  time_zone: timezone,
-                  time_zone_source: "service_default",
-                };
-            const persist = async (value: Json) => {
-              const next = await runtime.db.transaction(async (tx) => {
-                // Deletion updates this same user version before invalidating
-                // checkpoints. Hold it until the checkpoint CAS has committed.
-                const parent = await tx.query(
-                  "SELECT 1 FROM memoia.users WHERE id=$1 AND project_id=$2 FOR KEY SHARE", scoped(c),
-                );
-                if (!parent.rowCount) throw new TaskLeaseLost();
-                let { rows: [current] } = await tx.query(
-                  "SELECT version FROM memoia.memory_user_states WHERE user_id=$1 AND project_id=$2 FOR SHARE", scoped(c),
-                );
-                if (!current) {
-                  const initialized = await tx.query(
-                    `INSERT INTO memoia.memory_user_states AS state(user_id,project_id,version)
-                     VALUES ($1,$2,0) ON CONFLICT (user_id,project_id)
-                     DO UPDATE SET version=state.version RETURNING version`, scoped(c),
-                  );
-                  current = initialized.rows[0];
-                }
-                if (!(await context.checkModelInput(tx, current.version))) {
-                  await maintenanceTasks.yieldInTx(tx, c.id, c.owner, null);
-                  return null;
-                }
-                return maintenanceTasks.saveCheckpointInTx(tx, c.id, c.owner, saved, value);
-              });
-              if (!next) throw new TaskLeaseLost();
-              saved = next.executionState;
-            };
-            let restored =
-              parsed.success &&
-              parsed.data.identity === identity &&
-              parsed.data.phase !== "new" &&
-              !!parsed.data.state &&
-              !!parsed.data.refs;
-            const attemptedRestore = restored;
-            if (restored && parsed.success) {
-              const required = {
-                profiles: new Set(context.required.profiles),
-                events: new Set(context.required.events),
-              };
-              try {
-                context.restore(parsed.data.state);
-              } catch {
-                restored = false;
-              }
-              if (restored)
-                restored = await context.validateRestored(
-                  required,
-                  parsed.data.phase === "agent_completed",
-                );
-              if (restored) {
-                restored = Object.values(parsed.data.refs!).every(
-                  (ids) => new Set(ids).size === ids.length,
-                );
-              }
-            }
-            if (
-              restored &&
-              parsed.success &&
-              parsed.data.phase === "agent_running"
-            ) {
-              restored =
-                !!parsed.data.parentId &&
-                !!parsed.data.callIds?.length &&
-                !!parsed.data.input &&
-                parsed.data.callIds.length === parsed.data.input.length;
-              if (restored) {
-                const callIds = parsed.data.callIds!;
-                const input = parsed.data.input!;
-                const outputIds = input.map((item) =>
-                  item &&
-                  typeof item === "object" &&
-                  "type" in item &&
-                  item.type === "function_call_result" &&
-                  "callId" in item &&
-                  typeof item.callId === "string"
-                    ? item.callId
-                    : null,
-                );
-                restored =
-                  new Set(callIds).size === callIds.length &&
-                  new Set(outputIds).size === callIds.length &&
-                  outputIds.every((id) => id !== null && callIds.includes(id));
-              }
-            }
-            if (!restored) {
-              if (attemptedRestore) {
-                context = await makeContext();
-                identity = await contextIdentity();
-              }
-              await persist({
-                version: MAINTENANCE_CHECKPOINT_VERSION,
-                identity,
-                phase: "new",
-                referenceTime,
-              });
-            }
-            const continuation: MaintenanceContinuation = {
-              budget,
-              referenceTime,
-              resume:
-                restored &&
-                parsed.success &&
-                parsed.data.phase === "agent_running"
-                  ? {
-                      parentId: parsed.data.parentId!,
-                      callIds: parsed.data.callIds!,
-                      input: parsed.data.input!,
-                      refs: parsed.data.refs!,
-                    }
-                  : undefined,
-              save: async (value) =>
-                persist({
-                  version: MAINTENANCE_CHECKPOINT_VERSION,
-                  identity,
-                  ...value,
-                } as Json),
-            };
-            if (
-              !(
-                restored &&
-                parsed.success &&
-                parsed.data.phase === "agent_completed"
-              ) &&
-              c.changes.some((change) => change.kind !== "noop")
-            ) {
-              try {
-                await runMaintenance(context, continuation);
-              } catch (error) {
-                if (
-                  !(error instanceof SourceError) ||
-                  error.code !== "maintenance_parent_unavailable" ||
-                  !continuation.resume
-                )
-                  throw error;
-                context = await makeContext();
-                identity = await contextIdentity();
-                await persist({
-                  version: MAINTENANCE_CHECKPOINT_VERSION,
-                  identity,
-                  phase: "new",
-                  referenceTime,
-                });
-                await runMaintenance(context, {
-                  ...continuation,
-                  resume: undefined,
-                });
-              }
-            }
-            await context.commit(
-              restored && parsed.success && parsed.data.phase === "agent_completed",
-            );
-            emitStructuredLog({ event: "maintenance_commit", operation_id: c.id,
-              status: "succeeded", publication_status: context.publicationStatus(),
-              attempt: claimed.runAttempts, attempt_id: attemptId, occurred_at_ms: Date.now() });
-          } catch (error) {
-            if (runtime.signal?.aborted) throw error;
-            if (error instanceof TaskYield || error instanceof TaskLeaseLost) {
-              emitStructuredLog({ event: "task_attempt_stopped", operation_id: c.id, attempt_id: attemptId,
-                attempt: claimed.runAttempts, outcome: error instanceof TaskLeaseLost ? "lease_lost" : "slice_stopped",
-                occurred_at_ms: Date.now() });
-              return;
-            }
-            const failed = await failClaim(runtime, c, error);
-            emitStructuredLog({ event: "task_attempt_settled", operation_id: c.id, attempt_id: attemptId,
-              attempt: claimed.runAttempts, outcome: failed?.status ?? "unconfirmed", occurred_at_ms: Date.now() });
-          }
-        },
-      }),
-    ));
+  const row = await seal(runtime, { userId: message.user_id, projectId: message.project_id });
+  if (row?.status === "processing") {
+    const { startBackgroundTask } = await import("./background-runtime.js");
+    await startBackgroundTask(runtime, row.id).catch(() => {
+      emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+    });
+  }
 }
 
 /** The bounded read set and in-memory proposals belong to one execution only. */
@@ -2037,52 +1595,40 @@ export class MaintenanceContext {
       [...this.staged[kind]]
         .filter(([, change]) => change.action === "upsert")
         .map(([id]) => id);
-    const completed = this.backgroundOwner
-      ? await maintenanceTasks.completeBackgroundInTx(
-          db,
-          this.claim.id,
-          this.backgroundOwner,
-          {
-            resultCode: "COMPLETED",
-            result: {
-              blob_ids: this.claim.blobIds,
-              memory_version: Math.max(
-                0,
-                ...this.claim.changes.map((c) => c.version ?? 0),
-              ),
-              profile_ids: ids("profiles"),
-              event_ids: ids("events"),
-            },
-            executionState: null,
-          },
-        )
-      : await maintenanceTasks.completeInTx(
-          db,
-          this.claim.id,
-          this.claim.owner,
-          {
-            resultCode: "COMPLETED",
-            result: {
-              blob_ids: this.claim.blobIds,
-              memory_version: Math.max(
-                0,
-                ...this.claim.changes.map((c) => c.version ?? 0),
-              ),
-              profile_ids: ids("profiles"),
-              event_ids: ids("events"),
-            },
-            executionState: null,
-          },
-        );
+    if (!this.backgroundOwner) {
+      throw new Error("Background owner is required to commit maintenance");
+    }
+    const completed = await maintenanceTasks.completeBackgroundInTx(
+      db,
+      this.claim.id,
+      this.backgroundOwner,
+      {
+        resultCode: "COMPLETED",
+        result: {
+          blob_ids: this.claim.blobIds,
+          memory_version: Math.max(
+            0,
+            ...this.claim.changes.map((c) => c.version ?? 0),
+          ),
+          profile_ids: ids("profiles"),
+          event_ids: ids("events"),
+        },
+        executionState: null,
+      },
+    );
     if (!completed) throw new TaskLeaseLost();
   }
 
   private async publishStatement(sql: string, values: unknown[]) {
-    const result = this.backgroundOwner
-      ? await publishBackgroundTaskResult(this.runtime.db, this.claim.id, this.backgroundOwner,
-          (tx) => tx.query(sql, values))
-      : await publishTaskResult(this.runtime.db, this.claim.id, this.claim.owner,
-          (tx) => tx.query(sql, values));
+    if (!this.backgroundOwner) {
+      throw new Error("Background owner is required to publish maintenance");
+    }
+    const result = await publishBackgroundTaskResult(
+      this.runtime.db,
+      this.claim.id,
+      this.backgroundOwner,
+      (tx) => tx.query(sql, values),
+    );
     if (result.rowCount) this.publicationWrites++;
     return result;
   }

@@ -71,10 +71,16 @@ export default {
       let kind = "unknown";
       let spanIds: SpanHandle["ids"] | undefined;
       try {
-        kind =
-          ["user", "flush", "fact_flush"].includes(message.body.kind)
-            ? message.body.kind
-            : "unknown";
+        kind = message.body?.kind === "user" ? "user" : "unknown";
+        if (message.body?.kind !== "user") {
+          emitStructuredLog({
+            event: "unknown_queue_message_ignored",
+            app_trace_id: appTrace?.traceId,
+            app_span_id: appTrace?.spanId,
+          });
+          message.ack();
+          continue;
+        }
         await inSpan(runtime.tracing, "memoia.queue", { kind }, (span) => {
           spanIds = span?.ids;
           return withAppTrace(appTrace, () => consume(runtime, message.body));

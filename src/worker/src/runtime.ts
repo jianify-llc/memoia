@@ -4,20 +4,7 @@ import { SourceError } from "./errors.js";
 import { readServiceConfig } from "./config.js";
 import { normalizeUsageTag } from "./usage.js";
 
-export type Wakeup =
-  | { kind: "user"; user_id: string; project_id: string }
-  | {
-      kind: "flush";
-      operation_id: string;
-      user_id: string;
-      project_id: string;
-    }
-  | {
-      kind: "fact_flush";
-      operation_id: string;
-      user_id: string;
-      project_id: string;
-    };
+export type Wakeup = { kind: "user"; user_id: string; project_id: string };
 export interface MaintenanceWakeup {
   send(message: Wakeup, delaySeconds: number): Promise<void>;
 }
@@ -44,7 +31,7 @@ export interface Runtime {
   ownsDatabase?: boolean;
   maintenanceWakeup?: MaintenanceWakeup;
   waitUntil?: (work: Promise<void>) => void;
-  /** Optional asynchronous background starter used by Node worker auto-seal so slow POSTs never stall Queue polling. */
+  /** Optional asynchronous background starter used by Node worker auto-seal so slow POSTs never stall polling. */
   scheduleBackgroundStart?: (taskId: string) => void;
   modelFetch?: typeof fetch;
   // Check the prepared request before releasing the database connection.

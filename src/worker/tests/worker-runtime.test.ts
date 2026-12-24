@@ -74,6 +74,7 @@ test(
     let relayCalls = 0;
     let embeddingCalls = 0;
     let transientEmbeddingFailure = false;
+    const storedResponses = new Map<string, Record<string, unknown>>();
     const mf = new Miniflare(
       convertV4MiniflareOptions({
         workers: [
@@ -99,6 +100,13 @@ test(
             },
             serviceBindings: {
               OPENAI_RELAY: async (request: Request) => {
+                if (request.method === "GET") {
+                  const match = /^http:\/\/openai-relay\.internal\/v1\/responses\/([^/]+)$/.exec(request.url);
+                  if (match && storedResponses.has(match[1]!)) {
+                    return Response.json(storedResponses.get(match[1]!));
+                  }
+                  return Response.json({ error: { message: "Not found" } }, { status: 404 });
+                }
                 assert.equal(request.method, "POST");
                 if (
                   request.url === "http://openai-relay.internal/v1/embeddings"
@@ -142,11 +150,13 @@ test(
                 );
                 const payload = (await request.json()) as {
                   store: boolean;
+                  background: boolean;
                   service_tier: string;
+                  metadata?: Record<string, unknown>;
                   tools: { name: string }[];
                   input: {
-                    type: string;
-                    content?: {
+                    type?: string;
+                    content?: string | {
                       text: string;
                       prompt_cache_breakpoint?: { ttl: string };
                     }[];
@@ -155,7 +165,8 @@ test(
                   previous_response_id?: string;
                   prompt_cache_options?: { mode: string; ttl: string };
                 };
-                assert.equal(payload.store, false);
+                assert.equal(payload.store, true);
+                assert.equal(payload.background, true);
                 assert.equal(
                   payload.service_tier,
                   relayCalls === 3 ? "default" : "flex",
@@ -165,9 +176,10 @@ test(
                   mode: "implicit",
                   ttl: "30m",
                 });
-                assert.equal(payload.input[0]?.content?.[0]?.text, "---");
+                const firstContent = payload.input[0]?.content;
+                assert.equal(Array.isArray(firstContent) ? firstContent[0]?.text : undefined, "---");
                 assert.equal(
-                  payload.input[0]?.content?.[0]?.prompt_cache_breakpoint?.ttl,
+                  Array.isArray(firstContent) ? firstContent[0]?.prompt_cache_breakpoint?.ttl : undefined,
                   "12h",
                 );
                 assert.equal(payload.previous_response_id, undefined);
@@ -194,9 +206,7 @@ test(
                 const first = relayCalls === 1;
                 if (relayCalls === 2 || relayCalls === 3)
                   assert.ok(
-                    payload.input.some(
-                      (item) => item.type === "function_call_output",
-                    ),
+                    JSON.stringify(payload.input).includes("tool_results"),
                   );
                 if (
                   JSON.stringify(payload.input).includes(
@@ -228,10 +238,11 @@ test(
                     { error: { message: "Flex unavailable" } },
                     { status: 429, headers: { "retry-after": "900" } },
                   );
-                return Response.json({
+                const body = {
                   id: `resp_fact_${relayCalls}`,
                   status: "completed",
                   model: "fake-model",
+                  ...(payload.metadata ? { metadata: payload.metadata } : {}),
                   output: [
                     {
                       id: `fc_fact_${relayCalls}`,
@@ -246,7 +257,9 @@ test(
                       ),
                     },
                   ],
-                });
+                };
+                storedResponses.set(body.id, body);
+                return Response.json(body);
               },
             },
             outboundService: () => {
@@ -271,6 +284,14 @@ test(
     );
     try {
       const caller = await mf.getWorker("caller");
+      const memoiaWorker = await mf.getWorker("memoia");
+      const advanceBackground = async (id: string) => {
+        await db.query(
+          "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1 AND status IN ('pending','retry_wait','model_running')",
+          [id],
+        );
+        await memoiaWorker.scheduled({ cron: "*/5 * * * *", scheduledTime: new Date() });
+      };
       const api = async (
         method: string,
         url: string,
@@ -410,7 +431,8 @@ test(
             error?: unknown;
           }
         | undefined;
-      for (let i = 0; i < 100; i++) {
+      for (let i = 0; i < 10; i++) {
+        await advanceBackground(flushId);
         const read = await api(
           "GET",
           `/api/users/${user}/operations/${flushId}`,
@@ -418,7 +440,6 @@ test(
         );
         outcome = (await read.json()) as NonNullable<typeof outcome>;
         if (outcome.status !== "processing" || outcome.error) break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
       }
       assert.equal(outcome?.status, "completed", JSON.stringify(outcome));
       assert.equal(outcome.result?.fact_ids.length, 1);
@@ -544,11 +565,10 @@ test(
             [retryId],
           )
         ).rows[0];
-      await awaitState(
-        async () =>
-          (await taskState()).status === "pending" &&
-          Number((await taskState()).run_attempts) === 1,
-      );
+      await advanceBackground(retryId);
+      const waitingTask = await taskState();
+      assert.equal(waitingTask.status, "retry_wait");
+      assert.equal(Number(waitingTask.run_attempts), 2);
       const checkpoints = await db.query(
         "SELECT id,status,request,attempts,available_at,error FROM memoia.memory_operations WHERE id=ANY($1::uuid[])",
         [[retrying.operation_id, surviving.operation_id]],
@@ -557,34 +577,18 @@ test(
       const retry = rows.get(retrying.operation_id)!;
       assert.equal(surviving.blob_id, retrying.blob_id);
       assert.equal(rows.get(surviving.operation_id)?.status, "processing");
-      assert.ok(rows.get(surviving.operation_id)?.request.fact_prepared);
       const before = await db.query(
         "SELECT count(*)::int AS n FROM memoia.memory_facts f JOIN memoia.memory_blobs b ON b.id=f.blob_id WHERE b.user_id=$1 AND b.source_id=$2",
         [user, retrySource],
       );
       assert.equal(before.rows[0]?.n, 0);
       assert.equal(retry.status, "processing");
-      assert.equal(retry.error.code, "embedding_unavailable");
-      assert.equal(Number(retry.attempts), 1);
       assert.ok(retry.request.fact_review_candidate);
-      assert.ok(retry.available_at.getTime() - Date.now() > 280_000);
-      assert.equal(+retry.available_at, +(await taskState()).next_run_at);
-      assert.equal((await taskState()).failure_count, 0);
-      assert.equal(relayCalls, 5);
-      await db.query(
-        "UPDATE memoia.memory_operations SET available_at=clock_timestamp() WHERE id=$1",
-        [retrying.operation_id],
-      );
-      await db.query(
-        "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp(),next_dispatch_at=NULL WHERE id=$1 AND status='pending'",
-        [retryId],
-      );
-      assert.equal(
-        ((await (await startRetryFlush()).json()) as { operation_id: string })
-          .operation_id,
-        retryId,
-      );
-      await awaitState(async () => (await taskState()).status === "succeeded");
+      assert.equal(waitingTask.failure_count, 1);
+      assert.equal(relayCalls, 4);
+      await advanceBackground(retryId);
+      await advanceBackground(retryId);
+      assert.equal((await taskState()).status, "succeeded");
       const partial = (await (
         await api(
           "GET",

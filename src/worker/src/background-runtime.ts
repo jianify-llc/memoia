@@ -7,7 +7,7 @@
  * - Default `POST /webhooks/openai` handler (after raw-body signature verification)
  * - 5-minute Cron reconciliation (`reconcile`) and Node worker 5-minute background sweep
  *
- * Never injects mock business handlers and never touches `execution_mode = 'queue'` rows.
+ * All three task types unconditionally execute in Background mode; legacy Queue fallback is removed.
  */
 import OpenAI from "openai";
 import { SliceBudget, TaskLeaseLost, TaskYield, type BackgroundOwner, type Json } from "@jianify/legato";
@@ -53,6 +53,8 @@ import {
   reconcileBackgroundTask,
   submitBackgroundTurn,
   withTurnState,
+  type BackgroundAttemptHandle,
+  type BackgroundAttemptTrigger,
   type BackgroundTaskPort,
   type BackgroundTaskSnapshot,
   type BackgroundTurnState,
@@ -60,9 +62,11 @@ import {
   type WakeupHandlerResult,
 } from "./openai-background.js";
 import { isRetryableDatabaseError, LeaseLostError } from "./db.js";
+import { newTrace, withAppTrace, type TraceContext } from "./app-trace.js";
 import { SourceError } from "./errors.js";
 import { withUsageTag, type Runtime } from "./runtime.js";
-import { emitStructuredLog } from "./telemetry.js";
+import { diagnose, emitStructuredLog } from "./telemetry.js";
+import { recoverFactTrace, recoverMaintenanceTrace } from "./trace-store.js";
 import {
   evidenceTime,
   renderSearchFact,
@@ -79,9 +83,308 @@ const FACT_MISSING_RESPONSE_LIMIT = 4;
 function backgroundEnabled(runtime: Runtime): boolean {
   return (
     runtime.env.MEMOIA_WRITES_ENABLED !== "false" &&
-    runtime.env.MAINTENANCE_ENABLED === "true" &&
-    Boolean(runtime.env.OPENAI_WEBHOOK_SECRET?.trim())
+    runtime.env.MAINTENANCE_ENABLED === "true"
   );
+}
+
+type BackgroundAttemptTrace = {
+  taskId: string;
+  taskType: "fact_flush" | "maintenance_flush";
+  attempt: number;
+  attemptId: string;
+  trigger: BackgroundAttemptTrigger;
+  appTrace: TraceContext | null;
+  sourceStatus: "complete" | "incomplete" | "unavailable";
+  committedGeneration?: string;
+  claimedEmitted: boolean;
+  restoredEmitted: boolean;
+  committed: boolean;
+  finishedEmitted: boolean;
+  stoppedEmitted: boolean;
+  lostLease: boolean;
+  outcome: string;
+};
+
+const attemptTraceByHandle = new WeakMap<BackgroundAttemptHandle, BackgroundAttemptTrace>();
+
+function backgroundAttemptId(taskId: string, runAttempt: number): string {
+  return `${taskId}:${runAttempt}`;
+}
+
+function createAttemptTrace(
+  task: Pick<BackgroundTaskSnapshot, "id" | "type">,
+  owner: BackgroundOwner,
+  trigger: BackgroundAttemptTrigger,
+): BackgroundAttemptTrace {
+  return {
+    taskId: task.id,
+    taskType: task.type,
+    attempt: owner.runAttempt,
+    attemptId: backgroundAttemptId(task.id, owner.runAttempt),
+    trigger,
+    appTrace: diagnose(() => newTrace()) ?? null,
+    sourceStatus: "unavailable",
+    claimedEmitted: false,
+    restoredEmitted: false,
+    committed: false,
+    finishedEmitted: false,
+    stoppedEmitted: false,
+    lostLease: false,
+    outcome: "settled",
+  };
+}
+
+function registerClaimedAttempt(ctx: {
+  task: BackgroundTaskSnapshot;
+  owner: BackgroundOwner;
+  trigger: "response_callback" | "reclaim";
+}): BackgroundAttemptHandle {
+  const attempt = createAttemptTrace(ctx.task, ctx.owner, ctx.trigger);
+  emitAttemptClaimed(attempt);
+  const handle: BackgroundAttemptHandle = {
+    attemptId: attempt.attemptId,
+    attempt: attempt.attempt,
+    ensureRestored: (reason) => emitDegradedRestored(attempt, reason),
+    finish: (outcome) => {
+      attempt.outcome = outcome;
+      emitAttemptFinished(attempt);
+    },
+    stop: (outcome) => {
+      if (outcome === "lease_lost") {
+        attempt.lostLease = true;
+        emitAttemptStopped(attempt, new TaskLeaseLost());
+      } else if (outcome === "stopped") {
+        emitAttemptStopped(attempt, new TaskYield());
+      } else {
+        emitAttemptStopped(attempt, new Error("background_attempt_error"));
+      }
+    },
+  };
+  attemptTraceByHandle.set(handle, attempt);
+  return handle;
+}
+
+function resolveAttemptTrace(
+  task: Pick<BackgroundTaskSnapshot, "id" | "type">,
+  owner: BackgroundOwner,
+  trigger: BackgroundAttemptTrigger,
+  handle?: BackgroundAttemptHandle,
+): BackgroundAttemptTrace {
+  return (handle && attemptTraceByHandle.get(handle)) ?? createAttemptTrace(task, owner, trigger);
+}
+
+function emitBindHandoffAttempt(ctx: {
+  task: BackgroundTaskSnapshot;
+  owner: BackgroundOwner;
+  trigger: "response_callback" | "reclaim";
+}) {
+  const attempt = createAttemptTrace(ctx.task, ctx.owner, ctx.trigger);
+  emitAttemptClaimed(attempt);
+  emitDegradedRestored(attempt, "missing_source");
+  attempt.outcome = "awaiting_response";
+  emitAttemptFinished(attempt);
+}
+
+function recordFailOutcome(
+  attempt: BackgroundAttemptTrace,
+  failed: BackgroundTaskSnapshot | null,
+) {
+  if (!failed) {
+    attempt.outcome = "lease_lost";
+    attempt.lostLease = true;
+    return;
+  }
+  attempt.outcome = failed.status;
+}
+
+function emitDegradedRestored(
+  attempt: BackgroundAttemptTrace,
+  reason: "missing_source" | "input_changed" | "source_read_failed",
+) {
+  if (attempt.restoredEmitted) return;
+  attempt.restoredEmitted = true;
+  attempt.sourceStatus = "incomplete";
+  emitAttemptClaimed(attempt);
+  emitStructuredLog({
+    event: "task_trace_restored",
+    operation_id: attempt.taskId,
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    source_status: "incomplete",
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    link_count: 0,
+    reason,
+    occurred_at_ms: Date.now(),
+  });
+}
+
+function emitAttemptClaimed(attempt: BackgroundAttemptTrace) {
+  if (attempt.claimedEmitted) return;
+  attempt.claimedEmitted = true;
+  emitStructuredLog({
+    event: "task_claimed",
+    operation_id: attempt.taskId,
+    kind: attempt.taskType,
+    mode: "background",
+    trigger: attempt.trigger,
+    source_status: "unavailable",
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    occurred_at_ms: Date.now(),
+  });
+}
+
+function emitAttemptRestored(
+  attempt: BackgroundAttemptTrace,
+  restored: {
+    complete: boolean;
+    parent: TraceContext | null;
+    links: readonly unknown[];
+    snapshotGeneration?: string;
+    snapshotRefs?: string[];
+    reason?: string;
+  },
+) {
+  if (attempt.restoredEmitted) return;
+  attempt.restoredEmitted = true;
+  attempt.appTrace = diagnose(() => newTrace(restored.parent)) ?? attempt.appTrace;
+  attempt.sourceStatus = restored.complete ? "complete" : "incomplete";
+  attempt.committedGeneration = restored.snapshotGeneration;
+  emitAttemptClaimed(attempt);
+  emitStructuredLog({
+    event: "task_trace_restored",
+    operation_id: attempt.taskId,
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    source_status: attempt.sourceStatus,
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    link_count: restored.links.length,
+    snapshot_generation: restored.snapshotGeneration,
+    snapshot_refs: restored.snapshotRefs,
+    snapshot_ref_count: restored.snapshotRefs?.length,
+    reason: restored.reason,
+    occurred_at_ms: Date.now(),
+  });
+}
+
+async function restoreFactAttemptTrace(
+  runtime: Runtime,
+  task: BackgroundTaskSnapshot,
+  attempt: BackgroundAttemptTrace,
+  input?: { revision: string; appendIds: string[] },
+) {
+  if (attempt.restoredEmitted) return;
+  const restored = await recoverFactTrace(
+    runtime.db,
+    task.id,
+    task.userId,
+    task.projectId,
+    input,
+  );
+  emitAttemptRestored(attempt, restored);
+}
+
+async function restoreMaintenanceAttemptTrace(
+  runtime: Runtime,
+  task: BackgroundTaskSnapshot,
+  attempt: BackgroundAttemptTrace,
+  changes: readonly { kind: string; version?: number; fact_id?: string }[],
+) {
+  if (attempt.restoredEmitted) return;
+  const restored = await recoverMaintenanceTrace(runtime.db, task.id, changes);
+  emitAttemptRestored(attempt, restored);
+}
+
+function emitFactCommitted(
+  attempt: BackgroundAttemptTrace,
+  inputRevision: string,
+  factCount: number,
+) {
+  attempt.committed = true;
+  attempt.outcome = "completed";
+  emitStructuredLog({
+    event: "fact_flush_committed",
+    operation_id: attempt.taskId,
+    outcome: "completed",
+    mode: "background",
+    source_status: attempt.sourceStatus,
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    committed_generation: `fact:${inputRevision}`,
+    result_fact_count: factCount,
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    occurred_at_ms: Date.now(),
+  });
+}
+
+function emitMaintenanceCommitted(
+  attempt: BackgroundAttemptTrace,
+  publicationStatus: string,
+) {
+  attempt.committed = true;
+  attempt.outcome = "succeeded";
+  emitStructuredLog({
+    event: "maintenance_commit",
+    operation_id: attempt.taskId,
+    status: "succeeded",
+    mode: "background",
+    publication_status: publicationStatus,
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    occurred_at_ms: Date.now(),
+  });
+}
+
+function emitAttemptFinished(attempt: BackgroundAttemptTrace) {
+  if (attempt.committed || attempt.finishedEmitted || attempt.stoppedEmitted) return;
+  if (attempt.lostLease) {
+    emitAttemptStopped(attempt, new TaskLeaseLost());
+    return;
+  }
+  attempt.finishedEmitted = true;
+  emitAttemptClaimed(attempt);
+  emitDegradedRestored(attempt, "missing_source");
+  emitStructuredLog({
+    event: "task_attempt_settled",
+    operation_id: attempt.taskId,
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    outcome: attempt.outcome,
+    mode: "background",
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    occurred_at_ms: Date.now(),
+  });
+}
+
+function emitAttemptStopped(attempt: BackgroundAttemptTrace, error: unknown) {
+  if (attempt.committed || attempt.finishedEmitted || attempt.stoppedEmitted) return;
+  attempt.stoppedEmitted = true;
+  emitAttemptClaimed(attempt);
+  emitDegradedRestored(attempt, "missing_source");
+  emitStructuredLog({
+    event: "task_attempt_stopped",
+    operation_id: attempt.taskId,
+    attempt: attempt.attempt,
+    attempt_id: attempt.attemptId,
+    outcome:
+      error instanceof TaskLeaseLost
+        ? "lease_lost"
+        : error instanceof TaskYield
+          ? "stopped"
+          : "error",
+    mode: "background",
+    app_trace_id: attempt.appTrace?.traceId,
+    app_span_id: attempt.appTrace?.spanId,
+    occurred_at_ms: Date.now(),
+  });
 }
 
 function backgroundBudget(leaseExpiresAt: Date | null, signal?: AbortSignal): SliceBudget {
@@ -318,8 +621,9 @@ async function prepareAndCommitFactAppend(params: {
   extracted: ExtractedFact[];
   priorEmbedding?: { key: string; vectors: number[][] };
   preparedVectors?: (number[] | null)[];
+  attemptTrace: BackgroundAttemptTrace;
 }) {
-  const { runtime, port, client, task, owner, config, appendId, inputRevision, generation, extracted } = params;
+  const { runtime, port, client, task, owner, config, appendId, inputRevision, generation, extracted, attemptTrace } = params;
   const scope = { userId: task.userId, projectId: task.projectId };
   let vectors: (number[] | null)[] = params.preparedVectors ?? extracted.map(() => null);
   if (!params.preparedVectors && extracted.length && config.enable_event_embedding) {
@@ -385,18 +689,20 @@ async function prepareAndCommitFactAppend(params: {
   const failures = loaded.appends.filter((a) => a.status === "failed" || a.expired);
   if (failures.length) {
     const expired = failures.some((a) => a.expired);
-    await port.fail(
+    const retryable = !expired && failures[0].error?.retryable === true;
+    const failed = await port.fail(
       task.id,
       owner,
       {
         code: expired ? "input_required" : (failures[0].error?.code ?? "fact_flush_failed"),
-        retryable: !expired && failures[0].error?.retryable === true,
+        retryable,
         manual: true,
       },
       expired
         ? { clearExecutionState: true, known: { type: task.type, executionState: task.executionState } }
         : { known: { type: task.type, executionState: task.executionState } },
     );
+    recordFailOutcome(attemptTrace, failed);
     return;
   }
   const waiting = loaded.appends.filter((a) => !a.ready);
@@ -415,7 +721,10 @@ async function prepareAndCommitFactAppend(params: {
       task.executionState,
       preserveHandledWebhookIds(task.executionState, { backgroundTurn: nextTurn }),
     );
-    if (!saved) return;
+    if (!saved) {
+      attemptTrace.outcome = "lease_lost";
+      return;
+    }
     await submitFactTurnForOwner({
       runtime,
       port,
@@ -425,6 +734,7 @@ async function prepareAndCommitFactAppend(params: {
       turn: nextTurn,
       config,
       append: next,
+      attemptTrace,
     });
     return;
   }
@@ -442,15 +752,7 @@ async function prepareAndCommitFactAppend(params: {
       prepared: a.prepared!,
       maintenance_effort: a.maintenance_effort as never,
     })),
-    (factCount) =>
-      emitStructuredLog({
-        event: "fact_flush_committed",
-        operation_id: task.id,
-        outcome: "completed",
-        mode: "background",
-        result_fact_count: factCount,
-        occurred_at_ms: Date.now(),
-      }),
+    (factCount) => emitFactCommitted(attemptTrace, loaded.flush.input_revision, factCount),
   );
 }
 
@@ -464,8 +766,9 @@ async function submitFactTurnForOwner(params: {
   config: ModelConfig;
   append?: FactAppendRow;
   toolOutputs?: Array<{ name: string; output: unknown }>;
+  attemptTrace: BackgroundAttemptTrace;
 }) {
-  const { runtime, port, client, task, owner, config } = params;
+  const { runtime, port, client, task, owner, config, attemptTrace } = params;
   let turn = params.turn;
   const loaded = params.append
     ? null
@@ -477,12 +780,13 @@ async function submitFactTurnForOwner(params: {
   if (!append) return;
 
   if (append.expired) {
-    await port.fail(
+    const failed = await port.fail(
       task.id,
       owner,
       { code: "input_required", retryable: false },
       { known: { type: task.type, executionState: task.executionState } },
     );
+    recordFailOutcome(attemptTrace, failed);
     return;
   }
 
@@ -499,6 +803,7 @@ async function submitFactTurnForOwner(params: {
       inputRevision: append.input_revision,
       generation: append.generation,
       extracted: [],
+      attemptTrace,
     });
     return;
   }
@@ -519,10 +824,11 @@ async function submitFactTurnForOwner(params: {
       append.generation,
     );
     if (sendAllowed === "lease_lost" || sendAllowed === "suspended") {
+      attemptTrace.outcome = sendAllowed === "lease_lost" ? "lease_lost" : "stopped";
       return;
     }
     if (sendAllowed !== "ok") {
-      await port.fail(
+      const failed = await port.fail(
         task.id,
         owner,
         sendAllowed === "revision_changed"
@@ -530,6 +836,7 @@ async function submitFactTurnForOwner(params: {
           : { code: "input_required", retryable: false },
         { clearExecutionState: true, known: { type: task.type, executionState: state } },
       );
+      recordFailOutcome(attemptTrace, failed);
       return;
     }
 
@@ -568,10 +875,12 @@ async function submitFactTurnForOwner(params: {
         }),
     });
     if (outcome.kind === "sync_usage_unrecorded") {
+      attemptTrace.outcome = "manual";
       return;
     }
     if (outcome.kind === "bind_failed") {
       await persistBindFailed(port, task.id, owner, state, outcome.turn, outcome.responseId);
+      attemptTrace.outcome = "manual";
       return;
     }
     if (outcome.kind === "sync_fallback_needed") {
@@ -592,14 +901,20 @@ async function submitFactTurnForOwner(params: {
         withTurnState(state, outcome.turn),
         nextState,
       );
-      if (!saved) return;
+      if (!saved) {
+        attemptTrace.outcome = "lease_lost";
+        return;
+      }
       state = saved.executionState;
       continue;
     }
     if (outcome.kind === "sync_failed") {
       const classified = classifyFactSyncError(outcome.error);
-      await port.fail(task.id, owner, classified, { known: { type: task.type, executionState: state } });
+      const failed = await port.fail(task.id, owner, classified, { known: { type: task.type, executionState: state } });
+      recordFailOutcome(attemptTrace, failed);
+      return;
     }
+    attemptTrace.outcome = outcome.kind === "submitted" ? "awaiting_response" : "unconfirmed";
     return;
   }
 }
@@ -772,8 +1087,9 @@ async function submitMaintenanceTurnForOwner(params: {
   owner: BackgroundOwner;
   turn: BackgroundTurnState;
   prepared: Extract<NonNullable<Awaited<ReturnType<typeof prepareMaintenanceContextForBackground>>>, { kind: "ready" }>;
+  attemptTrace: BackgroundAttemptTrace;
 }) {
-  const { runtime, port, client, task, owner, prepared } = params;
+  const { runtime, port, client, task, owner, prepared, attemptTrace } = params;
   let turn = params.turn;
   let state = task.executionState;
   let activePrepared = prepared;
@@ -821,10 +1137,12 @@ async function submitMaintenanceTurnForOwner(params: {
         }),
     });
     if (outcome.kind === "sync_usage_unrecorded") {
+      attemptTrace.outcome = "manual";
       return;
     }
     if (outcome.kind === "bind_failed") {
       await persistBindFailed(port, task.id, owner, state, outcome.turn, outcome.responseId);
+      attemptTrace.outcome = "manual";
       return;
     }
     if (outcome.kind === "sync_fallback_needed") {
@@ -843,7 +1161,10 @@ async function submitMaintenanceTurnForOwner(params: {
         withTurnState(state, outcome.turn),
         nextState,
       );
-      if (!saved) return;
+      if (!saved) {
+        attemptTrace.outcome = "lease_lost";
+        return;
+      }
       state = saved.executionState;
       continue;
     }
@@ -877,14 +1198,17 @@ async function submitMaintenanceTurnForOwner(params: {
             },
           }),
         );
-        if (!saved) return;
+        if (!saved) {
+          attemptTrace.outcome = "lease_lost";
+          return;
+        }
         state = saved.executionState;
         turn = freshTurn;
         activePrepared = rebuilt;
         continue;
       }
       if (isProviderQuotaError(outcome.error)) {
-        await port.fail(
+        const failed = await port.fail(
           task.id,
           owner,
           {
@@ -894,6 +1218,7 @@ async function submitMaintenanceTurnForOwner(params: {
           },
           { known: { type: task.type, executionState: state } },
         );
+        recordFailOutcome(attemptTrace, failed);
         return;
       }
       const code =
@@ -903,13 +1228,16 @@ async function submitMaintenanceTurnForOwner(params: {
       const retryable =
         outcome.error instanceof OpenAI.APIError &&
         [400, 401, 403, 404, 422].includes(outcome.error.status ?? 0);
-      await port.fail(
+      const failed = await port.fail(
         task.id,
         owner,
         { code, retryable, manual: !retryable },
         { known: { type: task.type, executionState: state } },
       );
+      recordFailOutcome(attemptTrace, failed);
+      return;
     }
+    attemptTrace.outcome = outcome.kind === "submitted" ? "awaiting_response" : "unconfirmed";
     return;
   }
 }
@@ -921,126 +1249,145 @@ async function executePreparedOwner(
   task: BackgroundTaskSnapshot,
   owner: BackgroundOwner,
   turn: BackgroundTurnState,
+  attemptTrace: BackgroundAttemptTrace,
+  prefetchedFact?: {
+    loaded: NonNullable<Awaited<ReturnType<typeof loadFactFlushState>>>;
+    config: ModelConfig;
+    append: FactAppendRow;
+  },
 ) {
   const runtime = withUsageTag(baseRuntime, task.bizParams?.usage_tag);
   if (task.type === "fact_flush") {
-    const loaded = await loadFactFlushState(runtime.db, task.id);
-    if (loaded?.appends.some((a) => a.expired)) {
-      await port.fail(
-        task.id,
-        owner,
-        { code: "input_required", retryable: false },
-        { clearExecutionState: true, known: { type: task.type, executionState: task.executionState } },
-      );
-      return;
-    }
-    const allReady =
-      Boolean(loaded?.appends.length) &&
-      loaded!.appends.every((a) => a.ready && a.prepared && a.status === "processing");
-    if (loaded && allReady) {
-      const budget = backgroundBudget(task.leaseExpiresAt, runtime.signal);
-      await commitFactFlush(
-        runtime,
-        { userId: task.userId, projectId: task.projectId },
-        task.id,
-        owner,
-        budget,
-        loaded.appends.map((a) => ({
-          id: a.id,
-          blob_id: a.blob_id,
-          prepared: a.prepared!,
-          maintenance_effort: a.maintenance_effort as never,
-        })),
-        (factCount) =>
-          emitStructuredLog({
-            event: "fact_flush_committed",
-            operation_id: task.id,
-            outcome: "completed",
-            mode: "background",
-            result_fact_count: factCount,
-            occurred_at_ms: Date.now(),
-          }),
-      );
-      return;
-    }
-    const config = await getConfig(runtime, task.projectId);
-    const targetAppend = loaded?.appends.find((a) => a.id === turn.appendId);
-    if (targetAppend && targetAppend.reviewed?.input_revision === targetAppend.input_revision) {
-      await prepareAndCommitFactAppend({
+    const loaded = prefetchedFact?.loaded ?? (await loadFactFlushState(runtime.db, task.id));
+    await restoreFactAttemptTrace(
+      runtime,
+      task,
+      attemptTrace,
+      loaded
+        ? {
+            revision: loaded.flush.input_revision,
+            appendIds: loaded.flush.append_operation_ids,
+          }
+        : undefined,
+    );
+    return withAppTrace(attemptTrace.appTrace, async () => {
+      if (loaded?.appends.some((a) => a.expired)) {
+        const failed = await port.fail(
+          task.id,
+          owner,
+          { code: "input_required", retryable: false },
+          { clearExecutionState: true, known: { type: task.type, executionState: task.executionState } },
+        );
+        recordFailOutcome(attemptTrace, failed);
+        return;
+      }
+      const allReady =
+        Boolean(loaded?.appends.length) &&
+        loaded!.appends.every((a) => a.ready && a.prepared && a.status === "processing");
+      if (loaded && allReady) {
+        const budget = backgroundBudget(task.leaseExpiresAt, runtime.signal);
+        await commitFactFlush(
+          runtime,
+          { userId: task.userId, projectId: task.projectId },
+          task.id,
+          owner,
+          budget,
+          loaded.appends.map((a) => ({
+            id: a.id,
+            blob_id: a.blob_id,
+            prepared: a.prepared!,
+            maintenance_effort: a.maintenance_effort as never,
+          })),
+          (factCount) => emitFactCommitted(attemptTrace, loaded.flush.input_revision, factCount),
+        );
+        return;
+      }
+      const config = prefetchedFact?.config ?? (await getConfig(runtime, task.projectId));
+      const targetAppend =
+        prefetchedFact?.append ?? loaded?.appends.find((a) => a.id === turn.appendId);
+      if (targetAppend && targetAppend.reviewed?.input_revision === targetAppend.input_revision) {
+        await prepareAndCommitFactAppend({
+          runtime,
+          port,
+          client,
+          task,
+          owner,
+          config,
+          appendId: targetAppend.id,
+          inputRevision: targetAppend.input_revision,
+          generation: targetAppend.generation,
+          extracted: targetAppend.reviewed.facts,
+          priorEmbedding: targetAppend.reviewed.embedding,
+          attemptTrace,
+        });
+        return;
+      }
+      const savedOutputs = task.executionState?.factToolOutputs as
+        | Array<{ name: string; output: unknown }>
+        | undefined;
+      await submitFactTurnForOwner({
         runtime,
         port,
         client,
         task,
         owner,
+        turn,
         config,
-        appendId: targetAppend.id,
-        inputRevision: targetAppend.input_revision,
-        generation: targetAppend.generation,
-        extracted: targetAppend.reviewed.facts,
-        priorEmbedding: targetAppend.reviewed.embedding,
+        ...(targetAppend ? { append: targetAppend } : {}),
+        toolOutputs: savedOutputs,
+        attemptTrace,
       });
-      return;
-    }
-    const savedOutputs = task.executionState?.factToolOutputs as
-      | Array<{ name: string; output: unknown }>
-      | undefined;
-    await submitFactTurnForOwner({
-      runtime,
-      port,
-      client,
-      task,
-      owner,
-      turn,
-      config,
-      toolOutputs: savedOutputs,
     });
-    return;
   }
 
   const prepared = await prepareMaintenanceContextForBackground(runtime, task, owner);
-  if (!prepared || prepared.kind !== "ready") return;
-  if (prepared.agentCompleted) {
-    await prepared.context.commit(true);
-    emitStructuredLog({
-      event: "maintenance_commit",
-      operation_id: task.id,
-      status: "succeeded",
-      mode: "background",
-      publication_status: prepared.context.publicationStatus(),
-      occurred_at_ms: Date.now(),
-    });
+  if (!prepared || prepared.kind !== "ready") {
+    emitDegradedRestored(attemptTrace, prepared?.kind === "stale_checkpoint" ? "input_changed" : "missing_source");
     return;
   }
-  if (!prepared.context.claim.changes.some((c) => c.kind !== "noop")) {
-    await prepared.context.commit(false);
-    return;
-  }
-  let currentTask = task;
-  let activeTurn = turn;
-  if (!prepared.restored) {
-    if (prepared.checkpointInvalidated || activeTurn.previousResponseId) {
-      activeTurn = createInitialMaintenanceTurn({ config: prepared.context.config });
+  await restoreMaintenanceAttemptTrace(runtime, task, attemptTrace, prepared.context.claim.changes);
+  return withAppTrace(attemptTrace.appTrace, async () => {
+    if (prepared.agentCompleted) {
+      await prepared.context.commit(true);
+      emitMaintenanceCommitted(attemptTrace, prepared.context.publicationStatus());
+      return;
     }
-    const saved = await port.saveCheckpoint(task.id, owner, task.executionState, {
-      ...withTurnState(task.executionState, activeTurn),
-      maintenance: {
-        identity: prepared.identity,
-        refs: prepared.refs.snapshot(),
-        state: prepared.context.snapshot(),
-        ...(prepared.firstBatchInput ? { firstBatchInput: prepared.firstBatchInput } : {}),
-      },
+    if (!prepared.context.claim.changes.some((c) => c.kind !== "noop")) {
+      await prepared.context.commit(false);
+      emitMaintenanceCommitted(attemptTrace, prepared.context.publicationStatus());
+      return;
+    }
+    let currentTask = task;
+    let activeTurn = turn;
+    if (!prepared.restored) {
+      if (prepared.checkpointInvalidated || activeTurn.previousResponseId) {
+        activeTurn = createInitialMaintenanceTurn({ config: prepared.context.config });
+      }
+      const saved = await port.saveCheckpoint(task.id, owner, task.executionState, {
+        ...withTurnState(task.executionState, activeTurn),
+        maintenance: {
+          identity: prepared.identity,
+          refs: prepared.refs.snapshot(),
+          state: prepared.context.snapshot(),
+          ...(prepared.firstBatchInput ? { firstBatchInput: prepared.firstBatchInput } : {}),
+        },
+      });
+      if (!saved) {
+        attemptTrace.outcome = "lease_lost";
+        return;
+      }
+      currentTask = saved;
+    }
+    await submitMaintenanceTurnForOwner({
+      runtime,
+      port,
+      client,
+      task: currentTask,
+      owner,
+      turn: activeTurn,
+      prepared,
+      attemptTrace,
     });
-    if (!saved) return;
-    currentTask = saved;
-  }
-  await submitMaintenanceTurnForOwner({
-    runtime,
-    port,
-    client,
-    task: currentTask,
-    owner,
-    turn: activeTurn,
-    prepared,
   });
 }
 
@@ -1053,27 +1400,64 @@ async function handleTerminal(
     owner: BackgroundOwner;
     turn: BackgroundTurnState;
     response: OpenAI.Responses.Response;
+    attempt?: BackgroundAttemptHandle;
   },
+  trigger: BackgroundAttemptTrigger,
 ) {
-  const { task, owner, turn, response } = ctx;
+  const { task, owner, turn, response, attempt } = ctx;
   const runtime = withUsageTag(baseRuntime, task.bizParams?.usage_tag);
   const scope = { userId: task.userId, projectId: task.projectId };
+  const attemptTrace = resolveAttemptTrace(task, owner, trigger, attempt);
 
+  try {
+    await handleTerminalInner(runtime, port, client, scope, task, owner, turn, response, attemptTrace);
+    emitAttemptFinished(attemptTrace);
+  } catch (error) {
+    emitAttemptStopped(attemptTrace, error);
+    throw error;
+  }
+}
+
+async function handleTerminalInner(
+  runtime: Runtime,
+  port: BackgroundTaskPort,
+  client: OpenAI,
+  scope: { userId: string; projectId: string },
+  task: BackgroundTaskSnapshot,
+  owner: BackgroundOwner,
+  turn: BackgroundTurnState,
+  response: OpenAI.Responses.Response,
+  attemptTrace: BackgroundAttemptTrace,
+) {
   if (task.type === "fact_flush") {
     if (task.executionState?.inputExpired === true) {
+      await restoreFactAttemptTrace(runtime, task, attemptTrace);
       await cancelResponseBestEffort(client, response.id);
-      await port.fail(
+      const failed = await port.fail(
         task.id,
         owner,
         { code: "input_required", retryable: false },
         { clearExecutionState: true, known: { type: task.type, executionState: task.executionState } },
       );
+      recordFailOutcome(attemptTrace, failed);
       return;
     }
     const loaded = await loadFactFlushState(runtime.db, task.id, turn.appendId);
+    await restoreFactAttemptTrace(
+      runtime,
+      task,
+      attemptTrace,
+      loaded
+        ? {
+            revision: loaded.flush.input_revision,
+            appendIds: loaded.flush.append_operation_ids,
+          }
+        : undefined,
+    );
     const append = loaded?.appends.find((a) => a.id === turn.appendId);
     if (!loaded || !append) {
-      await port.fail(task.id, owner, { code: "fact_flush_manifest_mismatch", retryable: false }, { known: { type: task.type, executionState: task.executionState } });
+      const failed = await port.fail(task.id, owner, { code: "fact_flush_manifest_mismatch", retryable: false }, { known: { type: task.type, executionState: task.executionState } });
+      recordFailOutcome(attemptTrace, failed);
       return;
     }
     const config = await getConfig(runtime, scope.projectId);
@@ -1133,24 +1517,27 @@ async function handleTerminal(
     if (result.kind === "stale_input") {
       const hasActive = loaded.appends.some((a) => !a.expired && a.status === "processing");
       if (hasActive) {
-        await port.fail(
+        const failed = await port.fail(
           task.id,
           owner,
           { code: "input_revision_changed", retryable: true },
           { clearExecutionState: true },
         );
+        recordFailOutcome(attemptTrace, failed);
       } else {
         await port.cancel(task.id, "input_withdrawn");
+        attemptTrace.outcome = "cancelled";
       }
       return;
     }
     if (result.kind === "output_limit") {
-      await port.fail(
+      const failed = await port.fail(
         task.id,
         owner,
         { code: "fact_output_limit", retryable: true, manual: true },
         { known: { type: task.type, executionState: task.executionState } },
       );
+      recordFailOutcome(attemptTrace, failed);
       return;
     }
     if (result.kind === "failed") {
@@ -1158,22 +1545,26 @@ async function handleTerminal(
         result.code === "invalid_model_output"
           ? result.retryable && task.failureCount + 1 < maintenanceRetryPolicy.limit
           : result.retryable;
-      await port.fail(
+      const failed = await port.fail(
         task.id,
         owner,
         { code: result.code, retryable },
         { known: { type: task.type, executionState: task.executionState } },
       );
+      recordFailOutcome(attemptTrace, failed);
       return;
     }
     if (result.kind === "fallback_standard") {
       const nextState = withTurnState(task.executionState, result.nextTurn);
       const saved = await port.saveCheckpoint(task.id, owner, task.executionState, nextState);
-      if (!saved) return;
+      if (!saved) {
+        attemptTrace.outcome = "lease_lost";
+        return;
+      }
       const savedToolOutputs = task.executionState?.factToolOutputs as
         | Array<{ name: string; output: unknown }>
         | undefined;
-      await submitFactTurnForOwner({
+      await withAppTrace(attemptTrace.appTrace, () => submitFactTurnForOwner({
         runtime,
         port,
         client,
@@ -1183,7 +1574,8 @@ async function handleTerminal(
         config,
         append,
         toolOutputs: savedToolOutputs,
-      });
+        attemptTrace,
+      }));
       return;
     }
     if (result.kind === "continue") {
@@ -1209,8 +1601,11 @@ async function handleTerminal(
         factToolOutputs: result.toolOutputs,
       };
       const saved = await port.saveCheckpoint(task.id, owner, task.executionState, nextState);
-      if (!saved) return;
-      await submitFactTurnForOwner({
+      if (!saved) {
+        attemptTrace.outcome = "lease_lost";
+        return;
+      }
+      await withAppTrace(attemptTrace.appTrace, () => submitFactTurnForOwner({
         runtime,
         port,
         client,
@@ -1225,13 +1620,14 @@ async function handleTerminal(
             : append.draft,
         },
         toolOutputs: result.toolOutputs,
-      });
+        attemptTrace,
+      }));
       return;
     }
 
     // accepted -> reuse already-prepared/reviewed append before regenerating UUIDs and overwriting.
     if (append.ready && append.prepared) {
-      await prepareAndCommitFactAppend({
+      await withAppTrace(attemptTrace.appTrace, () => prepareAndCommitFactAppend({
         runtime,
         port,
         client,
@@ -1241,13 +1637,14 @@ async function handleTerminal(
         appendId: append.id,
         inputRevision: append.input_revision,
         generation: append.generation,
-        extracted: append.prepared.facts,
-        preparedVectors: append.prepared.vectors,
-      });
+        extracted: append.prepared!.facts,
+        preparedVectors: append.prepared!.vectors,
+        attemptTrace,
+      }));
       return;
     }
     if (append.reviewed?.input_revision === append.input_revision) {
-      await prepareAndCommitFactAppend({
+      await withAppTrace(attemptTrace.appTrace, () => prepareAndCommitFactAppend({
         runtime,
         port,
         client,
@@ -1257,9 +1654,10 @@ async function handleTerminal(
         appendId: append.id,
         inputRevision: append.input_revision,
         generation: append.generation,
-        extracted: append.reviewed.facts,
-        priorEmbedding: append.reviewed.embedding,
-      });
+        extracted: append.reviewed!.facts,
+        priorEmbedding: append.reviewed!.embedding,
+        attemptTrace,
+      }));
       return;
     }
     // accepted -> validate with DB evidence, persist review candidate, embed, commit!
@@ -1288,7 +1686,7 @@ async function handleTerminal(
       "fact_review_candidate",
       { facts: extracted },
     );
-    await prepareAndCommitFactAppend({
+    await withAppTrace(attemptTrace.appTrace, () => prepareAndCommitFactAppend({
       runtime,
       port,
       client,
@@ -1299,7 +1697,8 @@ async function handleTerminal(
       inputRevision: append.input_revision,
       generation: append.generation,
       extracted,
-    });
+      attemptTrace,
+    }));
     return;
   }
 
@@ -1307,8 +1706,12 @@ async function handleTerminal(
   const prepared = await prepareMaintenanceContextForBackground(runtime, task, owner, {
     requireFreshOnStaleCheckpoint: true,
   });
-  if (!prepared) return;
+  if (!prepared) {
+    emitDegradedRestored(attemptTrace, "missing_source");
+    return;
+  }
   if (prepared.kind === "stale_checkpoint") {
+    emitDegradedRestored(attemptTrace, "input_changed");
     // Preserve already-incurred usage once (deterministic eventId) before settling the conflict.
     await recordUsageOnce(
       { ...runtime, operationId: task.id },
@@ -1325,40 +1728,38 @@ async function handleTerminal(
     );
     throw new SourceError("maintenance_read_conflict", "Related memory changed", 409, true);
   }
+  await restoreMaintenanceAttemptTrace(runtime, task, attemptTrace, prepared.context.claim.changes);
   if (prepared.agentCompleted) {
-    await prepared.context.commit(true);
-    emitStructuredLog({
-      event: "maintenance_commit",
-      operation_id: task.id,
-      status: "succeeded",
-      mode: "background",
-      publication_status: prepared.context.publicationStatus(),
-      occurred_at_ms: Date.now(),
-    });
+    await withAppTrace(attemptTrace.appTrace, () => prepared.context.commit(true));
+    emitMaintenanceCommitted(attemptTrace, prepared.context.publicationStatus());
     return;
   }
-  const result = await handleMaintenanceTerminalResponse({
+  const result = await withAppTrace(attemptTrace.appTrace, () => handleMaintenanceTerminalResponse({
     runtime: { ...runtime, operationId: task.id },
     context: prepared.context,
     refs: prepared.refs,
     turn,
     response,
-  });
+  }));
 
   if (result.kind === "failed") {
-    await port.fail(
+    const failed = await port.fail(
       task.id,
       owner,
       { code: result.code, retryable: result.retryable },
       { known: { type: task.type, executionState: task.executionState } },
     );
+    recordFailOutcome(attemptTrace, failed);
     return;
   }
   if (result.kind === "fallback_standard") {
     const nextState = withTurnState(task.executionState, result.nextTurn);
     const saved = await port.saveCheckpoint(task.id, owner, task.executionState, nextState);
-    if (!saved) return;
-    await submitMaintenanceTurnForOwner({ runtime, port, client, task: saved, owner, turn: result.nextTurn, prepared });
+    if (!saved) {
+      attemptTrace.outcome = "lease_lost";
+      return;
+    }
+    await withAppTrace(attemptTrace.appTrace, () => submitMaintenanceTurnForOwner({ runtime, port, client, task: saved, owner, turn: result.nextTurn, prepared, attemptTrace }));
     return;
   }
   if (result.kind === "rebuild_chain") {
@@ -1379,8 +1780,11 @@ async function handleTerminal(
         },
       }),
     );
-    if (!saved) return;
-    await submitMaintenanceTurnForOwner({ runtime, port, client, task: saved, owner, turn: freshTurn, prepared: rebuilt });
+    if (!saved) {
+      attemptTrace.outcome = "lease_lost";
+      return;
+    }
+    await withAppTrace(attemptTrace.appTrace, () => submitMaintenanceTurnForOwner({ runtime, port, client, task: saved, owner, turn: freshTurn, prepared: rebuilt, attemptTrace }));
     return;
   }
   if (result.kind === "continue") {
@@ -1425,8 +1829,11 @@ async function handleTerminal(
         nextState,
       );
     });
-    if (!saved) return;
-    await submitMaintenanceTurnForOwner({
+    if (!saved) {
+      attemptTrace.outcome = "lease_lost";
+      return;
+    }
+    await withAppTrace(attemptTrace.appTrace, () => submitMaintenanceTurnForOwner({
       runtime,
       port,
       client,
@@ -1434,7 +1841,8 @@ async function handleTerminal(
       owner,
       turn: result.nextTurn,
       prepared: { ...prepared, firstBatchInput: undefined, toolOutputs: result.toolOutputs, restored: true },
-    });
+      attemptTrace,
+    }));
     return;
   }
 
@@ -1448,18 +1856,14 @@ async function handleTerminal(
       state: prepared.context.snapshot(),
     },
   });
-  if (!preCommit) return;
+  if (!preCommit) {
+    attemptTrace.outcome = "lease_lost";
+    return;
+  }
 
   // Completed -> publish Profiles/Events with strict Background ownership check and complete task!
-  await prepared.context.commit(false);
-  emitStructuredLog({
-    event: "maintenance_commit",
-    operation_id: task.id,
-    status: "succeeded",
-    mode: "background",
-    publication_status: prepared.context.publicationStatus(),
-    occurred_at_ms: Date.now(),
-  });
+  await withAppTrace(attemptTrace.appTrace, () => prepared.context.commit(false));
+  emitMaintenanceCommitted(attemptTrace, prepared.context.publicationStatus());
 }
 
 async function handleMissing(
@@ -1470,17 +1874,56 @@ async function handleMissing(
     task: BackgroundTaskSnapshot;
     owner: BackgroundOwner;
     turn: BackgroundTurnState;
+    attempt?: BackgroundAttemptHandle;
   },
+  trigger: BackgroundAttemptTrigger,
 ): Promise<"already_completed" | "retry_turn" | "input_expired" | "manual_review"> {
-  const { task, owner, turn } = ctx;
+  const { task, owner, turn, attempt } = ctx;
   const runtime = withUsageTag(baseRuntime, task.bizParams?.usage_tag);
+  const attemptTrace = resolveAttemptTrace(task, owner, trigger, attempt);
+  try {
+    const decision = await handleMissingInner(runtime, port, client, task, owner, turn, attemptTrace);
+    const callerWillFail = Boolean(attempt) && (decision === "manual_review" || decision === "input_expired");
+    if (!callerWillFail) {
+      if (!attemptTrace.lostLease && !attemptTrace.committed) {
+        attemptTrace.outcome = attemptTrace.outcome === "settled" ? decision : attemptTrace.outcome;
+      }
+      emitAttemptFinished(attemptTrace);
+    }
+    return decision;
+  } catch (error) {
+    emitAttemptStopped(attemptTrace, error);
+    throw error;
+  }
+}
+
+async function handleMissingInner(
+  runtime: Runtime,
+  port: BackgroundTaskPort,
+  client: OpenAI,
+  task: BackgroundTaskSnapshot,
+  owner: BackgroundOwner,
+  turn: BackgroundTurnState,
+  attemptTrace: BackgroundAttemptTrace,
+): Promise<"already_completed" | "retry_turn" | "input_expired" | "manual_review"> {
   if (task.type === "fact_flush") {
     const loaded = await loadFactFlushState(runtime.db, task.id, turn.appendId);
+    await restoreFactAttemptTrace(
+      runtime,
+      task,
+      attemptTrace,
+      loaded
+        ? {
+            revision: loaded.flush.input_revision,
+            appendIds: loaded.flush.append_operation_ids,
+          }
+        : undefined,
+    );
     const append = loaded?.appends.find((a) => a.id === turn.appendId);
     if (!loaded || !append) return "manual_review";
     if (append.ready && append.prepared) {
       const config = await getConfig(runtime, task.projectId);
-      await prepareAndCommitFactAppend({
+      await withAppTrace(attemptTrace.appTrace, () => prepareAndCommitFactAppend({
         runtime,
         port,
         client,
@@ -1490,14 +1933,15 @@ async function handleMissing(
         appendId: append.id,
         inputRevision: append.input_revision,
         generation: append.generation,
-        extracted: append.prepared.facts,
-        preparedVectors: append.prepared.vectors,
-      });
+        extracted: append.prepared!.facts,
+        preparedVectors: append.prepared!.vectors,
+        attemptTrace,
+      }));
       return "already_completed";
     }
     if (append.reviewed?.input_revision === append.input_revision) {
       const config = await getConfig(runtime, task.projectId);
-      await prepareAndCommitFactAppend({
+      await withAppTrace(attemptTrace.appTrace, () => prepareAndCommitFactAppend({
         runtime,
         port,
         client,
@@ -1507,9 +1951,10 @@ async function handleMissing(
         appendId: append.id,
         inputRevision: append.input_revision,
         generation: append.generation,
-        extracted: append.reviewed.facts,
-        priorEmbedding: append.reviewed.embedding,
-      });
+        extracted: append.reviewed!.facts,
+        priorEmbedding: append.reviewed!.embedding,
+        attemptTrace,
+      }));
       return "already_completed";
     }
     const decision = decideMissingResponseRecovery({
@@ -1522,12 +1967,13 @@ async function handleMissing(
       safeToReplay: true,
     });
     if (decision === "retry_turn") {
-      await port.fail(
+      const failed = await port.fail(
         task.id,
         owner,
         { code: "background_response_expired", retryable: true },
         { clearExecutionState: true },
       );
+      recordFailOutcome(attemptTrace, failed);
       return "retry_turn";
     }
     return decision;
@@ -1537,19 +1983,14 @@ async function handleMissing(
   if (savedMaint?.phase === "agent_completed") {
     const prepared = await prepareMaintenanceContextForBackground(runtime, task, owner);
     if (prepared?.kind === "ready" && prepared.agentCompleted) {
-      await prepared.context.commit(true);
-      emitStructuredLog({
-        event: "maintenance_commit",
-        operation_id: task.id,
-        status: "succeeded",
-        mode: "background",
-        publication_status: prepared.context.publicationStatus(),
-        occurred_at_ms: Date.now(),
-      });
+      await restoreMaintenanceAttemptTrace(runtime, task, attemptTrace, prepared.context.claim.changes);
+      await withAppTrace(attemptTrace.appTrace, () => prepared.context.commit(true));
+      emitMaintenanceCommitted(attemptTrace, prepared.context.publicationStatus());
       return "already_completed";
     }
   }
 
+  emitDegradedRestored(attemptTrace, "missing_source");
   return decideMissingResponseRecovery({
     alreadyPersisted: false,
     policyRetryable: true,
@@ -1589,6 +2030,13 @@ export async function startBackgroundTask(runtime: Runtime, taskId: string): Pro
 
   let initialTurn: BackgroundTurnState;
   let resumeReviewedFact: FactAppendRow | null = null;
+  let prefetchedFact:
+    | {
+        loaded: NonNullable<Awaited<ReturnType<typeof loadFactFlushState>>>;
+        config: ModelConfig;
+        append: FactAppendRow;
+      }
+    | undefined;
   if (task.type === "fact_flush") {
     const loaded = await loadFactFlushState(runtime.db, taskId);
     const hasExpired = Boolean(loaded?.appends.some((a) => a.expired));
@@ -1610,37 +2058,41 @@ export async function startBackgroundTask(runtime: Runtime, taskId: string): Pro
         });
         const claimed = await port.claimStart(taskId, DEFAULT_START_LEASE_MS, placeholder);
         if (claimed) {
-          if (allReady) {
-            const budget = backgroundBudget(claimed.task.leaseExpiresAt, runtime.signal);
-            await commitFactFlush(
-              runtime,
-              { userId: claimed.task.userId, projectId: claimed.task.projectId },
-              taskId,
-              claimed.owner,
-              budget,
-              loaded.appends.map((a) => ({
-                id: a.id,
-                blob_id: a.blob_id,
-                prepared: a.prepared!,
-                maintenance_effort: a.maintenance_effort as never,
-              })),
-              (factCount) =>
-                emitStructuredLog({
-                  event: "fact_flush_committed",
-                  operation_id: taskId,
-                  outcome: "completed",
-                  mode: "background",
-                  result_fact_count: factCount,
-                  occurred_at_ms: Date.now(),
-                }),
-            );
-          } else {
-            await port.fail(
-              taskId,
-              claimed.owner,
-              { code: "input_required", retryable: false },
-              { clearExecutionState: true },
-            );
+          const attemptTrace = createAttemptTrace(claimed.task, claimed.owner, "start");
+          try {
+            await restoreFactAttemptTrace(runtime, claimed.task, attemptTrace, {
+              revision: loaded.flush.input_revision,
+              appendIds: loaded.flush.append_operation_ids,
+            });
+            if (allReady) {
+              const budget = backgroundBudget(claimed.task.leaseExpiresAt, runtime.signal);
+              await withAppTrace(attemptTrace.appTrace, () => commitFactFlush(
+                runtime,
+                { userId: claimed.task.userId, projectId: claimed.task.projectId },
+                taskId,
+                claimed.owner,
+                budget,
+                loaded.appends.map((a) => ({
+                  id: a.id,
+                  blob_id: a.blob_id,
+                  prepared: a.prepared!,
+                  maintenance_effort: a.maintenance_effort as never,
+                })),
+                (factCount) => emitFactCommitted(attemptTrace, loaded.flush.input_revision, factCount),
+              ));
+            } else {
+              const failed = await port.fail(
+                taskId,
+                claimed.owner,
+                { code: "input_required", retryable: false },
+                { clearExecutionState: true },
+              );
+              recordFailOutcome(attemptTrace, failed);
+            }
+            emitAttemptFinished(attemptTrace);
+          } catch (error) {
+            emitAttemptStopped(attemptTrace, error);
+            throw error;
           }
         }
       }
@@ -1650,6 +2102,7 @@ export async function startBackgroundTask(runtime: Runtime, taskId: string): Pro
       resumeReviewedFact = firstPending;
     }
     const config = await getConfig(runtime, task.projectId);
+    prefetchedFact = { loaded, config, append: firstPending };
     const savedTurn = extractTurnState(task.executionState);
     initialTurn =
       savedTurn?.phase === "prepared" &&
@@ -1676,26 +2129,51 @@ export async function startBackgroundTask(runtime: Runtime, taskId: string): Pro
   if (!started) return;
   const taskRuntime = withUsageTag(runtime, started.task.bizParams?.usage_tag);
   const client = provider(taskRuntime);
+  const attemptTrace = createAttemptTrace(started.task, started.owner, "start");
   try {
     if (resumeReviewedFact?.reviewed) {
-      const config = await getConfig(taskRuntime, task.projectId);
-      await prepareAndCommitFactAppend({
+      await restoreFactAttemptTrace(
+        taskRuntime,
+        started.task,
+        attemptTrace,
+        prefetchedFact
+          ? {
+              revision: prefetchedFact.loaded.flush.input_revision,
+              appendIds: prefetchedFact.loaded.flush.append_operation_ids,
+            }
+          : undefined,
+      );
+      const config = prefetchedFact?.config ?? (await getConfig(taskRuntime, task.projectId));
+      await withAppTrace(attemptTrace.appTrace, () => prepareAndCommitFactAppend({
         runtime: taskRuntime,
         port,
         client,
         task: started.task,
         owner: started.owner,
         config,
-        appendId: resumeReviewedFact.id,
-        inputRevision: resumeReviewedFact.input_revision,
-        generation: resumeReviewedFact.generation,
-        extracted: resumeReviewedFact.reviewed.facts,
-        priorEmbedding: resumeReviewedFact.reviewed.embedding,
-      });
+        appendId: resumeReviewedFact!.id,
+        inputRevision: resumeReviewedFact!.input_revision,
+        generation: resumeReviewedFact!.generation,
+        extracted: resumeReviewedFact!.reviewed!.facts,
+        priorEmbedding: resumeReviewedFact!.reviewed!.embedding,
+        attemptTrace,
+      }));
+      emitAttemptFinished(attemptTrace);
       return;
     }
-    await executePreparedOwner(taskRuntime, port, client, started.task, started.owner, initialTurn);
+    await executePreparedOwner(
+      taskRuntime,
+      port,
+      client,
+      started.task,
+      started.owner,
+      initialTurn,
+      attemptTrace,
+      prefetchedFact,
+    );
+    emitAttemptFinished(attemptTrace);
   } catch (error) {
+    emitAttemptStopped(attemptTrace, error);
     if (error instanceof TaskYield || error instanceof TaskLeaseLost) return;
     const latest = await port.readTask(taskId).catch(() => null);
     if (
@@ -1788,8 +2266,10 @@ export async function handleDefaultBackgroundWebhook(
       }
     },
     classifyTerminalError: classifyBackgroundTerminalError,
-    onTerminalResponse: (ctx) => handleTerminal(runtime, port, client, ctx),
-    onMissingResponse: (ctx) => handleMissing(runtime, port, client, ctx),
+    onClaimed: registerClaimedAttempt,
+    onBindHandoff: emitBindHandoffAttempt,
+    onTerminalResponse: (ctx) => handleTerminal(runtime, port, client, ctx, "response_callback"),
+    onMissingResponse: (ctx) => handleMissing(runtime, port, client, ctx, "response_callback"),
   });
   return { status: 200, body: { accepted: true, outcome: result.outcome } };
 }
@@ -2006,12 +2486,20 @@ export async function reconcileBackgroundTasks(runtime: Runtime, limit = 50): Pr
           continue;
         }
         if (!liveTenant.projectActive) continue;
+        const beforeBindAttempts = task.runAttempts;
         const bound = await port.bindPendingResponse?.(
           task.id,
           pendingResp,
           new Date(),
         );
         if (!bound) continue;
+        if (bound.runAttempts !== beforeBindAttempts) {
+          emitBindHandoffAttempt({
+            task: bound,
+            owner: { leaseId: pendingResp, runAttempt: bound.runAttempts },
+            trigger: "reclaim",
+          });
+        }
         task = bound;
       }
 
@@ -2025,9 +2513,19 @@ export async function reconcileBackgroundTasks(runtime: Runtime, limit = 50): Pr
         expectedTenant: liveTenant,
         refreshTenant: () => readLiveTenant(row.id),
         classifyTerminalError: classifyBackgroundTerminalError,
-        onPreparedOwner: (ctx) => executePreparedOwner(runtime, port, client, ctx.task, ctx.owner, ctx.turn),
-        onTerminalResponse: (ctx) => handleTerminal(runtime, port, client, ctx),
-        onMissingResponse: (ctx) => handleMissing(runtime, port, client, ctx),
+        onClaimed: registerClaimedAttempt,
+        onPreparedOwner: async (ctx) => {
+          const attemptTrace = resolveAttemptTrace(ctx.task, ctx.owner, "reclaim", ctx.attempt);
+          try {
+            await executePreparedOwner(runtime, port, client, ctx.task, ctx.owner, ctx.turn, attemptTrace);
+            emitAttemptFinished(attemptTrace);
+          } catch (error) {
+            emitAttemptStopped(attemptTrace, error);
+            throw error;
+          }
+        },
+        onTerminalResponse: (ctx) => handleTerminal(runtime, port, client, ctx, "reclaim"),
+        onMissingResponse: (ctx) => handleMissing(runtime, port, client, ctx, "reclaim"),
       });
     } catch (error) {
       if (error instanceof TaskYield || error instanceof TaskLeaseLost) continue;

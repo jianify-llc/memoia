@@ -7,7 +7,7 @@ import { MemoiaClient } from "../../../sdks/typescript/src/index";
 import { pythonHash } from "../src/canonical";
 import { createCloudflareRuntime } from "../src/cloudflare-runtime";
 import { runFactAgent } from "../src/fact-agent";
-import { commitFactFlush, deleteMessages, forgetUser, getHistory, prepareFactAppend, purgeExpiredInputs } from "../src/facts";
+import { commitFactFlush, deleteMessages, forgetUser, getHistory, purgeExpiredInputs } from "../src/facts";
 import { createApp } from "../src/http";
 import { consume, MaintenanceContext, pollMaintenance, reconcile } from "../src/maintenance";
 import { runMaintenance } from "../src/maintenance-agent";
@@ -30,7 +30,9 @@ const joint = { ...survivor, id: crypto.randomUUID(), support_groups: [["A", "B"
 const oldFlush = crypto.randomUUID(), page = crypto.randomUUID(), fixed = crypto.randomUUID();
 const appendId = crypto.randomUUID();
 const independent = { id: crypto.randomUUID(), revision: "1", content: "Independent memory" };
-const message = { user_id: scope.userId, project_id: scope.projectId, operation_id: page, kind: "flush" as const };
+const oldOwner = { leaseId: "old", runAttempt: 1 };
+const activeOwner = { leaseId: "active", runAttempt: 1 };
+const revokedOwner = { leaseId: "revoked", runAttempt: 1 };
 const withdrawn = { code: "input_withdrawn", retryable: false };
 
 // Replace both I/O boundaries before invoking the SDK, HTTP handlers or task consumers.
@@ -64,7 +66,21 @@ function harness(t: TestContext, facts = [survivor, unchanged, joint]) {
     if (sql.startsWith("UPDATE memoia.user_profiles") || sql.startsWith("UPDATE memoia.user_events")) return rows();
     if (sql.startsWith("UPDATE memoia.memory_blobs b SET fact_changes")) return rows({ flush_operation_id: fixed });
     if (sql.includes("RETURNING id") && sql.includes("'{legacy_changes}'")) return rows({ id: page });
-    if (sql.startsWith("UPDATE memoia.queue_tasks SET execution_state=NULL")) return rows({ id: page, lease_id: "revoked" });
+    if (sql.includes("SELECT lease_id FROM memoia.queue_tasks")) return rows();
+    if (sql.includes("UPDATE memoia.queue_tasks") && sql.includes("RETURNING id,lease_id"))
+      return rows({ id: page, lease_id: "revoked", status: "model_running", unconfirmed_submit: false });
+    if (sql.includes("AS has_work")) return rows({ has_work: false });
+    if (sql.includes("UPDATE memoia.queue_tasks") && sql.includes("execution_mode='background'")) return rows();
+    if (sql.startsWith("WITH legato_locked AS MATERIALIZED") || sql.includes("FROM memoia.queue_tasks t"))
+      return state.oldLease ? rows({ id: args[0], request_key: String(args[0]), business_key: String(args[0]),
+        execution_mode: "background", type: "maintenance_flush", user_id: scope.userId, operation_id: null,
+        biz_params: { project_id: scope.projectId }, status: "running", run_attempts: Number(args[2] ?? 1),
+        execution_ms: 0, first_started_at: new Date(), started_at: new Date(), finished_at: null,
+        created_at: new Date(), updated_at: new Date(), lease_id: String(args[1] ?? "old"),
+        lease_expires_at: new Date(Date.now() + 180_000), next_run_at: new Date(), expires_at: null,
+        execution_state: null, result: null, result_code: null, fail_reasons: [], last_failed_run_attempt: null,
+        last_failed_at: null, attention_entered_at: null, dispatch_attempts: 0, dispatch_failures: 0,
+        next_dispatch_at: null, last_dispatch_attempt_at: null }) : rows();
     if (sql.startsWith("SELECT id,profiles,added,removed")) return rows({
       id: "history", profiles: [{ content: "unknown" }, { fact_ids: [facts[0]?.id], _impact_fact_ids: [facts[0]?.id] }], added: [], removed: [],
     });
@@ -81,6 +97,8 @@ function harness(t: TestContext, facts = [survivor, unchanged, joint]) {
     if (sql.startsWith("SELECT o.id,o.request->'blob_ids'")) return rows({ id: args[2], blob_ids: ["blob"], version: "1" });
     if (sql.startsWith("SELECT fact_changes,fact_completed_at")) return rows({ fact_changes: state.changes });
     if (sql.startsWith("SELECT 1 FROM memoia.queue_tasks")) return state.oldLease ? rows({}) : rows();
+    if (sql.startsWith("SELECT t.id, t.status,") || sql.startsWith("SELECT id, status,")) return rows();
+    if (sql.startsWith("SELECT user_id,project_id")) return rows();
     if (sql.startsWith("SELECT 1 FROM memoia.memory_sources")) return rows({});
     if (sql.startsWith("SELECT id,blob_id,content,subject") || sql.startsWith("SELECT id,revision AS version"))
       return args[2].includes(independent.id) ? rows({ ...independent, version: "1" }) : rows();
@@ -121,9 +139,8 @@ function harness(t: TestContext, facts = [survivor, unchanged, joint]) {
     fetch: async (url, init) => app.request(String(url), init, runtime.env) });
   const revoke = async () => { state.oldLease = false; return {}; };
   const cancel = t.mock.method(maintenanceTasks, "cancelInTx", revoke);
-  const release = t.mock.method(maintenanceTasks, "yieldInTx", revoke);
   const find = (part: string) => statements.filter((s) => s.sql.includes(part));
-  return { runtime, api, state, sent, wakeups, find, statements, cancel, release };
+  return { runtime, api, state, sent, wakeups, find, statements, cancel };
 }
 
 test("SDK → HTTP withdrawal keeps independent evidence, clears stale vectors and prunes only proven links", async (t) => {
@@ -153,16 +170,16 @@ test("SDK → HTTP withdrawal keeps independent evidence, clears stale vectors a
   assert.ok(h.statements.filter((s) => !s.sql.startsWith("SELECT")).every((s) => s.inTx));
   assert.equal(h.find("SET fact_completed_at=CASE").length, 0);
   assert.equal(h.find("SET fact_changes=").length, 1);
-  assert.deepEqual(h.find("SET execution_state=NULL")[0].args.slice(3), [[fixed, page], ["p"], ["e"]]);
-  assert.deepEqual(h.release.mock.calls[0].arguments.slice(1), [page, "revoked", null]);
+  assert.deepEqual(h.find("UPDATE memoia.queue_tasks")[0].args.slice(3), [[fixed, page], ["p"], ["e"]]);
+  assert.deepEqual(h.cancel.mock.calls[0].arguments.slice(1), [page, "input_withdrawn"]);
   for (const input of [local, deletion, { ...deletion, allow_model_calls: true }])
     assert.deepEqual(await h.api.deleteMessages(scope.userId, source, input), receipt);
   await assert.rejects(deleteMessages(h.runtime, scope, source, { ...local, message_ids: ["B"] }), { code: "idempotency_conflict" });
   assert.equal(h.find("INSERT INTO memoia.memory_operations AS old").length, 1);
   await consume(h.runtime, { kind: "user", user_id: scope.userId, project_id: scope.projectId });
   await reconcile(h.runtime);
-  assert.deepEqual(await pollMaintenance(h.runtime), []);
-  assert.equal(h.find("WITH expired AS").length, 2);
+  await pollMaintenance(h.runtime);
+  assert.equal(h.find("SELECT user_id,project_id").length, 2);
   assert.deepEqual(h.wakeups, []);
   assert.equal(h.sent.mock.callCount(), 0);
 });
@@ -233,7 +250,7 @@ test("profiles, events and history supported by B survive when A was in the same
     assert.ok(history[field].some((entry) => entry.id === "unknown"));
     assert.ok(!history[field].some((entry) => entry.id === "direct"));
   }
-  const invalidated = h.find("SET execution_state=NULL")[0].args;
+  const invalidated = h.find("UPDATE memoia.queue_tasks")[0].args;
   assert.ok(invalidated[4].includes("kept") && invalidated[5].includes("kept"));
   assert.equal(h.sent.mock.callCount(), 0);
   assert.deepEqual(h.wakeups, []);
@@ -283,8 +300,6 @@ test("unsealed B stays staged; a sealed withdrawal releases survivors and perman
   assert.deepEqual(replay.error, withdrawn);
   assert.deepEqual(await h.api.getOperation(scope.userId, oldFlush), replay);
   assert.equal(recover.mock.callCount(), 0);
-  t.mock.method(maintenanceTasks, "claimInTx", async () => null);
-  await consume(h.runtime, { ...message, kind: "fact_flush", operation_id: oldFlush });
   assert.deepEqual(h.wakeups, []);
   assert.equal(h.sent.mock.callCount(), 0);
 });
@@ -445,40 +460,9 @@ for (const phase of ["trimmed", "partly assigned", "occupied", "mixed owners", "
   });
 }
 
-test("a queued page reads the trimmed manifest after claim, without suppressing an independent Fact", async (t) => {
-  const h = harness(t);
-  await deleteMessages(h.runtime, scope, source, local);
-  const claim = t.mock.method(maintenanceTasks, "claimInTx", async () => ({
-    leaseId: "fresh", startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000),
-    executionState: { parentId: "old", input: ["private"] },
-  }));
-  t.mock.method(maintenanceTasks, "saveCheckpointInTx", async () => ({ executionState: null }));
-  const complete = t.mock.method(maintenanceTasks, "completeInTx", async () => ({}));
-  await consume(h.runtime, message);
-  assert.equal(claim.mock.callCount(), 1);
-  assert.equal(complete.mock.callCount(), 1);
-  assert.match(h.find("SELECT fact_changes,fact_completed_at")[0].sql, /legacy_changes/);
-  assert.equal(h.sent.mock.callCount(), 0);
-  h.state.oldLease = true;
-  h.state.changes = [{ kind: "added", fact_id: independent.id, version: 1 }];
-  h.sent.mock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
-    assert.match(String(init?.body), /Independent memory/);
-    assert.doesNotMatch(String(init?.body), /Survivor|private/);
-    return Response.json({
-      id: "resp_ok", object: "response", created_at: 1, status: "completed", model: "gpt-6-luna",
-      output: [{ type: "message", id: "msg", role: "assistant", status: "completed",
-        content: [{ type: "output_text", text: "Done", annotations: [] }] }],
-      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-    });
-  });
-  await consume(h.runtime, { ...message, operation_id: fixed });
-  assert.equal(h.sent.mock.callCount(), 1);
-  assert.equal(complete.mock.callCount(), 2);
-});
-
 test("a revoked worker cannot start another extraction, maintenance or embedding attempt or commit old Facts", async (t) => {
   const h = harness(t);
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
   const budget = new SliceBudget(Date.now(), undefined);
   await assert.rejects(runFactAgent(runtime, scope, [{ message_id: "A", occurred_at: recorded, role: "user", content: "private" }],
     budget, null, async () => {}), TaskLeaseLost);
@@ -488,7 +472,7 @@ test("a revoked worker cannot start another extraction, maintenance or embedding
   for (const provider of ["openai", "jina", "ollama"] as const)
     await assert.rejects(embeddings(runtime, scope.projectId, ["private"], "document", scope.userId,
       { ...await getConfig(runtime, scope.projectId), embedding_provider: provider }), TaskLeaseLost);
-  await assert.rejects(commitFactFlush(runtime, scope, oldFlush, "old", budget, [{
+  await assert.rejects(commitFactFlush(runtime, scope, oldFlush, oldOwner, budget, [{
     id: "a", blob_id: "blob", maintenance_effort: null, prepared: { input_revision: "0", facts: [], vectors: [] },
   }]), TaskYield);
   assert.equal(h.state.rejected, true);
@@ -502,184 +486,11 @@ test("an independent tool read overlapping withdrawal is checked before it can b
   const context = new MaintenanceContext(h.runtime, { ...scope, id: page, owner: "active",
     initialVersion: "1", blobIds: [], changes: [] }, () => {});
   context.reads.facts.set(joint.id, "1");
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(page, "active", (tx) => context.checkModelInput(tx)) };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(page, activeOwner, (tx) => context.checkModelInput(tx)) };
   assert.ok(await h.runtime.db.transaction((tx) => context.checkModelInput(tx)));
   h.state.version++;
-  await assert.rejects(embeddings(runtime, scope.projectId, ["private"], "document", scope.userId), TaskLeaseLost);
-  assert.equal(h.release.mock.callCount(), 1);
+  assert.equal(await h.runtime.db.transaction((tx) => runtime.startModelRequest!(tx)), false);
   assert.equal(h.sent.mock.callCount(), 0);
-});
-
-test("a newly read Fact deleted before checkpoint cannot be persisted by an independent page", async (t) => {
-  const h = harness(t, [joint]);
-  const otherPage = crypto.randomUUID();
-  h.state.oldLease = true;
-  h.state.changes = [{ kind: "added", fact_id: independent.id, version: 1 }];
-  const selected = pause(), deliver = pause();
-  const query = h.runtime.db.query;
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    if (sql.startsWith("UPDATE memoia.queue_tasks SET execution_state=NULL")) return { rows: [], rowCount: 0 };
-    if (sql.startsWith("SELECT id,blob_id,content,subject") && sql.includes("ILIKE")) {
-      selected.resume();
-      await deliver.waiting;
-      return { rows: [{ ...joint, content: "withdrawn secret", revision: "1" }], rowCount: 1 };
-    }
-    return query(sql, args);
-  });
-  let stored: unknown = null;
-  t.mock.method(maintenanceTasks, "claimInTx", async () => {
-    h.state.oldLease = true;
-    return { leaseId: "active", startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000), executionState: stored } as never;
-  });
-  h.release.mock.mockImplementation(async () => { h.state.oldLease = false; stored = null; return {}; });
-  const persisted: any[] = [];
-  t.mock.method(maintenanceTasks, "saveCheckpointInTx", async (...args: Parameters<typeof maintenanceTasks.saveCheckpointInTx>) => {
-    const value = args[4];
-    persisted.push(value);
-    stored = value;
-    return { executionState: value } as never;
-  });
-  let calls = 0;
-  h.sent.mock.mockImplementation(async () => ++calls === 1 ? Response.json({
-      id: "resp_read", status: "completed", model: "gpt-6-luna",
-      output: [{ id: "fc_read", call_id: "call_read", type: "function_call", status: "completed",
-        name: "read_memory", arguments: JSON.stringify({ collection: "facts", ids: null, cursor: null, query: "withdrawn", limit: 10 }) }],
-    }) : Response.json({ error: { code: "insufficient_quota" } }, { status: 429 }));
-  const running = consume(h.runtime, { ...message, operation_id: otherPage });
-  await selected.waiting;
-  await deleteMessages(h.runtime, scope, source, local);
-  assert.equal(h.state.oldLease, true);
-  deliver.resume();
-  await running;
-  assert.equal(h.sent.mock.callCount(), 1);
-  assert.equal(persisted.filter((value) => JSON.stringify(value).includes("withdrawn secret")).length, 0);
-  assert.equal(stored, null);
-  await consume(h.runtime, { ...message, operation_id: otherPage });
-  assert.equal(h.sent.mock.callCount(), 2);
-  const recoveredBody = String(h.sent.mock.calls[1].arguments[1]?.body);
-  assert.ok(recoveredBody.includes("Independent memory"));
-  assert.ok(!recoveredBody.includes("withdrawn secret"));
-});
-
-function checkpointInterleaving(t: TestContext, independentRead = false) {
-  const h = harness(t, [joint]);
-  const otherPage = crypto.randomUUID();
-  h.state.oldLease = true;
-  h.state.changes = [{ kind: "added", fact_id: independent.id, version: 1 }];
-  let saved: any = null, readVictim = false;
-  const savedRunning = pause(), providerWaiting = pause(), providerReply = pause();
-  const query = h.runtime.db.query;
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    if (sql.startsWith("UPDATE memoia.queue_tasks SET execution_state=NULL")) {
-      if (!JSON.stringify(saved).includes(joint.id)) return { rows: [], rowCount: 0 };
-      saved = null;
-      return { rows: [{ id: otherPage, lease_id: "active" }], rowCount: 1 };
-    }
-    if (sql.startsWith("SELECT id,blob_id,content,subject") && sql.includes("ILIKE")) {
-      readVictim = true;
-      return { rows: [independentRead ? independent : { ...joint, content: "withdrawn secret", revision: "1" }], rowCount: 1 };
-    }
-    return query(sql, args);
-  });
-  t.mock.method(maintenanceTasks, "claimInTx", async () => ({
-    leaseId: "active", startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000), executionState: null,
-  }));
-  t.mock.method(maintenanceTasks, "saveCheckpointInTx", async (...args: Parameters<typeof maintenanceTasks.saveCheckpointInTx>) => {
-    saved = args[4];
-    if ((saved as any)?.phase === "agent_running") savedRunning.resume();
-    return { executionState: saved } as never;
-  });
-  let calls = 0;
-  h.sent.mock.mockImplementation(async () => {
-    if (++calls === 1) return Response.json({
-      id: "resp_read", status: "completed", model: "gpt-6-luna",
-      output: [{ id: "fc_read", call_id: "call_read", type: "function_call", status: "completed",
-        name: "read_memory", arguments: JSON.stringify({ collection: "facts", ids: null, cursor: null, query: "withdrawn", limit: 10 }) }],
-    });
-    providerWaiting.resume();
-    await providerReply.waiting;
-    return Response.json({ error: { message: "unavailable" } }, { status: 503 });
-  });
-  return { ...h, otherPage, savedRunning, providerWaiting, providerReply,
-    getSaved: () => saved, hasReadVictim: () => readVictim,
-    run: () => consume(h.runtime, { ...message, operation_id: otherPage }) };
-}
-
-test("an unrelated deletion preserves the independent read and checkpoint", async (t) => {
-  const h = checkpointInterleaving(t, true);
-  const selected = pause(), deliver = pause();
-  const query = h.runtime.db.query;
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    const result = await query(sql, args);
-    if (sql.startsWith("SELECT id,blob_id,content,subject") && sql.includes("ILIKE")) {
-      selected.resume();
-      await deliver.waiting;
-    }
-    return result;
-  });
-  const running = h.run();
-  await selected.waiting;
-  await deleteMessages(h.runtime, scope, source, local);
-  deliver.resume();
-  await h.savedRunning.waiting;
-  assert.match(JSON.stringify(h.getSaved()), /Independent memory/);
-  assert.equal(h.state.oldLease, true);
-  h.providerReply.resume();
-  await running;
-});
-
-test("deletion clears a checkpoint that committed before it", async (t) => {
-  const h = checkpointInterleaving(t);
-  const running = h.run();
-  await h.savedRunning.waiting;
-  assert.match(JSON.stringify(h.getSaved()), /withdrawn secret/);
-  await h.providerWaiting.waiting;
-  await deleteMessages(h.runtime, scope, source, local);
-  assert.equal(h.getSaved(), null);
-  assert.equal(h.state.oldLease, false);
-  h.providerReply.resume();
-  await running;
-  assert.equal(h.sent.mock.callCount(), 2);
-});
-
-test("deletion waits for a checkpoint holding the user version and then clears it", async (t) => {
-  const h = checkpointInterleaving(t);
-  const locked = pause(), allowCheckpoint = pause(), deleteWaiting = pause(), unlock = pause();
-  const original = h.runtime.db.transaction.bind(h.runtime.db);
-  let lockHeld = false, paused = false;
-  t.mock.method(h.runtime.db, "transaction", async (work: Parameters<typeof original>[0]) => {
-    let owner = false;
-    try {
-      return await original((tx) => work({ ...tx, query: async (sql: string, args?: unknown[]) => {
-        if (!paused && h.hasReadVictim() && sql.startsWith("SELECT version FROM memoia.memory_user_states") && sql.endsWith("FOR SHARE")) {
-          paused = true;
-          lockHeld = owner = true;
-          const result = await tx.query(sql, args);
-          locked.resume();
-          await allowCheckpoint.waiting;
-          return result;
-        }
-        if (lockHeld && sql.startsWith("INSERT INTO memoia.memory_user_states AS old")) {
-          deleteWaiting.resume();
-          await unlock.waiting;
-        }
-        return tx.query(sql, args);
-      } } as typeof tx));
-    } finally {
-      if (owner) { lockHeld = false; unlock.resume(); }
-    }
-  });
-  const running = h.run();
-  await locked.waiting;
-  const deleting = deleteMessages(h.runtime, scope, source, local);
-  await deleteWaiting.waiting;
-  assert.equal((h.getSaved() as any)?.phase, "new");
-  allowCheckpoint.resume();
-  await deleting;
-  assert.equal(h.getSaved(), null);
-  assert.equal(h.state.oldLease, false);
-  h.providerReply.resume();
-  await running;
 });
 
 test("a legacy maintenance read uses version zero before checking the lease", async (t) => {
@@ -688,34 +499,14 @@ test("a legacy maintenance read uses version zero before checking the lease", as
   h.state.oldLease = true;
   const context = new MaintenanceContext(h.runtime, { ...scope, id: fixed, owner: "active",
     initialVersion: "0", blobIds: [], changes: [] }, () => {});
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(fixed, "active", (tx) => context.checkModelInput(tx)) };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(fixed, activeOwner, (tx) => context.checkModelInput(tx)) };
   h.sent.mock.mockImplementation(async () => Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] }));
   await embeddings(runtime, scope.projectId, ["independent"], "document", scope.userId);
   const [version] = h.find("SELECT version FROM memoia.memory_user_states");
-  const [lease] = h.find("SELECT 1 FROM memoia.queue_tasks WHERE id=");
+  const [lease] = h.find("WITH legato_locked AS MATERIALIZED");
   assert.ok(version.inTx && lease.inTx && h.statements.indexOf(version) < h.statements.indexOf(lease));
   assert.equal(h.state.version, -1);
   assert.equal(h.sent.mock.callCount(), 1);
-});
-
-test("a legacy checkpoint initializes the missing user version inside its write transaction", async (t) => {
-  const h = harness(t, []);
-  h.state.version = -1;
-  t.mock.method(maintenanceTasks, "claimInTx", async () => ({
-    leaseId: "active", startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000), executionState: null,
-  }));
-  const saved = t.mock.method(maintenanceTasks, "saveCheckpointInTx", async (...args: Parameters<typeof maintenanceTasks.saveCheckpointInTx>) => {
-    assert.notEqual(args[0], h.runtime.db);
-    return { executionState: args[4] } as never;
-  });
-  t.mock.method(maintenanceTasks, "completeInTx", async () => ({}));
-  await consume(h.runtime, { ...message, operation_id: crypto.randomUUID() });
-  const [init] = h.find("INSERT INTO memoia.memory_user_states AS state");
-  assert.ok(init?.inTx);
-  assert.match(init.sql, /ON CONFLICT/);
-  assert.equal(h.state.version, 0);
-  assert.equal(saved.mock.callCount(), 1);
-  assert.equal(h.sent.mock.callCount(), 0);
 });
 
 test("a staged removal cannot excuse a withdrawn profile at dispatch", async (t) => {
@@ -727,15 +518,14 @@ test("a staged removal cannot excuse a withdrawn profile at dispatch", async (t)
   await deleteMessages(h.runtime, scope, source, local);
   // Another batch read the profile before saving a checkpoint, so its lease survived.
   h.state.oldLease = true;
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(fixed, "active", (tx) => context.checkModelInput(tx)) };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(fixed, activeOwner, (tx) => context.checkModelInput(tx)) };
   await assert.rejects(embeddings(runtime, scope.projectId, ["private"], "document", scope.userId), TaskLeaseLost);
-  assert.deepEqual(h.release.mock.calls.at(-1)!.arguments.slice(1), [fixed, "active", null]);
   assert.equal(h.sent.mock.callCount(), 0);
 });
 
 test("a withdrawal during a provider failure stops the next tier and the next vector batch", async (t) => {
   const h = harness(t);
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
   h.state.oldLease = true;
   const context = new MaintenanceContext(runtime, { ...scope, id: page, owner: "old", blobIds: [], changes: [] }, () => {});
   await context.prepare();
@@ -765,7 +555,7 @@ for (const kind of ["fact", "maintenance"] as const) {
       const budget = new SliceBudget(Date.now(), controller.signal);
       const selected = pause(), deliver = pause(), sent = pause();
       let checks = 0, calls = 0;
-      const leased = startLeasedRequest(oldFlush, "old");
+      const leased = startLeasedRequest(oldFlush, oldOwner);
       h.runtime.startModelRequest = async (tx) => {
         checks++;
         if ((phase === "before send" && checks === 1) || (phase === "fallback before send" && checks === 2)) {
@@ -810,7 +600,7 @@ for (const kind of ["fact", "maintenance"] as const) {
       assert.equal(observed.at(-1)?.outcome, "aborted");
       // A fresh lease can process surviving input without inheriting the old attempt's sent state.
       h.state.oldLease = true;
-      h.runtime.startModelRequest = startLeasedRequest(oldFlush, "fresh");
+      h.runtime.startModelRequest = startLeasedRequest(oldFlush, { leaseId: "fresh", runAttempt: 1 });
       const fresh = new SliceBudget(Date.now(), new AbortController().signal);
       h.sent.mock.mockImplementation(async () => kind === "fact" ? Response.json({
         id: "resp_survivor", status: "completed", model: "gpt-6.1-terra",
@@ -951,7 +741,7 @@ test("vector transport starts only after the checked-out connection is released"
     observed.push(checkedOut);
     return Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] });
   });
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
   await embeddings(runtime, scope.projectId, ["private"], "document", scope.userId);
   assert.deepEqual(observed, [false]);
 });
@@ -971,7 +761,7 @@ for (const outcome of ["success", "failure"] as const) {
       return result;
     });
     h.sent.mock.mockImplementation(async () => Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] }));
-    const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+    const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
     const request = embeddings(runtime, scope.projectId, ["private"], "document", scope.userId);
     const finished = outcome === "failure" ? assert.rejects(request, failure) : request;
     await checked.waiting;
@@ -994,91 +784,18 @@ test("withdrawal after the final check allows that attempt and blocks its retry"
   });
   h.sent.mock.mockImplementation(async () => Response.json({ error: { message: "unavailable" } },
     { status: 503, headers: { "retry-after-ms": "0" } }));
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
   const config = { ...await getConfig(runtime, scope.projectId), embedding_provider: "openai" as const };
   await assert.rejects(embeddings(runtime, scope.projectId, ["private"], "document", scope.userId, config), TaskLeaseLost);
   assert.equal(h.sent.mock.callCount(), 1);
   assert.equal(checks, 1);
-  assert.equal(h.find("SELECT 1 FROM memoia.queue_tasks WHERE id=").length, 2);
-});
-
-for (const changeModel of [false, true]) {
-  test(`Fact retry ${changeModel ? "discards the prefix on a model change" : "only embeds the failed suffix"}`, async (t) => {
-    const h = harness(t, []);
-    h.runtime.env.MEMOIA_CONFIG = "{}";
-    const config = await getConfig(h.runtime, scope.projectId);
-    const facts = Array.from({ length: 65 }, (_, i) => ({ ...unchanged, content: `Fact ${i}` }));
-    const reviewed = { input_revision: "1", facts, embedding: undefined as { vectors: number[][] } | undefined };
-    const batches: string[][] = [];
-    const original = h.runtime.db.query;
-    t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-      if (sql.startsWith("WITH append AS"))
-        return { rows: [{ attempts: 0, generation: 7, input_revision: "1", reviewed }], rowCount: 1 };
-      return original(sql, args);
-    });
-    h.sent.mock.mockImplementation(async (_url, init) => {
-      const { input } = JSON.parse(String(init?.body));
-      batches.push(input);
-      if (batches.length === 2)
-        return Response.json({ error: { message: "busy" } }, { status: 503, headers: { "x-should-retry": "false" } });
-      return Response.json({ data: input.map((_: string, index: number) =>
-        ({ index, embedding: Array(config.embedding_dim).fill(batches.length) })) });
-    });
-    const run = () => prepareFactAppend(h.runtime, scope, oldFlush, "owner", appendId,
-      new SliceBudget(Date.now(), undefined), async () => config);
-    await run();
-    const failures = h.find("SET attempts=$6");
-    assert.equal(failures.length, 1);
-    const [failure] = failures;
-    assert.equal(failure.inTx, true);
-    assert.deepEqual(failure.args.slice(5, 8), [1, true, 5]);
-    assert.equal(failure.args.at(-1), 7);
-    assert.equal(h.find("UPDATE memoia.memory_operations o SET").length, 1);
-    if (failure.sql.includes("{fact_review_candidate,embedding}"))
-      reviewed.embedding = JSON.parse(failure.args[10]);
-    if (changeModel) config.embedding_model = "text-embedding-3-small";
-    await run();
-    assert.deepEqual(batches.map((batch) => batch.length), changeModel ? [64, 1, 64, 1] : [64, 1, 1]);
-    assert.equal(reviewed.embedding?.vectors.length, 64);
-    assert.deepEqual(batches.at(-1), ["Fact 64"]);
-    const [saved] = h.find("SET request=jsonb_set(o.request");
-    const prepared = JSON.parse(saved.args[6]);
-    assert.equal(saved.args[5], "fact_prepared");
-    assert.equal(prepared.vectors.length, 65);
-    assert.equal(prepared.vectors[63][0], changeModel ? 3 : 1);
-    assert.equal(prepared.vectors[64][0], batches.length);
-    assert.equal(h.find("INSERT INTO memoia.usage_events").length, batches.length);
-  });
-}
-
-test("a reviewed candidate read before a withdrawal cannot start a later vector batch", async (t) => {
-  const h = harness(t);
-  h.state.oldLease = true;
-  h.state.retracted = [{ id: appendId, fact_flush_id: oldFlush, empty: false }];
-  const selected = pause(), deliver = pause();
-  const original = h.runtime.db.query;
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[]) => {
-    if (!sql.startsWith("WITH append AS")) return original(sql, args);
-    const reviewed = { input_revision: "0", facts: [survivor] };
-    selected.resume();
-    await deliver.waiting;
-    return { rows: [{ input_revision: "0", reviewed }], rowCount: 1 };
-  });
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
-  const stopped = assert.rejects(prepareFactAppend(runtime, scope, oldFlush, "old", appendId,
-    new SliceBudget(Date.now(), undefined), () => getConfig(runtime, scope.projectId)), TaskLeaseLost);
-  await selected.waiting;
-  await deleteMessages(h.runtime, scope, source, local);
-  deliver.resume();
-  await stopped;
-  assert.equal(h.sent.mock.callCount(), 0);
-  assert.equal(h.find("SET attempts=$6").length, 0);
+  assert.equal(h.find("WITH legato_locked AS MATERIALIZED").length, 2);
 });
 
 for (const provider of ["openai", "jina", "ollama"] as const) {
   test(`dispatch timing and unsent telemetry for ${provider}`, async (t) => {
     const h = harness(t);
-    const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+    const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
     const config = { ...await getConfig(runtime, scope.projectId), embedding_provider: provider };
     const send = () => embeddings(runtime, scope.projectId, ["private"], "document", scope.userId, config);
     const attempts: boolean[] = [];
@@ -1112,7 +829,7 @@ test("an abort during the final SQL check never starts the vector request", asyn
   const controller = new AbortController();
   h.state.oldLease = true;
   h.runtime.signal = controller.signal;
-  const leased = startLeasedRequest(oldFlush, "old");
+  const leased = startLeasedRequest(oldFlush, oldOwner);
   h.runtime.startModelRequest = async (tx) => {
     const valid = await leased(tx);
     controller.abort();
@@ -1174,51 +891,6 @@ test("a local direct-vector timeout during final check is retryable and not mete
   assert.equal(h.find("INSERT INTO memoia.usage_events").length, 0);
   assert.deepEqual(observed.map(({ request_sent, outcome }) => ({ request_sent, outcome })),
     [{ request_sent: false, outcome: "timeout" }]);
-});
-
-test("maintenance keeps an event-vector timeout retryable after the real tool and checkpoint path", async (t) => {
-  const h = harness(t, []);
-  h.runtime.deadline = Infinity;
-  h.state.oldLease = true;
-  h.state.changes = [{ kind: "added", fact_id: independent.id, version: 1 }];
-  const timer = new AbortController();
-  const timeout = AbortSignal.timeout.bind(AbortSignal);
-  let vectorTimer = false;
-  t.mock.method(AbortSignal, "timeout", (ms: number) => {
-    if (ms !== 10_000) return timeout(ms);
-    vectorTimer = true;
-    return timer.signal;
-  });
-  const query = h.runtime.db.query;
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    if (sql.startsWith("SELECT 1 FROM memoia.queue_tasks") && vectorTimer && !timer.signal.aborted)
-      timer.abort(new DOMException("event vector deadline", "TimeoutError"));
-    if (sql.startsWith("SELECT id,version,event_data AS data")) return { rows: [], rowCount: 0 };
-    if (sql.startsWith("SELECT f.id,f.blob_id,b.source_id")) return {
-      rows: [{ id: independent.id, blob_id: "blob", source_id: source }], rowCount: 1,
-    };
-    return query(sql, args);
-  });
-  t.mock.method(maintenanceTasks, "claimInTx", async () => ({
-    leaseId: "active", startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000), executionState: null,
-  }));
-  t.mock.method(maintenanceTasks, "saveCheckpointInTx", async (...args: Parameters<typeof maintenanceTasks.saveCheckpointInTx>) =>
-    ({ executionState: args[4] }) as never);
-  const failed = t.mock.method(maintenanceTasks, "failInTx", async () => ({}));
-  let calls = 0;
-  h.sent.mock.mockImplementation(async () => ++calls === 1 ? Response.json({
-    id: "resp_stage", status: "completed", model: "gpt-6-luna",
-    output: [{ id: "fc_stage", call_id: "call_stage", type: "function_call", status: "completed",
-      name: "stage_event", arguments: JSON.stringify({ changes: [{ action: "upsert", id: null,
-        content: "An independent event", fact_ids: ["f1"] }] }) }],
-  }) : Response.json({ id: "resp_done", object: "response", created_at: 1, status: "completed", model: "gpt-6-luna",
-    output: [{ type: "message", id: "msg", role: "assistant", status: "completed",
-      content: [{ type: "output_text", text: "Done", annotations: [] }] }] }));
-  await consume(h.runtime, { ...message, operation_id: crypto.randomUUID() });
-  assert.equal(h.sent.mock.callCount(), 2);
-  assert.ok(vectorTimer && timer.signal.aborted);
-  assert.deepEqual(failed.mock.calls[0]?.arguments[3], { code: "embedding_unavailable", retryable: true });
-  assert.equal(h.find("INSERT INTO memoia.usage_events").filter((s) => JSON.parse(s.args[3]).kind === "embedding").length, 0);
 });
 
 test("OpenAI SDK local timeout during final check is retryable and not metered", async (t) => {
@@ -1376,7 +1048,7 @@ test("a delayed positive lease reply cannot dispatch after its transaction timed
     } }).finally(finished.resume);
     return Promise.race([pending, expired.waiting.then(() => { throw deadline; })]);
   });
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
   const stopped = assert.rejects(embeddings(runtime, scope.projectId, ["private"], "document", scope.userId), deadline);
   await selected.waiting;
   expired.resume();
@@ -1398,95 +1070,7 @@ function pauseSDK(t: TestContext) {
   return { preparing: entered.waiting, resume: release.resume };
 }
 
-// Drive the real fact_flush consumer. A can expire while B is using a candidate
-// that saw A, without a lease change or any request.messages left to match.
-function sealedRange(t: TestContext, vector = false) {
-  const h = harness(t, []);
-  const [a, b] = [appendId, crypto.randomUUID()].sort();
-  const inputs = [a, b].map((id) => ({
-    id, status: "processing", remaining_ms: 60_000, error: null as { code: string; retryable: boolean } | null,
-  }));
-  h.state.oldLease = true;
-  h.runtime.env.MEMOIA_CONFIG = JSON.stringify({ embedding_provider: "jina", embedding_batch_size: 1 });
-  const original = h.runtime.db.query;
-  const rows = (...rows: unknown[]) => ({ rows, rowCount: rows.length });
-  const checks: string[] = [];
-  const revision = { value: "0" };
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    if (sql.startsWith("SELECT request FROM memoia.memory_operations")) return rows({ request: { append_operation_ids: [a, b] } });
-    if (sql.startsWith("SELECT a.id FROM memoia.memory_operations a JOIN")) return rows({ id: vector ? b : a });
-    if (sql.startsWith("WITH append AS")) return rows({
-      attempts: 0, generation: 1, input_revision: revision.value,
-      messages: [
-        ...(revision.value === "0" ? [{ message_id: "A", occurred_at: recorded, role: "user", content: "private A" }] : []),
-        { message_id: "B", occurred_at: recorded, role: "user", content: "surviving B" }],
-      reviewed: vector ? { input_revision: revision.value, facts: [unchanged, survivor] } : null,
-    });
-    if (sql.includes("FROM memoia.queue_tasks t") && sql.includes("ORDER BY a.id")) {
-      assert.deepEqual(args, [oldFlush, "old"]);
-      assert.equal(h.state.inTx, false);
-      checks.push(sql);
-      return h.state.oldLease ? rows(...inputs.map((input) => ({ ...input, input_revision: revision.value }))) : rows();
-    }
-    if (sql.includes("SET request=jsonb_set(request,'{input_revision}'")) {
-      revision.value = String(Number(revision.value) + 1);
-      return rows({});
-    }
-    if (sql.includes("SET request=CASE WHEN kind IN")) {
-      assert.match(sql, /input_expires_at=NULL/);
-      assert.doesNotMatch(sql, /fact_flush_id=/);
-      Object.assign(inputs[0], { status: "failed", remaining_ms: null, error: { code: "input_required", retryable: false } });
-      return rows({});
-    }
-    if (sql.startsWith("SELECT a.id,a.blob_id,a.status,a.error"))
-      return rows(...inputs.map((input) => ({ ...input, expired: !(input.remaining_ms > 0), ready: false })));
-    return original(sql, args);
-  });
-  t.mock.method(maintenanceTasks, "claimInTx", async () => {
-    h.state.oldLease = true;
-    return { leaseId: "old", startedAt: new Date(), leaseExpiresAt: new Date(Date.now() + 180_000) };
-  });
-  const failed = t.mock.method(maintenanceTasks, "failInTx", async () => ({}));
-  const run = () => consume(h.runtime, { ...message, kind: "fact_flush", operation_id: oldFlush });
-  return { ...h, inputs, checks, failed, run, revision };
-}
-
-for (const phase of ["before first send", "between attempts"] as const) {
-  test(`partial default deletion invalidates the extracted revision ${phase}`, async (t) => {
-    const h = sealedRange(t);
-    h.state.retracted = [{ id: h.inputs[0].id, fact_flush_id: oldFlush, empty: false }];
-    const sdk = phase === "before first send" ? pauseSDK(t) : null;
-    const sent = pause(), respond = pause();
-    h.sent.mock.mockImplementation(async () => {
-      sent.resume();
-      await respond.waiting;
-      return Response.json({ error: { message: "unavailable" } }, { status: 503 });
-    });
-    const running = h.run();
-    await (sdk?.preparing ?? sent.waiting);
-    await deleteMessages(h.runtime, scope, source, deletion);
-    assert.equal(h.revision.value, "1");
-    assert.equal(h.cancel.mock.callCount(), 0);
-    sdk?.resume();
-    respond.resume();
-    await running;
-    assert.equal(h.sent.mock.callCount(), sdk ? 0 : 1);
-    assert.equal(h.checks.length, sdk ? 1 : 2);
-    assert.match(h.checks.at(-1)!, /f\.request->>'input_revision'/);
-    assert.equal(h.inputs[1].status, "processing");
-    if (!sdk) {
-      const firstBody = String(h.sent.mock.calls[0].arguments[1]?.body);
-      assert.ok(firstBody.includes("private A") && firstBody.includes("surviving B"));
-    }
-    h.sent.mock.mockImplementation(async () => Response.json({ error: { code: "insufficient_quota" } }, { status: 429 }));
-    await h.run();
-    assert.equal(h.sent.mock.callCount(), sdk ? 1 : 2);
-    const recoveredBody = String(h.sent.mock.calls.at(-1)!.arguments[1]?.body);
-    assert.ok(recoveredBody.includes("surviving B"));
-    assert.ok(!recoveredBody.includes("private A"));
-  });
-}
-
+// Keep pure runFactAgent retry/fallback tests; sealedRange legacy Queue consumer tests were removed.
 for (const failure of [408, 429, 500, 502, 503, 504, "connection", "timeout", "retry-after", "no Flex retry"] as const) {
   test(`Fact retries a sent Flex request with the same input and a fresh check: ${failure}`, async (t) => {
     const h = harness(t, []);
@@ -1579,205 +1163,19 @@ for (const scenario of ["veto Standard", "Standard outage", "out of time", "auth
   });
 }
 
-test("a valid unchanged range is checked again and permits the normal Flex fallback", async (t) => {
-  const h = sealedRange(t);
-  let attempts = 0;
-  h.sent.mock.mockImplementation(async () => ++attempts === 1
-    ? Response.json({ error: { message: "unavailable" } }, { status: 503 })
-    : Response.json({ error: { code: "insufficient_quota" } }, { status: 429 }));
-  await h.run();
-  assert.equal(h.sent.mock.callCount(), 2);
-  assert.equal(h.checks.length, 2);
-  for (const call of h.sent.mock.calls) {
-    const body = String(call.arguments[1]?.body);
-    assert.ok(body.includes("private A") && body.includes("surviving B"));
-  }
-});
-
-for (const outcome of ["success", "failure"] as const) {
-  test(`the standalone final read waits for connection return: ${outcome}`, async (t) => {
-    const h = sealedRange(t, true);
-    const read = pause(), release = pause();
-    const query = h.runtime.db.query;
-    const failure = new Error("release failed");
-    let checkedOut = false;
-    let now = 0, reads = 0;
-    t.mock.method(performance, "now", () => now);
-    t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-      if (!sql.includes("FROM memoia.queue_tasks t") || !sql.includes("ORDER BY a.id")) return query(sql, args);
-      checkedOut = true;
-      try {
-        const result = await query(sql, args);
-        read.resume();
-        await release.waiting;
-        if (outcome === "failure") throw failure;
-        if (++reads === 1) now += 59_999;
-        return result;
-      } finally { checkedOut = false; }
-    });
-    h.sent.mock.mockImplementation(async () => {
-      assert.equal(checkedOut, false);
-      return Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] });
-    });
-    const running = h.run();
-    await read.waiting;
-    assert.equal(h.sent.mock.callCount(), 0);
-    release.resume();
-    await running;
-    assert.equal(h.sent.mock.callCount(), outcome === "success" ? 2 : 0);
-    if (outcome === "failure") assert.equal(h.failed.mock.calls[0].arguments[3]?.code, "fact_flush_failed");
-  });
-}
-
-test("a final positive check expiring while its database connection is returned does not send", async (t) => {
-  const h = sealedRange(t, true);
-  let now = 0;
-  t.mock.method(performance, "now", () => now);
-  const original = h.runtime.db.transaction.bind(h.runtime.db);
-  t.mock.method(h.runtime.db, "transaction", async (work: Parameters<typeof original>[0]) => {
-    const result = await original(work);
-    if (h.checks.length) { now += 60_001; h.inputs[0].remaining_ms = -1; }
-    return result;
-  });
-  const query = h.runtime.db.query;
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    const result = await query(sql, args);
-    if (!h.state.inTx && sql.includes("FROM memoia.queue_tasks t") && sql.includes("ORDER BY a.id")) {
-      now += 60_001;
-      h.inputs[0].remaining_ms = -1;
-    }
-    return result;
-  });
-  await h.run();
-  assert.equal(h.checks.length, 1);
-  assert.equal(h.sent.mock.callCount(), 0);
-});
-
-for (const phase of ["SDK preparation", "Flex fallback", "next vector batch"] as const) {
-  test(`purged A followed by model-free deletion stops ${phase} despite a live lease`, async (t) => {
-    const h = sealedRange(t, phase === "next vector batch");
-    const sdk = phase === "SDK preparation" ? pauseSDK(t) : null;
-    const sent = pause(), respond = pause();
-    h.sent.mock.mockImplementation(async () => {
-      sent.resume();
-      await respond.waiting;
-      return phase === "next vector batch"
-        ? Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] })
-        : Response.json({ error: { message: "unavailable" } }, { status: 503 });
-    });
-    const running = h.run();
-    await (sdk?.preparing ?? sent.waiting);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(h.state.inTx, false);
-    await purgeExpiredInputs(h.runtime);
-    const receipt = await deleteMessages(h.runtime, scope, source, local);
-    assert.equal(receipt.status, "completed");
-    assert.equal(h.cancel.mock.callCount(), 0);
-    assert.ok(h.state.oldLease);
-    sdk?.resume();
-    respond.resume();
-    await running;
-    assert.equal(h.sent.mock.callCount(), sdk ? 0 : 1);
-    assert.equal(h.checks.length, sdk ? 1 : 2);
-    assert.match(h.checks.at(-1)!, /a\.fact_flush_id=t\.id/);
-    assert.match(h.checks.at(-1)!, /a\.input_expires_at-clock_timestamp\(\)/);
-    assert.equal(h.failed.mock.callCount(), 1);
-    assert.deepEqual(h.failed.mock.calls[0].arguments.slice(1, 4),
-      [oldFlush, "old", { code: "input_required", retryable: false, manual: true }]);
-    assert.equal(h.inputs[1].status, "processing");
-    assert.equal(h.find("SET fact_flush_id=NULL").length, 0);
-    assert.equal(h.release.mock.callCount(), 0);
-    assert.deepEqual(h.wakeups, []);
-  });
-}
-
-test("a valid member expires during delivery of the final SQL reply", async (t) => {
-  const h = sealedRange(t, true);
-  const query = h.runtime.db.query;
-  let now = 0;
-  t.mock.method(performance, "now", () => now);
-  t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[] = []) => {
-    const result = await query(sql, args);
-    if (sql.includes("FROM memoia.queue_tasks t") && sql.includes("ORDER BY a.id")) {
-      // The DB sampled both members as valid before the delayed reply.
-      now += h.inputs[0].remaining_ms + 1;
-      h.inputs[0].remaining_ms = -1;
-    }
-    return result;
-  });
-  await h.run();
-  assert.equal(h.checks.length, 1);
-  assert.equal(h.sent.mock.callCount(), 0);
-  assert.deepEqual(h.failed.mock.calls[0].arguments.slice(1, 4),
-    [oldFlush, "old", { code: "input_required", retryable: false, manual: true }]);
-});
-
-test("an unrelated withdrawal leaves an independently sealed range runnable", async (t) => {
-  const h = sealedRange(t);
-  const sdk = pauseSDK(t);
-  h.sent.mock.mockImplementation(async () =>
-    Response.json({ error: { code: "insufficient_quota" } }, { status: 429 }));
-  const running = h.run();
-  await sdk.preparing;
-  await deleteMessages(h.runtime, scope, source, { ...local, message_ids: ["outside-range"] });
-  assert.equal(h.sent.mock.callCount(), 0);
-  sdk.resume();
-  await running;
-  assert.equal(h.sent.mock.callCount(), 1);
-  assert.equal(h.failed.mock.calls[0].arguments[3]?.code, "fact_provider_quota_exhausted");
-  assert.equal(h.cancel.mock.callCount(), 0);
-  assert.deepEqual(h.wakeups, []);
-});
-
-test("a live range loses its lease when deletion still finds A", async (t) => {
-  const h = sealedRange(t);
-  h.state.retracted = [{ id: h.inputs[0].id, fact_flush_id: oldFlush, empty: true }];
-  const sdk = pauseSDK(t);
-  const running = h.run();
-  await sdk.preparing;
-  await deleteMessages(h.runtime, scope, source, local);
-  sdk.resume();
-  await running;
-  assert.equal(h.checks.length, 1);
-  assert.equal(h.sent.mock.callCount(), 0);
-  assert.equal(h.failed.mock.callCount(), 0);
-  assert.equal(h.cancel.mock.callCount(), 1);
-  assert.match(h.find("SET fact_flush_id=NULL")[0].sql, /ELSE 'staged'/);
-});
-
-for (const reason of ["expired", "terminal member", "missing member"] as const) {
-  test(`sealed batch check stops vector dispatch (${reason})`, async (t) => {
-    const h = sealedRange(t, true);
-    if (reason === "missing member") h.inputs.shift();
-    else if (reason === "terminal member") Object.assign(h.inputs[0], {
-      status: "failed", error: { code: "fact_model_input_rejected", retryable: false },
-    });
-    else h.inputs[0].remaining_ms = -1;
-    await h.run();
-    assert.equal(h.sent.mock.callCount(), 0);
-    assert.equal(h.failed.mock.callCount(), 1);
-    const code = reason === "missing member" ? "fact_flush_manifest_mismatch" :
-      reason === "terminal member" ? "fact_model_input_rejected" : "input_required";
-    const failure = h.failed.mock.calls[0].arguments[3];
-    assert.ok(failure);
-    assert.equal(failure.code, code);
-    assert.equal(failure.retryable, false);
-  });
-}
-
 for (const kind of ["fact", "maintenance", "embedding"] as const) {
   test(`withdrawal while SDK prepares ${kind} stops the actual transport`, async (t) => {
     const h = harness(t);
     h.state.oldLease = true;
     h.state.retracted = [{ id: appendId, fact_flush_id: oldFlush, empty: false }];
     const sdk = pauseSDK(t);
-    const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+    const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
     const context = new MaintenanceContext(runtime, {
       ...scope, id: page, owner: "revoked", initialVersion: "1", blobIds: [], changes: [],
     }, () => {});
     await context.prepare();
     if (kind === "maintenance")
-      runtime.startModelRequest = startLeasedRequest(page, "revoked", (tx) => context.checkModelInput(tx));
+      runtime.startModelRequest = startLeasedRequest(page, revokedOwner, (tx) => context.checkModelInput(tx));
     const work = kind === "fact"
       ? runFactAgent(runtime, scope, [{ message_id: "A", occurred_at: recorded, role: "user", content: "private" }],
           new SliceBudget(Date.now(), undefined), null, async () => {})
@@ -1787,11 +1185,11 @@ for (const kind of ["fact", "maintenance", "embedding"] as const) {
     const stopped = assert.rejects(work, TaskLeaseLost);
     await sdk.preparing;
     assert.equal(h.state.inTx, false);
-    assert.equal(h.find("SELECT 1 FROM memoia.queue_tasks WHERE id=").length, 0);
+    assert.equal(h.find("WITH legato_locked AS MATERIALIZED").length, 0);
     assert.equal((await deleteMessages(h.runtime, scope, source, local)).status, "completed");
     sdk.resume();
     await stopped;
-    const [check] = h.find("SELECT 1 FROM memoia.queue_tasks WHERE id=");
+    const [check] = h.find("WITH legato_locked AS MATERIALIZED");
     assert.ok(check.inTx);
     assert.equal(h.sent.mock.callCount(), 0);
     assert.deepEqual(h.wakeups, []);
@@ -1814,7 +1212,7 @@ test("the VPC adapter sends after releasing the lease check and stops on revocat
     OPENAI_TRANSPORT: "vpc", OPENAI_RELAY: { fetch: (input) => relay(new Request(input)) },
   });
   runtime.db = h.runtime.db;
-  runtime.startModelRequest = startLeasedRequest(oldFlush, "old");
+  runtime.startModelRequest = startLeasedRequest(oldFlush, oldOwner);
   const send = () => embeddings(runtime, scope.projectId, ["private"], "document", scope.userId);
   await send();
   await deleteMessages(h.runtime, scope, source, local);
@@ -1882,7 +1280,7 @@ test("a dispatched extraction releases the lease row before a 503 and cannot sen
   const h = harness(t);
   h.state.oldLease = true;
   h.state.retracted = [{ id: appendId, fact_flush_id: oldFlush, empty: true }];
-  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, "old") };
+  const runtime = { ...h.runtime, startModelRequest: startLeasedRequest(oldFlush, oldOwner) };
   const handedOff = pause(), respond = pause();
   h.sent.mock.mockImplementation(async () => {
     assert.equal(h.state.inTx, false);
@@ -1900,7 +1298,7 @@ test("a dispatched extraction releases the lease row before a 503 and cannot sen
   await deleteMessages(h.runtime, scope, source, local);
   respond.resume();
   await stopped;
-  assert.equal(h.find("SELECT 1 FROM memoia.queue_tasks WHERE id=").length, 2);
+  assert.equal(h.find("WITH legato_locked AS MATERIALIZED").length, 2);
   assert.equal(h.sent.mock.callCount(), 1);
 });
 

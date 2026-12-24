@@ -714,15 +714,15 @@ test("task_84fe2de162e1 Group ②: cross-batch withdrawal before/after save, mix
           headers,
           body: JSON.stringify({ idempotency_key: `pe2_${viaPurge}`, source_id: `spe_${viaPurge}`, messages: [{ message_id: "pm2", role: "user", content: "STILL_VALID_SECOND_APPEND", occurred_at: "2026-12-20T06:05:00Z" }] }),
         }, env)).json() as { operation_id: string; blob_id: string };
-        // Disable background start briefly by calling flush without webhook secret -> switch to background + expire append 1!
-        const noSecApp = createApp((e, s) => createRuntime({ ...e, OPENAI_WEBHOOK_SECRET: undefined }, s, db));
-        const pf = await (await noSecApp.request(`http://memoia.example/api/users/${u}/blobs/flush?blob_id=${a1.blob_id}`, {
+        // Pause background start briefly by disabling maintenance -> expire append 1 before start!
+        const pausedApp = createApp((e, s) => createRuntime({ ...e, MAINTENANCE_ENABLED: "false" }, s, db));
+        const pf = await (await pausedApp.request(`http://memoia.example/api/users/${u}/blobs/flush?blob_id=${a1.blob_id}`, {
           method: "POST",
           headers,
           body: JSON.stringify({ idempotency_key: `pf_${viaPurge}`, append_operation_ids: [a1.operation_id, a2.operation_id] }),
-        }, { ...env, OPENAI_WEBHOOK_SECRET: undefined })).json() as { operation_id: string };
+        }, { ...env, MAINTENANCE_ENABLED: "false" })).json() as { operation_id: string };
         await db.query(
-          `UPDATE memoia.queue_tasks SET execution_mode='background', execution_state=$2::jsonb WHERE id=$1`,
+          `UPDATE memoia.queue_tasks SET execution_state=$2::jsonb WHERE id=$1`,
           [pf.operation_id, JSON.stringify({ factToolOutputs: [{ name: "read_messages", output: "SENSITIVE_TOOL_OUTPUT_PARTIAL_EXPIRY" }] })],
         );
         await db.query(

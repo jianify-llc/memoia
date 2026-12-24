@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { Database } from "../src/db";
 import {
   MaintenanceContext,
-  consume,
   flush,
   retryFlush,
   type Claim,
@@ -22,6 +21,7 @@ test("maintenance repairs required legacy support atomically, preserves history,
     db,
     env: {
       OPENAI_API_KEY: "no-real-model",
+      OPENAI_BASE_URL: "https://provider.invalid/v1",
       MEMOIA_CONFIG: JSON.stringify({ enable_event_embedding: false }),
     },
     deadline: Date.now() + 60000,
@@ -44,7 +44,9 @@ test("maintenance repairs required legacy support atomically, preserves history,
   async function context(key: string): Promise<MaintenanceContext> {
     const operation = await flush(runtime, scope, key);
     const task = await db.transaction((tx) =>
-      maintenanceTasks.claimInTx(tx, operation.operation_id),
+      maintenanceTasks.claimBackgroundStartInTx(tx, operation.operation_id, {
+        leaseMs: 180_000,
+      }),
     );
     assert.ok(task?.leaseId);
     const owner = task.leaseId;
@@ -67,7 +69,15 @@ test("maintenance repairs required legacy support atomically, preserves history,
       blobIds: op.request.blob_ids,
       changes: batches.flatMap((r) => r.fact_changes),
     };
-    const ctx = new MaintenanceContext(runtime, claim, async () => {});
+    const ctx = new MaintenanceContext(
+      runtime,
+      claim,
+      async () => {},
+      undefined,
+      undefined,
+      undefined,
+      { leaseId: owner, runAttempt: task.runAttempts },
+    );
     await ctx.prepare();
     return ctx;
   }
@@ -335,24 +345,35 @@ test("maintenance repairs required legacy support atomically, preserves history,
     assert.equal(retried.operation_id, original.operation_id);
     assert.equal(retried.status, "processing");
     const running = await db.transaction((tx) =>
-      maintenanceTasks.claimInTx(tx, original.operation_id),
+      maintenanceTasks.claimBackgroundStartInTx(tx, original.operation_id, {
+        leaseMs: 180_000,
+      }),
     );
-    assert.ok(running);
+    assert.ok(running?.leaseId);
     await db.query(
       "UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
       [original.operation_id],
     );
-    const takeover = await retryFlush(runtime, scope, original.operation_id);
-    assert.equal(takeover.flush.status, "pending");
-    const forgottenClaim = await db.transaction((tx) =>
-      maintenanceTasks.claimInTx(tx, original.operation_id),
-    );
-    assert.ok(forgottenClaim?.leaseId);
-    await db.transaction((tx) =>
-      maintenanceTasks.saveCheckpointInTx(
+    const reclaimed = await db.transaction((tx) =>
+      maintenanceTasks.reclaimExpiredBackgroundInTx(
         tx,
         original.operation_id,
-        forgottenClaim.leaseId!,
+        { leaseId: running.leaseId!, runAttempt: running.runAttempts },
+        { leaseMs: 180_000 },
+      ),
+    );
+    assert.equal(reclaimed?.status, "running");
+    assert.ok(reclaimed?.leaseId);
+    assert.equal(reclaimed.runAttempts, running.runAttempts + 1);
+    const forgottenOwner = {
+      leaseId: reclaimed.leaseId!,
+      runAttempt: reclaimed.runAttempts,
+    };
+    await db.transaction((tx) =>
+      maintenanceTasks.saveBackgroundCheckpointInTx(
+        tx,
+        original.operation_id,
+        forgottenOwner,
         null,
         { private: "checkpoint" },
       ),
@@ -370,10 +391,11 @@ test("maintenance repairs required legacy support atomically, preserves history,
     );
     await assert.rejects(
       db.transaction((tx) =>
-        maintenanceTasks.assertOwnedInTx(
+        maintenanceTasks.assertBackgroundOwnedInTx(
           tx,
           original.operation_id,
-          forgottenClaim.leaseId!,
+          forgottenOwner,
+          true,
         ),
       ),
     );

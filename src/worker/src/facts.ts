@@ -16,8 +16,7 @@ import {
 } from "./db";
 import { embeddings, getConfig } from "./models";
 import { recordChanges, notifyUser, progress, withdrawDerived } from "./maintenance";
-import { operationReceiptQuery, projectReceipt, maintenanceRetryPolicy, maintenanceTasks, publishTaskResult, inputWithdrawn } from "./maintenance-task";
-import { FACT_EVIDENCE_ID_LIMIT, runFactAgent, type Draft as FactDraft } from "./fact-agent";
+import { operationReceiptQuery, projectReceipt, maintenanceTasks, inputWithdrawn } from "./maintenance-task";
 import {
   evidenceTime,
   validateFactTime,
@@ -25,7 +24,6 @@ import {
   type SourceMessage,
   type SourceObservation,
   type ExtractedFact,
-  validateFacts,
   retainedGroups,
   supportedFactTime,
   renderSearchFact,
@@ -705,8 +703,6 @@ type PreparedAppend = {
   vectors: (number[] | null)[];
 };
 
-type MessageSearch = { ids: string[] | null; query: string | null; offset: number };
-
 // Filtering by ID before expansion keeps the relative position and the first
 // eligible copy across append receipts. Full scans use the ordinary array iterator.
 function pendingInputs(ids?: "$2" | "$5") {
@@ -727,186 +723,8 @@ function pendingInputs(ids?: "$2" | "$5") {
 )`;
 }
 
-export async function prepareFactAppend(
-  runtime: Runtime,
-  scope: UserScope,
-  flushId: string,
-  owner: string,
-  appendId: string,
-  budget: SliceBudget,
-  readConfig: () => ReturnType<typeof getConfig>,
-  requestCheck?: (revision: string) => NonNullable<Runtime["checkModelRequest"]>,
-): Promise<boolean> {
-  // Load the checkpoint and its primary input together. A reviewed revision
-  // only needs its candidate, and a prepared revision needs no input at all.
-  const { rows: [op] } = await runtime.db.query<{
-    attempts: number;
-    generation: number | string | null;
-    input_revision: string;
-    reviewed: { input_revision: string; facts: PreparedAppend["facts"]; embedding?: { key: string; vectors: number[][] } } | null;
-    draft: { input_revision: string; draft: FactDraft; evidenceIds: string[] } | null;
-    messages: SourceMessage[] | null;
-  }>(
-    `WITH append AS (
-       SELECT o.attempts,o.generation,coalesce(f.request->>'input_revision','0') AS input_revision,
-         o.request->'fact_prepared'->'input_revision' AS prepared_revision,
-         o.request->'fact_review_candidate' AS reviewed,o.request->'fact_draft' AS draft
-       FROM memoia.memory_operations o JOIN memoia.memory_operations f ON f.id=o.fact_flush_id
-       WHERE o.id=$2 AND o.user_id=$3 AND o.project_id=$4 AND o.fact_flush_id=$1
-         AND o.status='processing' AND o.input_expires_at>clock_timestamp()
-     )
-     SELECT attempts,generation,input_revision,reviewed,draft,
-       CASE WHEN reviewed->'input_revision' IS DISTINCT FROM to_jsonb(input_revision)
-         THEN ARRAY(${pendingInputs()} SELECT message FROM inputs WHERE append_id=$2 ORDER BY position)
-       END AS messages
-     FROM append WHERE prepared_revision IS DISTINCT FROM to_jsonb(input_revision)`,
-    [flushId, appendId, scope.userId, scope.projectId],
-  );
-  if (!op) return false;
-  const activeInput = `SELECT 1 FROM memoia.memory_operations o
-    JOIN memoia.memory_operations f ON f.id=o.fact_flush_id JOIN memoia.queue_tasks t ON t.id=o.fact_flush_id
-    WHERE t.id=$1 AND o.id=$2 AND t.execution_mode='queue' AND t.lease_id=$3
-      AND coalesce(f.request->>'input_revision','0')=$4
-      AND o.status='processing' AND o.input_expires_at>clock_timestamp()`;
-  const inputIdentity = [flushId, appendId, owner, op.input_revision];
-  const messagesFor = async (filter: MessageSearch) => {
-    budget.assertActive();
-    // The lease and revision gate the source read in the same database snapshot.
-    const { rows: [page] } = await runtime.db.query<{ messages: SourceMessage[] }>(
-      `SELECT ARRAY(${pendingInputs(filter.ids ? "$5" : undefined)} SELECT message FROM inputs
-       WHERE ($5::text[] IS NULL OR message_id=ANY($5))
-         AND ($6::text IS NULL OR strpos(lower(message->>'content'),lower($6))>0
-              OR strpos(lower(message->>'visual_description'),lower($6))>0)
-       ORDER BY created_at,append_id,position LIMIT 11 OFFSET $7) AS messages
-       WHERE EXISTS (${activeInput})`,
-      [...inputIdentity, filter.ids, filter.query, filter.offset],
-    );
-    if (!page) throw new TaskYield();
-    return { messages: page.messages.slice(0, 10),
-      next_offset: page.messages.length === 11 ? filter.offset + 10 : null };
-  };
-  const evidenceById = async (ids: string[]) => {
-    if (!ids.length) return [];
-    const idFilter = ids.length <= FACT_EVIDENCE_ID_LIMIT ? "$2" : undefined;
-    return (await runtime.db.query<{ message: SourceMessage }>(
-      `${pendingInputs(idFilter)} SELECT message FROM inputs WHERE message_id=ANY($2::text[])`,
-      [flushId, ids],
-    )).rows.map((r) => r.message);
-  };
-  const updateAppend = (assignment: string, values: unknown[]) => {
-    budget.assertActive();
-    return publishTaskResult(runtime.db, flushId, owner, (tx) => tx.query(
-      `UPDATE memoia.memory_operations o SET ${assignment}
-       FROM memoia.memory_operations f
-       WHERE f.id=$3 AND f.user_id=$2 AND f.project_id=$1
-         AND o.id=$4 AND o.fact_flush_id=f.id AND o.user_id=$2 AND o.project_id=$1
-         AND o.status='processing' AND o.input_expires_at>clock_timestamp()
-         AND coalesce(f.request->>'input_revision','0')=$5
-         AND o.generation IS NOT DISTINCT FROM $${values.length + 6}::bigint`,
-      [scope.projectId, scope.userId, flushId, appendId, op.input_revision, ...values, op.generation],
-    ));
-  };
-  const save = async (key: string, value: object) => {
-    const changed = await updateAppend(
-      "request=jsonb_set(o.request,ARRAY[$6::text],$7::jsonb),error=NULL,available_at=NULL",
-      [key, JSON.stringify({ ...value, input_revision: op.input_revision })],
-    );
-    if (!changed.rowCount) throw new TaskYield();
-  };
-  let prefix: NonNullable<typeof op.reviewed>["embedding"];
-  try {
-    const operationRuntime = { ...runtime, operationId: appendId,
-      ...(requestCheck && { checkModelRequest: requestCheck(op.input_revision) }) };
-    const stored = op.reviewed;
-    const staged = op.draft;
-    const usableDraft = staged?.input_revision === op.input_revision ? staged : null;
-    let extracted: ExtractedFact[];
-    if (stored?.input_revision === op.input_revision) extracted = stored.facts;
-    else {
-      const facts = await runFactAgent(
-        operationRuntime,
-        scope,
-        op.messages ?? [],
-        budget,
-        usableDraft?.draft ?? null,
-        (draft, evidenceIds) => save("fact_draft", { draft, evidenceIds }),
-        {
-          search: messagesFor,
-          previousEvidence: await evidenceById(usableDraft?.evidenceIds ?? []),
-          readConfig,
-        },
-      );
-      const evidence = await evidenceById([...new Set(facts.flatMap((fact) => fact.support_groups.flat()))]);
-      extracted = validateFacts({ facts }, evidence).map((fact) => ({
-        ...fact, id: crypto.randomUUID(), occurred_at: evidenceTime(fact.support_groups, evidence),
-      }));
-      await save("fact_review_candidate", { facts: extracted });
-    }
-    const config = extracted.length ? await readConfig() : null;
-    let vectors: (number[] | null)[] = extracted.map(() => null);
-    if (config?.enable_event_embedding) {
-      const key = JSON.stringify([config.embedding_provider, config.embedding_model, config.embedding_dim]);
-      const prior = stored?.input_revision === op.input_revision && stored.embedding?.key === key
-        && stored.embedding.vectors.length <= extracted.length ? stored.embedding.vectors : [];
-      const generated = [...prior];
-      while (generated.length < extracted.length) {
-        try {
-          budget.assertCanStartWork();
-        } catch (error) {
-          if (error instanceof TaskYield && prefix)
-            await save("fact_review_candidate", { facts: extracted, embedding: prefix });
-          throw error;
-        }
-        const batch = extracted.slice(generated.length, generated.length + config.embedding_batch_size);
-        generated.push(...await embeddings(
-          operationRuntime,
-          scope.projectId,
-          batch.map((f) => renderSearchFact(f.content, f.fact_time)),
-          "document",
-          scope.userId,
-          config,
-          () => budget.assertCanFinishRound(),
-        ));
-        prefix = { key, vectors: generated };
-      }
-      vectors = generated;
-    }
-    if (vectors.length !== extracted.length)
-      throw new SourceError("embedding_unavailable", "Embedding count mismatch", 503, true);
-    await save("fact_prepared", { facts: extracted, vectors });
-  } catch (error) {
-    if (!(error instanceof SourceError) ||
-        !["input_too_long", "invalid_model_output", "fact_model_input_rejected",
-          "fact_model_unavailable", "fact_no_progress", "fact_output_limit", "embedding_input_too_long",
-          "embedding_unavailable"].includes(error.code)) throw error;
-    const attempts = Number(op.attempts) + 1;
-    // An output-limited append keeps its recovery input without scheduling another model call.
-    const retry = error.code !== "fact_output_limit" &&
-      error.retryable && attempts < maintenanceRetryPolicy.limit;
-    // The reviewed candidate already exists. Commit only its new vectors with
-    // the failure so a stale input or lease can never publish either half.
-    const failed = await updateAppend(
-        `attempts=$6,
-           status=CASE WHEN $7::boolean THEN 'processing' ELSE 'failed' END,
-           available_at=CASE WHEN $7 THEN clock_timestamp()+$8*interval '1 minute' END,
-           error=$9::jsonb,
-           request=CASE WHEN $11::jsonb IS NOT NULL THEN
-             jsonb_set(o.request,'{fact_review_candidate,embedding}',$11::jsonb)
-             WHEN $10 THEN o.request ELSE jsonb_build_object(
-             'source_id',o.source_id,'idempotency_key',o.idempotency_key) END,
-           input_expires_at=CASE WHEN $10 THEN o.input_expires_at END`,
-        [attempts, retry, retry ? maintenanceRetryPolicy.delays[attempts - 1] : null,
-          JSON.stringify({ code: error.code, retryable: error.retryable }), error.retryable,
-          error.retryable && prefix ? JSON.stringify(prefix) : null],
-    );
-    if (!failed.rowCount) throw new TaskYield();
-    return error.code === "fact_output_limit";
-  }
-  return false;
-}
-
 export async function commitFactFlush(
-  runtime: Runtime, scope: UserScope, flushId: string, owner: string | BackgroundOwner, budget: SliceBudget,
+  runtime: Runtime, scope: UserScope, flushId: string, owner: BackgroundOwner, budget: SliceBudget,
   rows: { id: string; blob_id: string; prepared: PreparedAppend; maintenance_effort: ReasoningEffort | null }[],
   onCommitted?: (factCount: number) => void,
 ) {
@@ -966,13 +784,9 @@ export async function commitFactFlush(
       if (bindings.length) await taskTraces.attachInTx(tx, bindings);
     });
     budget.assertActive();
-    const completed = typeof owner === "object"
-      ? await maintenanceTasks.completeBackgroundInTx(tx, flushId, owner, {
-          resultCode: "COMPLETED", result: output, executionState: null,
-        })
-      : await maintenanceTasks.completeInTx(tx, flushId, owner, {
-          resultCode: "COMPLETED", result: output, executionState: null,
-        });
+    const completed = await maintenanceTasks.completeBackgroundInTx(tx, flushId, owner, {
+      resultCode: "COMPLETED", result: output, executionState: null,
+    });
     if (!completed) throw new TaskLeaseLost();
     return output;
   });
@@ -1531,10 +1345,9 @@ export async function purgeExpiredInputs(runtime: Runtime) {
      )
      UPDATE memoia.queue_tasks t
         SET execution_state=CASE
-              WHEN t.execution_mode='background'
-                AND ((t.status IN ('running','model_running') AND t.lease_id LIKE 'resp_%')
-                     OR coalesce(t.execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
-                     OR coalesce(t.execution_state, '{}'::jsonb) ? 'pendingBindResponseId')
+              WHEN (t.status IN ('running','model_running') AND t.lease_id LIKE 'resp_%')
+                OR coalesce(t.execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
+                OR coalesce(t.execution_state, '{}'::jsonb) ? 'pendingBindResponseId'
                 THEN jsonb_strip_nulls(jsonb_build_object(
                   'backgroundTurn', t.execution_state->'backgroundTurn',
                   'pendingBindResponseId', COALESCE(
@@ -1545,48 +1358,15 @@ export async function purgeExpiredInputs(runtime: Runtime) {
                 ))
               ELSE NULL
             END,
-            status=CASE
-              WHEN t.status IN ('pending','queued','retry_wait','failed','manual') THEN 'failed'
-              WHEN t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp() THEN 'failed'
-              WHEN t.execution_mode='background' AND t.status IN ('running','model_running') THEN 'failed'
-              ELSE t.status
-            END,
-            result_code=CASE
-              WHEN t.status IN ('pending','queued','retry_wait','failed','manual') THEN 'input_required'
-              WHEN t.status IN ('running','model_running') THEN 'input_required'
-              ELSE t.result_code
-            END,
-            lease_id=CASE
-              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
-                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
-                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
-                THEN NULL
-              ELSE t.lease_id
-            END,
-            lease_expires_at=CASE
-              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
-                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
-                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
-                THEN NULL
-              ELSE t.lease_expires_at
-            END,
-            started_at=CASE
-              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
-                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
-                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
-                THEN NULL
-              ELSE t.started_at
-            END,
-            finished_at=CASE
-              WHEN t.status IN ('pending','queued','retry_wait','failed','manual')
-                OR (t.execution_mode='queue' AND t.status='running' AND t.lease_expires_at<=clock_timestamp())
-                OR (t.execution_mode='background' AND t.status IN ('running','model_running'))
-                THEN COALESCE(t.finished_at, clock_timestamp())
-              ELSE t.finished_at
-            END,
+            status='failed',
+            result_code='input_required',
+            lease_id=NULL,
+            lease_expires_at=NULL,
+            started_at=NULL,
+            finished_at=COALESCE(t.finished_at, clock_timestamp()),
             next_dispatch_at=NULL,
             updated_at=clock_timestamp()
-      WHERE t.type='fact_flush' AND t.status<>'succeeded'
+      WHERE t.execution_mode='background' AND t.type='fact_flush' AND t.status<>'succeeded'
         AND t.id IN (SELECT fact_flush_id FROM purged WHERE fact_flush_id IS NOT NULL)`,
     undefined,
     "purge_expired_inputs",

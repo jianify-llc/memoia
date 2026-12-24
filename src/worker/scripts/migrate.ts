@@ -372,8 +372,8 @@ async function migrate(target: pg.Client) {
         "Drain all flush owners before migrating execution state",
       );
     await target.query(`INSERT INTO memoia.queue_tasks
-      (id,request_key,business_key,type,user_id,biz_params,status,run_attempts,execution_ms,created_at,updated_at,next_run_at,finished_at,result,result_code,fail_reasons)
-      SELECT o.id,o.id::text,o.id::text,'maintenance_flush',o.user_id,jsonb_build_object('project_id',o.project_id),
+      (id,request_key,business_key,execution_mode,type,user_id,biz_params,status,run_attempts,execution_ms,created_at,updated_at,next_run_at,finished_at,result,result_code,fail_reasons)
+      SELECT o.id,o.id::text,o.id::text,'background','maintenance_flush',o.user_id,jsonb_build_object('project_id',o.project_id),
         CASE o.status WHEN 'completed' THEN 'succeeded' WHEN 'failed' THEN 'failed' ELSE 'pending' END,
         o.attempts::integer,NULL,o.created_at,clock_timestamp(),COALESCE(o.available_at,clock_timestamp()),
         NULL,

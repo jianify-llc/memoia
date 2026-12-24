@@ -6,6 +6,7 @@ import pg from "pg";
 import worker from "../src/index";
 import { Database, DatabaseUnavailableError } from "../src/db";
 import { consume, pollMaintenance, reconcile } from "../src/maintenance";
+import { startMaintenanceWorker } from "../src/maintenance-worker";
 
 const env = {
   OPENAI_API_KEY: "unused",
@@ -75,7 +76,13 @@ test("five-minute Cron runs both jobs, daily Cron only expires usage", async (t)
   await worker.scheduled(schedule("* * * * *"), env);
   assert.deepEqual(statements, []);
   await worker.scheduled(schedule("*/5 * * * *"), env);
-  assert.deepEqual(statements.splice(0).sort(), ["DELETE FROM memoia.task_trace_sources", "SELECT * FROM", "WITH expired AS", "purge_expired_inputs"]);
+  assert.deepEqual(statements.splice(0).sort(), [
+    "DELETE FROM memoia.task_trace_sources",
+    "SELECT id, status,",
+    "SELECT t.id, t.status,",
+    "SELECT user_id,project_id FROM",
+    "purge_expired_inputs",
+  ]);
   await worker.scheduled(schedule("*/5 * * * *"), { ...env, MAINTENANCE_ENABLED: "false" });
   assert.deepEqual(statements.splice(0), ["purge_expired_inputs", "DELETE FROM memoia.task_trace_sources"]);
   await worker.scheduled(schedule("0 0 * * *"), env);
@@ -86,9 +93,8 @@ for (const [entry, scan] of [["Node", pollMaintenance], ["Cron", reconcile]] as 
   test(`${entry} defers only PostgreSQL lock timeouts on individual maintenance candidates`, async (t) => {
     const { logs } = observe(t);
     const locked = Object.assign(new pg.DatabaseError("private lock detail", 0, "error"), { code: "55P03" });
-    const expired = { id: crypto.randomUUID(), lease_id: crypto.randomUUID(), user_id: crypto.randomUUID(), project_id: "private" };
-    const due = { id: null, lease_id: null, user_id: crypto.randomUUID(), project_id: "private" };
-    let candidates = [expired, due];
+    const due = { user_id: crypto.randomUUID(), project_id: "private" };
+    let candidates = [due];
     let failure: Error = locked;
     let disconnectOnRollback = false;
     const steps: string[] = [];
@@ -96,14 +102,14 @@ for (const [entry, scan] of [["Node", pollMaintenance], ["Cron", reconcile]] as 
     t.mock.method(pg.Pool.prototype, "connect", async () => Object.assign(new EventEmitter(), {
       release(discard: boolean) { releases.push(discard); },
       async query(sql: string) {
-        if (sql.startsWith("WITH expired AS")) return { rows: candidates };
-        if (sql.startsWith("SELECT * FROM")) steps.push("pending");
+        if (sql.startsWith("SELECT user_id,project_id")) return { rows: candidates };
+        if (sql.startsWith("SELECT t.id, t.status,") || sql.startsWith("SELECT id, status,")) { steps.push("reconcile_bg"); return { rows: [] }; }
         else if (sql === "BEGIN" || sql === "ROLLBACK") {
           steps.push(sql);
           if (sql === "ROLLBACK" && disconnectOnRollback)
             throw Object.assign(new Error("private disconnect"), { code: "ECONNRESET" });
         } else {
-          steps.push(sql.startsWith("UPDATE") ? "reclaim" : "seal");
+          steps.push("seal");
           throw failure;
         }
         return { rows: [] };
@@ -113,31 +119,33 @@ for (const [entry, scan] of [["Node", pollMaintenance], ["Cron", reconcile]] as 
     t.after(() => db.close());
     const runtime = { db, env, deadline: Date.now() + 60_000 };
     await scan(runtime);
-    assert.deepEqual(steps, ["reclaim", "BEGIN", "seal", "ROLLBACK", "pending"]);
-    assert.deepEqual(releases, [false, false, false, false]);
-    assert.deepEqual(logs.splice(0), ["reclaim", "seal"].map((operation) => ({
-      event: "maintenance_candidate_deferred", operation, outcome: "deferred", sqlstate: "55P03", level: "error",
-    })));
+    assert.deepEqual(steps, entry === "Cron" ? ["BEGIN", "seal", "ROLLBACK", "reconcile_bg", "reconcile_bg"] : ["BEGIN", "seal", "ROLLBACK"]);
+    assert.deepEqual(releases, entry === "Cron" ? [false, false, false, false] : [false, false]);
+    assert.deepEqual(logs.splice(0), [{
+      event: "maintenance_candidate_deferred", operation: "seal", outcome: "deferred", sqlstate: "55P03", level: "error",
+    }]);
 
-    for (const candidate of [expired, due]) {
-      candidates = [candidate];
-      for (const error of [
-        Object.assign(new pg.DatabaseError("deadlock", 0, "error"), { code: "40P01" }),
-        new DatabaseUnavailableError(locked),
-        Object.assign(new Error("not a PostgreSQL error"), { code: "55P03" }),
-      ]) {
-        failure = error;
-        await assert.rejects(scan(runtime), (caught) => caught === error);
+    for (const error of [
+      Object.assign(new pg.DatabaseError("deadlock", 0, "error"), { code: "40P01" }),
+      new DatabaseUnavailableError(locked),
+      Object.assign(new Error("not a PostgreSQL error"), { code: "55P03" }),
+    ]) {
+      steps.length = 0;
+      failure = error;
+      await assert.rejects(scan(runtime), (caught) => caught === error);
+      if (entry === "Cron") assert.deepEqual(steps, ["BEGIN", "seal", "ROLLBACK", "reconcile_bg", "reconcile_bg"]);
+    }
+    const query = t.mock.method(db, "query", async (sql: string) => {
+      if (sql.startsWith("SELECT t.id, t.status,") || sql.startsWith("SELECT id, status,")) {
+        steps.push("reconcile_bg");
+        return { rows: [] };
       }
-    }
-    for (const phase of ["candidates", "pending"]) {
-      const query = t.mock.method(db, "query", async (sql: string) => {
-        if (phase === "pending" && sql.startsWith("WITH expired AS")) return { rows: [] };
-        throw locked;
-      });
-      await assert.rejects(scan(runtime), (error) => error === locked);
-      query.mock.restore();
-    }
+      throw locked;
+    });
+    steps.length = 0;
+    await assert.rejects(scan(runtime), (error) => error === locked);
+    if (entry === "Cron") assert.deepEqual(steps, ["reconcile_bg", "reconcile_bg"]);
+    query.mock.restore();
     assert.deepEqual(logs, []);
 
     candidates = [due];
@@ -147,8 +155,8 @@ for (const [entry, scan] of [["Node", pollMaintenance], ["Cron", reconcile]] as 
     await assert.rejects(scan(runtime), (error) =>
       error instanceof DatabaseUnavailableError && error.sqlstate === "55P03" &&
       error.code === "database_unavailable" && error.status === 503 && error.retryable);
-    assert.deepEqual(steps, ["BEGIN", "seal", "ROLLBACK"]);
-    assert.deepEqual(releases, [false, true]);
+    assert.deepEqual(steps, entry === "Cron" ? ["BEGIN", "seal", "ROLLBACK", "reconcile_bg", "reconcile_bg"] : ["BEGIN", "seal", "ROLLBACK"]);
+    assert.deepEqual(releases, entry === "Cron" ? [false, true, false, false] : [false, true]);
     assert.deepEqual(logs, []);
   });
 }
@@ -183,7 +191,7 @@ for (const failed of ["reconcile", "input_cleanup", "both"]) {
     const timeline: string[] = [];
     t.mock.method(Database.prototype, "close", async () => { timeline.push("closed"); });
     t.mock.method(Database.prototype, "query", async (sql: string, _values?: unknown[], operation?: string) => {
-      if (sql.startsWith("SELECT * FROM")) return { rows: [] };
+      if (sql.startsWith("SELECT t.id, t.status,") || sql.startsWith("SELECT id, status,")) return { rows: [] };
       if (sql.startsWith("DELETE FROM memoia.task_trace_sources")) return { rows: [] };
       const job = operation === "purge_expired_inputs" ? "input_cleanup" : "reconcile";
       started.push(job);
@@ -282,3 +290,47 @@ test("Worker probe success stays silent, while checkout, statement and timeout f
   assert.equal(other.status, 401);
   assert.deepEqual(spans.map((s) => s.name), ["memoia.http"]);
 });
+
+for (const failingJob of ["input_cleanup", "trace_cleanup"] as const) {
+  test(`Node worker still runs reconcileBackgroundTasks when ${failingJob} throws`, async (t) => {
+    const { logs } = observe(t);
+    let backgroundScans = 0;
+    let usageScans = 0;
+    const db = {
+      async query(sql: string, _values?: unknown[], operation?: string) {
+        if (operation === "purge_expired_inputs") {
+          if (failingJob === "input_cleanup") throw new Error("simulated input cleanup error");
+          return { rows: [] };
+        }
+        if (sql.includes("DELETE FROM memoia.task_trace_sources")) {
+          if (failingJob === "trace_cleanup") throw new Error("simulated trace cleanup error");
+          return { rows: [] };
+        }
+        if (sql.includes("DELETE FROM memoia.usage_counters")) {
+          usageScans++;
+          return { rows: [] };
+        }
+        if (sql.includes("FROM memoia.queue_tasks t")) {
+          backgroundScans++;
+          return { rows: [] };
+        }
+        return { rows: [] };
+      },
+      async close() {},
+    } as unknown as Database;
+    const worker = startMaintenanceWorker(
+      { OPENAI_API_KEY: "unused", MAINTENANCE_ENABLED: "true" },
+      db,
+      { pollIntervalMs: 10_000 },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(await worker.stop(5_000), true);
+    assert.equal(backgroundScans, 2);
+    assert.equal(usageScans, 1);
+    const expectedEvent = failingJob === "input_cleanup" ? "maintenance_cleanup_failed" : "task_trace_cleanup_incomplete";
+    assert.ok(logs.some((entry) => entry.event === expectedEvent && (failingJob !== "input_cleanup" || entry.job === failingJob)));
+    if (failingJob === "input_cleanup") {
+      assert.ok(!logs.some((entry) => entry.event === "maintenance_cleanup_complete" && entry.job === "input_cleanup"));
+    }
+  });
+}

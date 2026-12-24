@@ -1,12 +1,12 @@
 import { purgeExpiredUsage, type Database } from "./db.js";
 import { purgeExpiredInputs } from "./facts.js";
-import { consume, pollMaintenance } from "./maintenance.js";
-import { createRuntime, type RuntimeEnv, type Wakeup } from "./runtime.js";
+import { pollMaintenance } from "./maintenance.js";
+import { createRuntime, type RuntimeEnv } from "./runtime.js";
 import { newTrace, withAppTrace } from "./app-trace.js";
-import { diagnose, emitStructuredLog, safeUuid, withInvocationLogBudget } from "./telemetry.js";
+import { diagnose, emitStructuredLog } from "./telemetry.js";
 import { purgeExpiredTraceSources } from "./trace-store.js";
 
-/** PostgreSQL owns execution state; this set only bounds work in the current process. */
+/** PostgreSQL owns execution state; this set only bounds background work started by this process. */
 export function startMaintenanceWorker(
   env: RuntimeEnv,
   database: Database,
@@ -18,27 +18,12 @@ export function startMaintenanceWorker(
     throw new Error("Invalid maintenance concurrency");
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1)
     throw new Error("Invalid maintenance poll interval");
-  const active = new Set<Promise<void>>();
   const activeBackgroundStarts = new Set<Promise<void>>();
   let activeBackgroundSweep: Promise<void> | undefined;
   let stopping = false;
   let wake: (() => void) | undefined;
   let nextCleanup = 0;
   let nextUsageCleanup = 0;
-  const execute = withInvocationLogBudget(async (message: Wakeup) => {
-    const appTrace = diagnose(() => newTrace()) ?? null;
-    try {
-      await withAppTrace(appTrace, () => consume(createRuntime(env, undefined, database), message));
-    } catch {
-      // Preserve the original database state on an unknown result; the normal lease recovery owns retry.
-      emitStructuredLog({
-          event: "maintenance_execution_unconfirmed",
-          app_trace_id: appTrace?.traceId, app_span_id: appTrace?.spanId, source_status: "unavailable",
-          operation_id:
-            message.kind === "flush" || message.kind === "fact_flush" ? safeUuid(message.operation_id) : undefined,
-        }, "error");
-    }
-  });
   const loop = (async () => {
     while (!stopping) {
       const pollTrace = diagnose(() => newTrace()) ?? null;
@@ -52,31 +37,43 @@ export function startMaintenanceWorker(
           const cleanupTriggeredAt = Date.now();
           nextCleanup = Date.now() + 5 * 60_000;
           const cleanupTrace = diagnose(() => newTrace());
+          let inputCleanupOk = false;
+          let traceCleanupOk = false;
           try {
             await purgeExpiredInputs(runtime);
+            inputCleanupOk = true;
+          } catch {
+            emitStructuredLog({ event: "maintenance_cleanup_failed", job: "input_cleanup",
+              app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId,
+              scheduled_at_ms: cleanupScheduledAt, triggered_at_ms: cleanupTriggeredAt }, "error");
+          }
+          try {
             await purgeExpiredTraceSources(database);
-            if (env.OPENAI_WEBHOOK_SECRET?.trim() && !activeBackgroundSweep) {
-              // Run Background sweep independently so slow provider GETs never block 5s Queue polling.
-              const sweepRuntime = createRuntime(env, undefined, database);
-              activeBackgroundSweep = (async () => {
-                try {
-                  const { reconcileBackgroundTasks } = await import("./background-runtime.js");
-                  await reconcileBackgroundTasks(sweepRuntime);
-                } catch {
-                  emitStructuredLog({ event: "background_sweep_failed",
-                    app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId }, "error");
-                } finally {
-                  activeBackgroundSweep = undefined;
-                }
-              })();
-            }
+            traceCleanupOk = true;
+          } catch {
+            emitStructuredLog({ event: "maintenance_cleanup_failed", job: "trace_cleanup",
+              app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId,
+              scheduled_at_ms: cleanupScheduledAt, triggered_at_ms: cleanupTriggeredAt }, "error");
+          }
+          if (inputCleanupOk && traceCleanupOk) {
             emitStructuredLog({ event: "maintenance_cleanup_complete", job: "input_cleanup",
               app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId, outcome: "ok",
               scheduled_at_ms: cleanupScheduledAt, triggered_at_ms: cleanupTriggeredAt });
-          } catch {
-            emitStructuredLog({ event: "maintenance_cleanup_failed", app_trace_id: cleanupTrace?.traceId,
-              app_span_id: cleanupTrace?.spanId, scheduled_at_ms: cleanupScheduledAt,
-              triggered_at_ms: cleanupTriggeredAt }, "error");
+          }
+          if (!activeBackgroundSweep) {
+            // Run Background sweep independently so cleanup failures or slow provider GETs never block sweeping.
+            const sweepRuntime = createRuntime(env, undefined, database);
+            activeBackgroundSweep = (async () => {
+              try {
+                const { reconcileBackgroundTasks } = await import("./background-runtime.js");
+                await reconcileBackgroundTasks(sweepRuntime);
+              } catch {
+                emitStructuredLog({ event: "background_sweep_failed",
+                  app_trace_id: cleanupTrace?.traceId, app_span_id: cleanupTrace?.spanId }, "error");
+              } finally {
+                activeBackgroundSweep = undefined;
+              }
+            })();
           }
           if (Date.now() >= nextUsageCleanup) {
             const usageScheduledAt = nextUsageCleanup || null;
@@ -109,17 +106,7 @@ export function startMaintenanceWorker(
           activeBackgroundStarts.add(run);
           void run.finally(() => activeBackgroundStarts.delete(run));
         };
-        const ready = await withAppTrace(pollTrace, () => pollMaintenance(pollRuntime, concurrency - active.size));
-        if (ready.length) {
-          emitStructuredLog({ event: "maintenance_poll_selected", app_trace_id: pollTrace?.traceId,
-            app_span_id: pollTrace?.spanId, selected_count: ready.length });
-        }
-        for (const message of ready) {
-          if (stopping) break;
-          const task = execute(message);
-          active.add(task);
-          void task.finally(() => active.delete(task));
-        }
+        await withAppTrace(pollTrace, () => pollMaintenance(pollRuntime));
       } catch {
         emitStructuredLog({ event: "maintenance_poll_failed", app_trace_id: pollTrace?.traceId,
           app_span_id: pollTrace?.spanId }, "error");
@@ -136,7 +123,6 @@ export function startMaintenanceWorker(
       });
     }
     await Promise.allSettled([
-      ...active,
       ...activeBackgroundStarts,
       ...(activeBackgroundSweep ? [activeBackgroundSweep] : []),
     ]);

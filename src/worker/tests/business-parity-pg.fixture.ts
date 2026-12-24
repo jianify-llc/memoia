@@ -15,7 +15,8 @@ import { countTokens } from "../src/models";
 import { forgetUser, getHistory, stageImport } from "../src/facts";
 import { createUser } from "../src/management";
 import { flushBlob } from "../src/fact-flush";
-import { flush, consume } from "../src/maintenance";
+import { flush } from "../src/maintenance";
+import { startBackgroundTask } from "../src/background-runtime";
 import worker from "../src/index";
 
 const db = new Database(process.env.MEMOIA_TEST_DATABASE_URL!);
@@ -27,10 +28,15 @@ const runtime = {
   db,
   env: {
     OPENAI_API_KEY: "local",
+    OPENAI_BASE_URL: "https://provider.invalid/v1",
     MAINTENANCE_ENABLED: "true",
     MEMOIA_CONFIG: '{"enable_event_embedding":false}',
   },
   deadline: Date.now() + 120000,
+};
+const manualRuntime = {
+  ...runtime,
+  env: { ...runtime.env, MAINTENANCE_ENABLED: "false" },
 };
 const scope = { userId, projectId };
 async function createRows(user: string, project: string) {
@@ -287,16 +293,11 @@ try {
           },
         ],
       });
-      const sealed = await flushBlob(runtime, concurrent, "race", {
+      const sealed = await flushBlob(manualRuntime, concurrent, "race", {
         idempotency_key: "seal",
         append_operation_ids: [staged.operation_id],
       });
-      const pending = consume(runtime, {
-        kind: "fact_flush",
-        user_id: concurrent.userId,
-        project_id: projectId,
-        operation_id: sealed.operation_id,
-      });
+      const pending = startBackgroundTask(runtime, sealed.operation_id);
       await entered;
       await forgetUser(runtime, concurrent);
       release();
@@ -348,7 +349,7 @@ try {
         JSON.stringify([{ kind: "added", fact_id: rows.fact, version: 1 }]),
       ],
     );
-    const op = await flush(runtime, current, "inflight");
+    const op = await flush(manualRuntime, current, "inflight");
     let started!: () => void, release!: () => void;
     const entered = new Promise<void>((resolve) => {
       started = resolve;
@@ -387,12 +388,7 @@ try {
       });
     };
     try {
-      const pending = consume(runtime, {
-        kind: "flush",
-        user_id: current.userId,
-        project_id: projectId,
-        operation_id: op.operation_id,
-      });
+      const pending = startBackgroundTask(runtime, op.operation_id);
       const settled = pending.then(
         () => "resolved",
         () => "rejected",
@@ -492,9 +488,7 @@ try {
   await test("forgotten identity cannot be recreated by delayed flush or later import", async () => {
     const op = await flush(runtime, scope, "before-forget");
     await forgetUser(runtime, scope);
-    await assert.rejects(consume(runtime, {
-      kind: "flush", user_id: userId, project_id: projectId, operation_id: op.operation_id,
-    }));
+    await startBackgroundTask(runtime, op.operation_id);
     await assert.rejects(
       stageImport(runtime, scope, {
         idempotency_key: "late",
@@ -517,12 +511,11 @@ try {
       HYPERDRIVE: { connectionString: process.env.MEMOIA_TEST_DATABASE_URL! },
     };
     const wakeup = {
-      kind: "flush" as const,
+      kind: "user" as const,
       user_id: userId,
       project_id: projectId,
-      operation_id: op.operation_id,
     };
-    const deliver = async (body: typeof wakeup) =>
+    const deliver = async (body: unknown) =>
       worker.queue(
         {
           messages: [{ body, ack: () => acks++, retry: () => retries++ }],
@@ -530,15 +523,11 @@ try {
         queueEnv,
       );
     await deliver(wakeup);
-    assert.equal(acks, 1, "confirmed tombstone acknowledges the stale wakeup");
+    assert.equal(acks, 1, "stale user wakeup acknowledges cleanly");
     assert.equal(retries, 0);
-    await deliver({ ...wakeup, user_id: randomUUID() });
-    assert.equal(
-      acks,
-      1,
-      "missing identity alone is not proof of permanent forgetting",
-    );
-    assert.equal(retries, 1);
+    await deliver({ kind: "unknown" });
+    assert.equal(acks, 2, "unknown queue message acknowledges cleanly to avoid poison pill");
+    assert.equal(retries, 0);
     for (const table of [
       "users",
       "memory_facts",

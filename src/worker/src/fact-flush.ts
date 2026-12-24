@@ -1,25 +1,12 @@
-import {
-  runSlice,
-  TaskLeaseLost,
-  TaskYield,
-} from "@jianify/legato";
+import { TaskLeaseLost } from "@jianify/legato";
 import { pythonHash } from "./canonical.js";
-import {
-  assertActive,
-  LeaseLostError,
-  type Sql,
-  type UserScope,
-} from "./db.js";
+import { type Sql, type UserScope } from "./db.js";
 import { ExpiredAppendInputs, SourceError } from "./errors.js";
-import { commitFactFlush, getOperation, prepareFactAppend, publicOperation } from "./facts.js";
-import { dispatch } from "./maintenance.js";
-import { claimTask, factFlushRetryPolicy, inputWithdrawn, maintenanceTasks, projectFlush, projectOperation, taskHeartbeat } from "./maintenance-task.js";
-import { getConfig } from "./models.js";
-import { withUsageTag, type Runtime, type Wakeup } from "./runtime.js";
+import { getOperation, publicOperation } from "./facts.js";
+import { inputWithdrawn, maintenanceTasks, projectFlush, projectOperation } from "./maintenance-task.js";
+import { type Runtime } from "./runtime.js";
 import { emitStructuredLog } from "./telemetry.js";
-import { recoverFactTrace, taskTraces, withTraceSavepoint } from "./trace-store.js";
-import { newTrace, withAppTrace } from "./app-trace.js";
-import { diagnose } from "./telemetry.js";
+import { taskTraces, withTraceSavepoint } from "./trace-store.js";
 import { parseUsageTag } from "./usage.js";
 
 const MAX_FLUSH_APPENDS = 32;
@@ -147,7 +134,7 @@ export async function flushBlob(
       id,
       requestKey: id,
       businessKey: id,
-      executionMode: runtime.env.OPENAI_WEBHOOK_SECRET?.trim() ? "background" : "queue",
+      executionMode: "background",
       type: "fact_flush",
       userId: scope.userId,
       bizParams: {
@@ -176,14 +163,11 @@ export async function flushBlob(
     throw error;
   });
   if (row.status === "processing") {
-    if (row.execution_mode === "background") {
-      const { startBackgroundTask } = await import("./background-runtime.js");
-      await startBackgroundTask(runtime, row.id).catch(() => {
-        emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
-      });
-      return publicOperation(await projectOperation(runtime.db, row));
-    }
-    await dispatch(runtime, row);
+    const { startBackgroundTask } = await import("./background-runtime.js");
+    await startBackgroundTask(runtime, row.id).catch(() => {
+      emitStructuredLog({ event: "background_start_deferred", operation_id: row.id }, "error");
+    });
+    return publicOperation(await projectOperation(runtime.db, row));
   }
   return publicOperation(row);
 }
@@ -251,221 +235,11 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
   });
   const receipt = await getOperation(runtime, scope, { operationId: id });
   if (result && receipt.status === "processing") {
-    if ((await maintenanceTasks.readInTx(runtime.db, id))?.executionMode === "background") {
-      const { startBackgroundTask } = await import("./background-runtime.js");
-      await startBackgroundTask(runtime, id).catch(() => {
-        emitStructuredLog({ event: "background_start_deferred", operation_id: id }, "error");
-      });
-      return getOperation(runtime, scope, { operationId: id });
-    }
-    await dispatch(runtime, result);
+    const { startBackgroundTask } = await import("./background-runtime.js");
+    await startBackgroundTask(runtime, id).catch(() => {
+      emitStructuredLog({ event: "background_start_deferred", operation_id: id }, "error");
+    });
+    return getOperation(runtime, scope, { operationId: id });
   }
   return receipt;
-}
-
-// The sweeper clears a payload without changing the lease. Any member could
-// have contributed to the in-memory draft, including a different append's text.
-class FactRangeChanged extends Error {}
-
-function startFactRequest(runtime: Runtime, id: string, owner: string, appendIds: string[], revision: string): NonNullable<Runtime["checkModelRequest"]> {
-  return async () => {
-    const before = performance.now();
-    const { rows } = await runtime.db.query(
-      `SELECT a.id,a.status,coalesce(f.request->>'input_revision','0') AS input_revision,
-              extract(epoch FROM (a.input_expires_at-clock_timestamp()))*1000 AS remaining_ms
-         FROM memoia.queue_tasks t
-         JOIN memoia.memory_operations f ON f.id=t.id
-         LEFT JOIN memoia.memory_operations a ON a.fact_flush_id=t.id
-        WHERE t.id=$1 AND t.execution_mode='queue' AND t.lease_id=$2
-        ORDER BY a.id`,
-      [id, owner],
-    );
-    if (!rows.length) throw new TaskLeaseLost();
-    // Charge the whole round trip against the DB's remaining lifetime. This
-    // also covers a delayed positive reply without comparing two wall clocks.
-    if (rows.length !== appendIds.length || rows.some((row, index) =>
-      row.id !== appendIds[index] || row.status !== "processing" || row.input_revision !== revision,
-    )) throw new FactRangeChanged();
-    const remaining = Math.min(...rows.map((row) => Number(row.remaining_ms)));
-    if (!(remaining > performance.now() - before)) throw new FactRangeChanged();
-    return true;
-  };
-}
-
-export async function consumeFactFlush(
-  runtime: Runtime,
-  message: Extract<Wakeup, { kind: "fact_flush" }>,
-) {
-  const id = message.operation_id;
-  const scope = { userId: message.user_id, projectId: message.project_id };
-  const { rows: [record] } = await runtime.db.query(
-    "SELECT request FROM memoia.memory_operations WHERE id=$1 AND user_id=$2 AND project_id=$3 AND kind='fact_flush'",
-    [id, scope.userId, scope.projectId],
-  );
-  if (!record) {
-    await assertActive(runtime.db, scope);
-    return;
-  }
-  const claimed = await claimTask(runtime.db, id, "fact_flush");
-  if (!claimed?.leaseId || !claimed.startedAt || !claimed.leaseExpiresAt) return;
-  const attemptId = diagnose(() => crypto.randomUUID());
-  emitStructuredLog({ event: "task_claimed", operation_id: id, kind: "fact_flush", source_status: "unavailable",
-    attempt: claimed.runAttempts, attempt_id: attemptId, occurred_at_ms: Date.now() });
-  const { leaseId: owner, startedAt, leaseExpiresAt } = claimed;
-  const appendIds = record.request.append_operation_ids as string[];
-  const restored = await recoverFactTrace(runtime.db, id, scope.userId, scope.projectId,
-    { revision: String(record.request.input_revision ?? "0"), appendIds });
-  const appTrace = diagnose(() => newTrace(restored.parent)) ?? null;
-  emitStructuredLog({ event: "task_trace_restored", operation_id: id, source_status: restored.complete ? "complete" : "incomplete",
-    app_trace_id: appTrace?.traceId, app_span_id: appTrace?.spanId, attempt_id: attemptId, link_count: restored.links.length,
-    snapshot_generation: restored.snapshotGeneration, snapshot_refs: restored.snapshotRefs,
-    snapshot_ref_count: restored.snapshotRefs?.length, reason: restored.reason,
-    occurred_at_ms: Date.now() });
-  const { db } = runtime;
-  await withAppTrace(appTrace, () => runSlice({
-      startedAt,
-      leaseExpiresAt,
-      signal: runtime.signal,
-      ...taskHeartbeat(db, id, owner),
-      execute: async (budget) => {
-        try {
-          const slice = withUsageTag({ ...runtime, deadline: Infinity }, claimed.bizParams?.usage_tag);
-          // Each slice shares one project configuration across its appends and model calls.
-          let configRead: ReturnType<typeof getConfig> | undefined;
-          const readConfig = () =>
-            (configRead ??= getConfig(slice, scope.projectId));
-          const ready = await runtime.db.query<{ id: string }>(
-            `SELECT a.id FROM memoia.memory_operations a JOIN memoia.memory_operations o ON o.id=a.fact_flush_id
-              WHERE a.fact_flush_id=$1 AND a.status='processing'
-                AND a.input_expires_at>clock_timestamp()
-                AND NOT EXISTS (
-                  SELECT 1 FROM memoia.memory_operations f WHERE f.fact_flush_id=$1
-                    AND (f.status='failed' OR f.input_expires_at IS NULL OR f.input_expires_at<=clock_timestamp())
-                )
-                AND (a.available_at IS NULL OR a.available_at<=clock_timestamp())
-                AND a.request->'fact_prepared'->>'input_revision' IS DISTINCT FROM coalesce(o.request->>'input_revision','0')
-              ORDER BY a.available_at NULLS FIRST,a.created_at,a.id`,
-            [id],
-          );
-          for (const { id: appendId } of ready.rows) {
-            budget.assertCanStartWork();
-            const stop = await prepareFactAppend(
-              slice,
-              scope,
-              id,
-              owner,
-              appendId,
-              budget,
-              readConfig,
-              (revision) => startFactRequest(slice, id, owner, appendIds, revision),
-            ).catch((error) => {
-              // Reuse the original range settlement below, including permanent
-              // rejection codes and input_required. Never retry an expired draft.
-              if (error instanceof FactRangeChanged) return true;
-              throw error;
-            });
-            if (stop) break;
-          }
-          // The normal path checks ownership and inputs in the publication transaction.
-          const { rows } = await db.query(
-            `SELECT a.id,a.blob_id,a.status,a.error,a.request->'fact_prepared' AS prepared,
-                    a.request->>'maintenance_reasoning_effort' AS maintenance_effort,
-                    (a.input_expires_at IS NULL OR a.input_expires_at<=clock_timestamp()) AS expired,
-                    (a.request->'fact_prepared'->>'input_revision'=coalesce(o.request->>'input_revision','0')) AS ready,
-                    least(coalesce(a.available_at,clock_timestamp()),a.input_expires_at) AS next_run_at
-               FROM memoia.memory_operations a JOIN memoia.memory_operations o ON o.id=a.fact_flush_id
-              WHERE a.fact_flush_id=$1 ORDER BY a.created_at,a.id`,
-            [id],
-          );
-          if (
-            rows.length !== appendIds.length ||
-            rows.map((row) => row.id).sort().some((id, i) => id !== appendIds[i])
-          )
-            throw new SourceError(
-              "fact_flush_manifest_mismatch",
-              "The sealed append list changed",
-              409,
-            );
-          const failures = rows.filter(
-            (row) => row.status === "failed" || row.expired,
-          );
-          const waiting = rows.filter((row) => !row.ready);
-          if (!failures.length && !waiting.length) {
-            await commitFactFlush(slice, scope, id, owner, budget, rows.map((row) => ({
-              id: row.id, blob_id: row.blob_id, prepared: row.prepared,
-              maintenance_effort: row.maintenance_effort,
-            })), (factCount) => emitStructuredLog({ event: "fact_flush_committed", operation_id: id,
-              outcome: "completed", source_status: restored.complete ? "complete" : "incomplete", attempt: claimed.runAttempts, attempt_id: attemptId,
-              committed_generation: `fact:${rows[0].prepared.input_revision}`, result_fact_count: factCount,
-              occurred_at_ms: Date.now() }));
-            return;
-          }
-          // Missing input or explicit rejection takes precedence over recoverable failure.
-          const failed =
-            failures.find(
-              (row) => row.expired || row.error?.retryable !== true,
-            ) ?? failures[0];
-          if (failed) {
-            // Permanent rejection clears the payload as well as its expiry.
-            const expired =
-              failed.expired &&
-              !(failed.status === "failed" && failed.error?.retryable === false);
-            const task = await maintenanceTasks.failInTx(
-              db,
-              id,
-              owner,
-              {
-                code: expired
-                  ? "input_required"
-                  : (failed.error?.code ?? "fact_flush_failed"),
-                retryable: !expired && failed.error?.retryable === true,
-                manual: true,
-              },
-              factFlushRetryPolicy,
-            );
-            if (!task) throw new TaskLeaseLost();
-            emitStructuredLog({ event: "task_attempt_settled", operation_id: id, attempt_id: attemptId,
-              attempt: claimed.runAttempts, outcome: task.status, occurred_at_ms: Date.now() });
-          } else {
-            const next = Math.min(
-              ...waiting.map((row) => new Date(row.next_run_at).getTime()),
-            );
-            const yielded = await maintenanceTasks.yieldInTx(db, id, owner, null, new Date(next));
-            if (!yielded) throw new TaskLeaseLost();
-            emitStructuredLog({ event: "task_attempt_settled", operation_id: id, attempt_id: attemptId,
-              attempt: claimed.runAttempts, outcome: yielded.status, occurred_at_ms: Date.now() });
-          }
-        } catch (error) {
-          if (runtime.signal?.aborted) throw runtime.signal.reason;
-          if (error instanceof TaskYield || error instanceof TaskLeaseLost) {
-            emitStructuredLog({ event: "task_attempt_stopped", operation_id: id, attempt_id: attemptId,
-              attempt: claimed.runAttempts, outcome: error instanceof TaskLeaseLost ? "lease_lost" : "slice_stopped",
-              occurred_at_ms: Date.now() });
-            return;
-          }
-          if (error instanceof LeaseLostError) {
-            const yielded = await maintenanceTasks.yieldInTx(db, id, owner, null);
-            emitStructuredLog({ event: "task_attempt_settled", operation_id: id, attempt_id: attemptId,
-              attempt: claimed.runAttempts, outcome: yielded?.status ?? "unconfirmed", occurred_at_ms: Date.now() });
-            return;
-          }
-          const failed = await maintenanceTasks.failInTx(
-            db, id, owner,
-            {
-              code: error instanceof SourceError ? error.code : "fact_flush_failed",
-              retryable:
-                !(error instanceof SourceError) ||
-                error.code !== "fact_flush_manifest_mismatch",
-              ...(error instanceof SourceError &&
-              error.code === "fact_provider_quota_exhausted"
-                ? { manual: true }
-                : {}),
-            },
-            factFlushRetryPolicy,
-          );
-          emitStructuredLog({ event: "task_attempt_settled", operation_id: id,
-            attempt_id: attemptId, attempt: claimed.runAttempts, outcome: failed?.status ?? "unconfirmed", occurred_at_ms: Date.now() });
-        }
-      },
-    }));
 }

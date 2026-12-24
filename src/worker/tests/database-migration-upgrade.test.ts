@@ -158,10 +158,10 @@ test(
           (await db.query("SELECT source_id, flush_operation_id, fact_completed_at, fact_changes FROM memoia.memory_blobs")).rows,
           [{ source_id: "dialog", flush_operation_id: null, fact_completed_at: null, fact_changes: [] }],
         );
-        assert.equal(
-          (await db.query(`SELECT column_name FROM information_schema.columns
-            WHERE table_schema='memoia' AND table_name='queue_tasks' AND column_name='execution_mode'`)).rowCount,
-          0,
+        assert.deepEqual(
+          (await db.query(`SELECT column_name, data_type, character_maximum_length FROM information_schema.columns
+            WHERE table_schema='memoia' AND table_name='queue_tasks' AND column_name='execution_mode'`)).rows,
+          [{ column_name: "execution_mode", data_type: "character varying", character_maximum_length: 16 }],
         );
         assert.equal((await db.query("SELECT to_regclass('memoia.usage_events') IS NOT NULL AS present")).rows[0].present, true);
         assert.equal((await db.query("SELECT version FROM memoia.user_profiles WHERE id=$1", [profileId])).rows[0].version, "17");

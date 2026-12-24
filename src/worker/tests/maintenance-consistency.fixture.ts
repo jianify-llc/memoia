@@ -34,6 +34,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
         db,
         env: {
           OPENAI_API_KEY: "unused",
+          OPENAI_BASE_URL: "https://provider.invalid/v1",
           MEMOIA_CONFIG: '{"enable_event_embedding":false}',
         },
         deadline: Date.now() + 60000,
@@ -74,10 +75,13 @@ test("maintenance rejects related changes before writing and accepts unrelated a
         });
         const receipt = await flush(runtime, scope, "fixed");
         const task = await db.transaction((tx) =>
-          maintenanceTasks.claimInTx(tx, receipt.operation_id),
+          maintenanceTasks.claimBackgroundStartInTx(tx, receipt.operation_id, {
+            leaseMs: 180_000,
+          }),
         );
         assert.ok(task?.leaseId);
         const owner = task.leaseId;
+        const backgroundOwner = { leaseId: owner, runAttempt: task.runAttempts };
         const row = (
           await db.query("SELECT * FROM memoia.memory_operations WHERE id=$1", [
             receipt.operation_id,
@@ -91,7 +95,15 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           blobIds: [blobId],
           changes: [{ kind: "added", fact_id: factId, version: 1 }],
         };
-        const ctx = new MaintenanceContext(runtime, claim, async () => {});
+        const ctx = new MaintenanceContext(
+          runtime,
+          claim,
+          async () => {},
+          undefined,
+          undefined,
+          undefined,
+          backgroundOwner,
+        );
         await ctx.prepare();
         await ctx.readChanges();
         const profile = await ctx.stage("profiles", [
@@ -156,7 +168,15 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           assert.deepEqual(history.removed, []);
           assert.equal((await maintenanceTasks.readInTx(db, row.id))?.status, "running");
 
-          const resumed = new MaintenanceContext(runtime, claim, async () => {});
+          const resumed = new MaintenanceContext(
+            runtime,
+            claim,
+            async () => {},
+            undefined,
+            undefined,
+            undefined,
+            backgroundOwner,
+          );
           await resumed.prepare();
           await resumed.readChanges();
           await resumed.read("profiles", profile.ids);
@@ -245,7 +265,14 @@ test("maintenance rejects related changes before writing and accepts unrelated a
             [row.id],
           );
         if (conflict === "reclaimed")
-          assert.ok(await maintenanceTasks.reclaimExpiredInTx(db, row.id, owner));
+          assert.ok(
+            await maintenanceTasks.reclaimExpiredBackgroundInTx(
+              db,
+              row.id,
+              backgroundOwner,
+              { leaseMs: 180_000 },
+            ),
+          );
         if (conflict === "model-during-publication") {
           db.transaction = ((fn, options) => originalTransaction.call(db, (tx) => fn({
             query: (async (sql, values) => {
@@ -277,13 +304,20 @@ test("maintenance rejects related changes before writing and accepts unrelated a
                 assert.equal(result.rowCount, 1);
                 interrupted = true;
                 await db.query("UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [row.id]);
-                assert.ok(await maintenanceTasks.reclaimExpiredInTx(db, row.id, owner));
+                assert.ok(
+                  await maintenanceTasks.reclaimExpiredBackgroundInTx(
+                    db,
+                    row.id,
+                    backgroundOwner,
+                    { leaseMs: 180_000 },
+                  ),
+                );
               }
               return result;
             }) as typeof tx.query,
           }), options)) as typeof db.transaction;
         }
-        if (["unrelated", "expired-heartbeat", "deadline", "deadline-during-publication"].includes(conflict)) {
+        if (["unrelated", "deadline", "deadline-during-publication"].includes(conflict)) {
           await ctx.commit();
           assert.equal((await db.query("SELECT count(*)::int n FROM memoia.user_profiles WHERE id=$1", [profile.ids[0]])).rows[0].n, 1);
           assert.equal((await db.query("SELECT count(*)::int n FROM memoia.user_events WHERE id=$1", [event.ids[0]])).rows[0].n, 1);
@@ -300,8 +334,9 @@ test("maintenance rejects related changes before writing and accepts unrelated a
           await assert.rejects(
             ctx.commit(conflict === "foreign-publication" || conflict === "derived-read-deleted"),
             (error: any) =>
-              conflict === "reclaimed" || conflict === "reclaimed-during-publication" ? error instanceof TaskLeaseLost : error.code ===
-                "maintenance_read_conflict" && error.retryable === true,
+              ["expired-heartbeat", "reclaimed", "reclaimed-during-publication"].includes(conflict)
+                ? error instanceof TaskLeaseLost
+                : error.code === "maintenance_read_conflict" && error.retryable === true,
           );
           assert.equal(
             (
@@ -310,7 +345,7 @@ test("maintenance rejects related changes before writing and accepts unrelated a
                 [row.id],
               )
             ).rows[0].status,
-            conflict === "reclaimed" || conflict === "reclaimed-during-publication" ? "pending" : "running",
+            "running",
           );
           assert.equal(
             (

@@ -17,6 +17,7 @@ import {
   isValidResponseId,
   normalizeWebhookId,
   preserveHandledWebhookIds,
+  processBackgroundResponse,
   reconcileBackgroundTask,
   submitBackgroundTurn,
   verifyOpenAIWebhook,
@@ -29,7 +30,8 @@ import {
   type BackgroundTurnState,
 } from "../src/openai-background.js";
 import { createLegatoBackgroundPort } from "../src/maintenance-task.js";
-import { handleDefaultBackgroundWebhook } from "../src/background-runtime.js";
+import { handleDefaultBackgroundWebhook, startBackgroundTask } from "../src/background-runtime.js";
+import { projectTraceTimeline } from "../src/trace-query.js";
 import {
   buildFactBackgroundRequest,
   createInitialFactTurn,
@@ -1086,7 +1088,7 @@ type SimTaskRow = {
   id: string;
   request_key: string;
   business_key: string;
-  execution_mode: "queue" | "background";
+  execution_mode: "background";
   type: "fact_flush" | "maintenance_flush";
   user_id: string;
   operation_id: number | null;
@@ -1165,7 +1167,7 @@ function createTransactionalSimDb(initial: {
   function decodeProjected(row: SimTaskRow) {
     return {
       ...cloneRow(row),
-      failure_count: 0,
+      failure_count: row.fail_reasons.filter((r) => r.phase !== "scheduling").length,
       last_failure: row.fail_reasons.at(-1) ?? null,
     };
   }
@@ -1235,6 +1237,81 @@ function createTransactionalSimDb(initial: {
         const cur = getRow();
         if (cur.id !== id) return { rows: [], rowCount: 0 };
         return { rows: [decodeProjected(cur)], rowCount: 1 };
+      }
+
+      if (normalized.includes("SET status='running',lease_id=$2,") && normalized.includes("status=ANY($4::text[])")) {
+        await acquireLock();
+        const [id, leaseId, leaseMs, statuses, expectedType] = values as [
+          string,
+          string,
+          number,
+          string[],
+          string | null,
+        ];
+        const cur = getRow();
+        if (
+          cur.id !== id ||
+          cur.execution_mode !== "background" ||
+          !statuses.includes(cur.status) ||
+          cur.lease_id !== null ||
+          (expectedType && cur.type !== expectedType)
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        const next: SimTaskRow = {
+          ...cur,
+          status: "running",
+          lease_id: leaseId,
+          lease_expires_at: new Date(now.getTime() + leaseMs),
+          first_started_at: cur.run_attempts === 0 ? now : cur.first_started_at,
+          started_at: now,
+          run_attempts: cur.run_attempts + 1,
+          dispatch_failures: 0,
+          next_dispatch_at: null,
+          updated_at: now,
+        };
+        setRow(next);
+        return { rows: [decodeProjected(next)], rowCount: 1 };
+      }
+
+      if (normalized.includes("SET status='model_running',lease_id=$4,")) {
+        await acquireLock();
+        const [id, leaseId, runAttempt, responseId, nextRunAt, resultCode, _prevJson, nextJson] = values as [
+          string,
+          string,
+          number,
+          string,
+          Date,
+          string | null,
+          string | undefined,
+          string | undefined,
+        ];
+        const cur = getRow();
+        if (
+          cur.id !== id ||
+          cur.execution_mode !== "background" ||
+          cur.status !== "running" ||
+          cur.lease_id !== leaseId ||
+          cur.run_attempts !== runAttempt ||
+          !cur.lease_expires_at ||
+          cur.lease_expires_at.getTime() <= now.getTime()
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        const next: SimTaskRow = {
+          ...cur,
+          status: "model_running",
+          lease_id: responseId,
+          lease_expires_at: null,
+          started_at: null,
+          next_run_at: new Date(nextRunAt),
+          execution_state: nextJson !== undefined ? JSON.parse(nextJson) : cur.execution_state,
+          result_code: resultCode ?? cur.result_code,
+          next_dispatch_at: null,
+          updated_at: now,
+        };
+        setRow(next);
+        return { rows: [decodeProjected(next)], rowCount: 1 };
       }
 
       if (normalized.includes("SET status='running', lease_expires_at=") && normalized.includes("run_attempts=run_attempts+1")) {
@@ -1350,9 +1427,65 @@ function createTransactionalSimDb(initial: {
         return { rows: [decodeProjected(next)], rowCount: 1 };
       }
 
+      if (normalized.includes("SET next_run_at=$3, updated_at=clock_timestamp()") && normalized.includes("status='model_running'")) {
+        await acquireLock();
+        const [id, leaseId, nextRunAt] = values as [string, string, Date];
+        const cur = getRow();
+        if (cur.id !== id || cur.execution_mode !== "background" || cur.status !== "model_running" || cur.lease_id !== leaseId) {
+          return { rows: [], rowCount: 0 };
+        }
+        setRow({ ...cur, next_run_at: new Date(nextRunAt), updated_at: now });
+        return { rows: [], rowCount: 1 };
+      }
+
+      if (normalized.includes("legato_clock AS MATERIALIZED") && normalized.includes("SELECT t.* FROM")) {
+        await acquireLock();
+        const [id, leaseId, runAttempt] = values as [string, string, number];
+        const cur = getRow();
+        const unexpired = cur.lease_expires_at !== null && cur.lease_expires_at.getTime() > now.getTime();
+        if (
+          cur.id !== id ||
+          cur.execution_mode !== "background" ||
+          cur.status !== "running" ||
+          cur.lease_id !== leaseId ||
+          cur.run_attempts !== runAttempt ||
+          !unexpired
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        return { rows: [decodeProjected(cur)], rowCount: 1 };
+      }
+
+      if (normalized.includes("SET status='pending',finished_at=NULL")) {
+        await acquireLock();
+        const [id, expectedStatus, expectedRunAttempts] = values as [string, string | undefined, number | undefined];
+        const cur = getRow();
+        if (
+          cur.id !== id ||
+          (cur.status !== "failed" && cur.status !== "manual") ||
+          cur.lease_id !== null ||
+          (expectedStatus !== undefined && cur.status !== expectedStatus) ||
+          (expectedRunAttempts !== undefined && cur.run_attempts !== expectedRunAttempts)
+        ) {
+          return { rows: [], rowCount: 0 };
+        }
+        const next: SimTaskRow = {
+          ...cur,
+          status: "pending",
+          lease_id: null,
+          lease_expires_at: null,
+          started_at: null,
+          finished_at: null,
+          result_code: "TASK_RECOVERED",
+          updated_at: now,
+        };
+        setRow(next);
+        return { rows: [decodeProjected(next)], rowCount: 1 };
+      }
+
       if (normalized.includes("fail_reasons=fail_reasons||jsonb_build_array")) {
         await acquireLock();
-        const [id, leaseId, runAttempt, code, retryable, , , , manual] = values as [
+        const [id, leaseId, runAttempt, code, retryable, limit, , , manual, phase] = values as [
           string,
           string,
           number,
@@ -1362,6 +1495,7 @@ function createTransactionalSimDb(initial: {
           number[],
           Date | null,
           boolean,
+          string,
         ];
         const cur = getRow();
         const unexpired = cur.lease_expires_at !== null && cur.lease_expires_at.getTime() > now.getTime();
@@ -1377,9 +1511,13 @@ function createTransactionalSimDb(initial: {
         }
         const clearsState = normalized.includes("execution_state=$16::jsonb");
         const nextStateJson = clearsState ? (values[15] as string | null) : undefined;
+        const priorFailures = cur.fail_reasons.filter((r) => r.phase !== "scheduling").length;
+        const nextCount = priorFailures + 1;
+        const canRetry = retryable && (limit === null || nextCount < limit);
+        const nextStatus: SimTaskRow["status"] = manual ? "manual" : canRetry ? "retry_wait" : "failed";
         const next: SimTaskRow = {
           ...cur,
-          status: manual ? "manual" : retryable ? "retry_wait" : "failed",
+          status: nextStatus,
           result_code: code,
           execution_state:
             nextStateJson !== undefined
@@ -1390,12 +1528,16 @@ function createTransactionalSimDb(initial: {
           lease_id: null,
           lease_expires_at: null,
           started_at: null,
-          finished_at: manual || retryable ? null : now,
-          fail_reasons: [...cur.fail_reasons, { resultCode: code, retryable, runAttempt }],
+          finished_at: manual || canRetry ? null : now,
+          fail_reasons: [...cur.fail_reasons, { resultCode: code, retryable, runAttempt, phase }],
           updated_at: now,
         };
         setRow(next);
         return { rows: [decodeProjected(next)], rowCount: 1 };
+      }
+
+      if (normalized.includes("SET status='pending'") && normalized.includes("run_attempts=")) {
+        return { rows: [], rowCount: 0 };
       }
 
       if (normalized.startsWith("UPDATE memoia.queue_tasks SET lease_expires_at = clock_timestamp() - interval '1 millisecond'")) {
@@ -2214,4 +2356,787 @@ test("handledWebhookIds: non-accepted deliveries never record, lifecycle transit
   assert.equal(sim.getRow().execution_state, null);
   assert.equal(await port.claimResponse(taskRow.id, "resp_life_1", 30_000, { webhookId: "msg_after_done" }), null);
   assert.equal(sim.getRow().execution_state, null);
+});
+
+test("Background attempt logs correlate with projectTraceTimeline for A+B, withdraw A -> only B, and duplicate webhook without missing_claim_log", async (t) => {
+  const capturedLogs: Record<string, unknown>[] = [];
+  for (const level of ["info", "log", "warn", "error"] as const) {
+    t.mock.method(console, level, (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") capturedLogs.push(parsed);
+      } catch {}
+    });
+  }
+
+  const transport = "1".repeat(32);
+  const spanA = "2".repeat(16);
+  const spanB = "3".repeat(16);
+  const parentA = "4".repeat(16);
+  const parentB = "5".repeat(16);
+  const opA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const opB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const userId = "11111111-1111-4111-8111-111111111111";
+  const projectId = "trace_e2e_proj";
+  const blobId = "22222222-2222-4222-8222-222222222222";
+  const sources = [
+    { traceId: "a".repeat(32), inputRef: "A", parentSpanId: parentA },
+    { traceId: "b".repeat(32), inputRef: "B", parentSpanId: parentB },
+  ];
+
+  const runScenario = async (scenario: "ab" | "withdraw_a") => {
+    capturedLogs.length = 0;
+    const taskId = crypto.randomUUID();
+    let revision = "0";
+    let appendIds = [opA, opB];
+    const generations = new Map<string, string>([[opA, "1"], [opB, "1"]]);
+    const drafts = new Map<string, any>();
+    const reviewed = new Map<string, any>();
+    const prepared = new Map<string, any>();
+    const statuses = new Map<string, string>([[opA, "processing"], [opB, "processing"]]);
+    const usageEventIds = new Set<string>();
+    let usageCounterWrites = 0;
+    let factInsertCount = 0;
+    let currentResponseId = "resp_trace_e2e_1";
+    const taskRow = makeSimTaskRow({
+      id: taskId,
+      user_id: userId,
+      type: "fact_flush",
+      status: "pending",
+      lease_id: null,
+      lease_expires_at: null,
+      run_attempts: 0,
+      execution_state: null,
+      biz_params: { project_id: projectId, blob_id: blobId },
+    });
+    const sim = createTransactionalSimDb({ task: taskRow });
+    const traceSources = [
+      { task_id: opA, generation: "origin:0", source_ref: opA, trace_id: transport, parent_span_id: spanA, trace_flags: "00", created_at: new Date(1) },
+      { task_id: opB, generation: "origin:0", source_ref: opB, trace_id: transport, parent_span_id: spanB, trace_flags: "00", created_at: new Date(1) },
+      { task_id: taskId, generation: "fact:0", source_ref: `${opA}:1`, trace_id: transport, parent_span_id: spanA, trace_flags: "00", created_at: new Date(2) },
+      { task_id: taskId, generation: "fact:0", source_ref: `${opB}:1`, trace_id: transport, parent_span_id: spanB, trace_flags: "00", created_at: new Date(2) },
+      ...(scenario === "withdraw_a"
+        ? [{ task_id: taskId, generation: "fact:1", source_ref: `${opB}:2`, trace_id: transport, parent_span_id: spanB, trace_flags: "00", created_at: new Date(3) }]
+        : []),
+    ];
+
+    const makeAppendRow = (aid: string) => {
+      const prep = prepared.get(aid);
+      const rev = reviewed.get(aid);
+      const dr = drafts.get(aid);
+      return {
+        id: aid,
+        blob_id: blobId,
+        generation: generations.get(aid) ?? "1",
+        status: statuses.get(aid) ?? "processing",
+        error: null,
+        expired: false,
+        ready: Boolean(prep && prep.input_revision === revision),
+        input_revision: revision,
+        draft: dr ?? null,
+        reviewed: rev ?? null,
+        prepared: prep ?? null,
+        maintenance_effort: null,
+        messages: [{
+          message_id: aid === opA ? "mA" : "mB",
+          role: "user",
+          content: aid === opA ? "Alice likes tea" : "Bob likes coffee",
+          occurred_at: "2026-12-01T00:00:00Z",
+        }],
+      };
+    };
+
+    const baseQuery = sim.db.query;
+    const baseTx = sim.db.transaction;
+    const query = async (sql: string, values: any[] = []) => {
+      if (sql.includes("INSERT INTO memoia.usage_events")) {
+        const id = String(values[4]);
+        if (usageEventIds.has(id)) return { rows: [], rowCount: 0 };
+        usageEventIds.add(id);
+        return { rows: [{ id }], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO memoia.usage_counters")) {
+        usageCounterWrites++;
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("UPDATE memoia.billings")) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("SELECT 1 FROM memoia.users") && sql.includes("FOR KEY SHARE")) {
+        return { rows: [{ ok: 1 }], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO memoia.memory_user_states")) {
+        return { rows: [{ version: 1 }], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO memoia.memory_facts")) {
+        factInsertCount++;
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("UPDATE memoia.memory_messages target SET processed=true")) {
+        return {
+          rows: appendIds.map((aid) => ({ append_id: aid, message_id: aid === opA ? "mA" : "mB" })),
+          rowCount: appendIds.length,
+        };
+      }
+      if (sql.includes("UPDATE memoia.memory_operations a SET status='completed'")) {
+        for (const aid of appendIds) statuses.set(aid, "completed");
+        return { rows: [], rowCount: appendIds.length };
+      }
+      if (sql.includes("UPDATE memoia.memory_blobs")) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("FROM memoia.task_trace_sources") && sql.includes("ANY(") && sql.includes("origin:0")) {
+        return {
+          rows: appendIds.map((aid) => ({
+            task_id: aid,
+            generation: "origin:0",
+            source_ref: aid,
+            trace_id: transport,
+            parent_span_id: aid === opA ? spanA : spanB,
+            trace_flags: "00",
+          })),
+          rowCount: appendIds.length,
+        };
+      }
+      if (sql.includes("SAVEPOINT memoia_trace_batch") || sql.includes("RELEASE SAVEPOINT memoia_trace_batch") || sql.includes("INSERT INTO memoia.task_trace_sources")) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (sql.includes("UPDATE memoia.memory_operations o") && sql.includes("jsonb_set")) {
+        const appendId = String(values[3]);
+        const key = String(values[5]);
+        const payload = JSON.parse(String(values[6]));
+        if (key === "fact_draft") drafts.set(appendId, payload);
+        if (key === "fact_review_candidate") reviewed.set(appendId, payload);
+        if (key === "fact_prepared") prepared.set(appendId, payload);
+        return { rows: [], rowCount: 1 };
+      }
+      if (sql.includes("FROM memoia.memory_operations o") && sql.includes("JOIN memoia.projects p")) {
+        return { rows: [{ project_status: "active", forgotten: false }], rowCount: 1 };
+      }
+      if (sql.includes("FROM memoia.memory_operations") && sql.includes("kind='fact_flush'") && sql.includes("append_operation_ids") && !sql.includes("task_trace_sources")) {
+        return {
+          rows: [{ id: taskId, user_id: userId, project_id: projectId, input_revision: revision, append_operation_ids: appendIds }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM memoia.memory_operations a") && sql.includes("JOIN memoia.memory_operations f ON f.id=a.fact_flush_id")) {
+        const targetId = values[1];
+        const rows = appendIds.map(makeAppendRow).filter((r) => !targetId || r.id === targetId || true);
+        return { rows, rowCount: rows.length };
+      }
+      if (sql.includes("SELECT message FROM inputs WHERE message_id=ANY")) {
+        const requested = new Set<string>(values[1] ?? []);
+        const msgs = appendIds
+          .map((aid) => makeAppendRow(aid).messages[0])
+          .filter((m) => requested.has(m.message_id));
+        return { rows: msgs.map((message) => ({ message })), rowCount: msgs.length };
+      }
+      if (sql.includes("FROM memoia.projects WHERE project_id=$1")) {
+        return { rows: [{ profile_config: JSON.stringify({ language: "en", enable_event_embedding: false }) }], rowCount: 1 };
+      }
+      if (sql.includes("FROM memoia.memory_operations f") && sql.includes("LEFT JOIN memoia.memory_operations a")) {
+        const cur = sim.getRow();
+        return {
+          rows: appendIds.map((aid) => ({
+            owned: cur.execution_mode === "background" && cur.status === "running" && cur.lease_id === values[1] && cur.run_attempts === values[2],
+            tenant_active: true,
+            current_revision: revision,
+            member_id: aid,
+            member_status: statuses.get(aid) ?? "processing",
+            member_generation: generations.get(aid) ?? "1",
+            remaining_ms: 600_000,
+          })),
+          rowCount: appendIds.length,
+        };
+      }
+      if (sql.includes("FROM memoia.queue_tasks t") && sql.includes("project_status") && sql.includes("forgotten")) {
+        const cur = sim.getRow();
+        if (cur.lease_id !== values[0]) return { rows: [], rowCount: 0 };
+        return {
+          rows: [{ ...cur, operation_project_id: projectId, operation_user_id: userId, project_status: "active", forgotten: false }],
+          rowCount: 1,
+        };
+      }
+      if (sql.includes("FROM memoia.memory_operations o") && sql.includes("memoia.task_trace_sources") && sql.includes("LEFT JOIN")) {
+        const curGen = `fact:${revision}`;
+        const activeTraces = traceSources.filter((r) => r.task_id === taskId && r.generation === curGen);
+        const expected = appendIds.map((aid) => `${aid}:${generations.get(aid) ?? "1"}`);
+        return {
+          rows: activeTraces.map((r) => ({
+            manifest: appendIds,
+            expected,
+            total: appendIds.length,
+            accounted: appendIds.length,
+            revision,
+            source_ref: r.source_ref,
+            trace_id: r.trace_id,
+            parent_span_id: r.parent_span_id,
+            trace_flags: r.trace_flags,
+          })),
+          rowCount: activeTraces.length,
+        };
+      }
+      if (sql.includes("SELECT 1 FROM memoia.task_trace_sources")) {
+        const match = traceSources.some((r) => r.task_id === values[4] && r.generation === "origin:0" && r.trace_id === values[2] && r.parent_span_id === values[3]);
+        return { rows: match ? [{ ok: 1 }] : [], rowCount: match ? 1 : 0 };
+      }
+      if (sql.includes("FROM memoia.task_trace_sources t JOIN memoia.memory_operations o")) {
+        const cur = sim.getRow();
+        const matching = traceSources.filter((r) => r.trace_id === values[2] && r.parent_span_id === values[3]).map((r) => ({
+          ...r,
+          kind: r.generation === "origin:0" ? "append" : "fact_flush",
+          operation_status: cur.status === "succeeded" ? "completed" : "processing",
+          current_generation: r.task_id === taskId ? `fact:${revision}` : null,
+          task_status: r.task_id === taskId ? cur.status : null,
+          run_attempts: r.task_id === taskId ? cur.run_attempts : null,
+          first_started_at: r.task_id === taskId ? new Date(2) : null,
+          finished_at: r.task_id === taskId && cur.status === "succeeded" ? new Date(10) : null,
+          result_code: r.task_id === taskId ? cur.result_code : null,
+          result_fact_count: r.task_id === taskId && cur.status === "succeeded" ? 1 : null,
+        }));
+        return { rows: matching, rowCount: matching.length };
+      }
+      return baseQuery(sql, values);
+    };
+    const db = {
+      query,
+      queryTrace: query,
+      transaction: async <T>(fn: (tx: { query: typeof query }) => Promise<T>) =>
+        baseTx(async (tx) => fn({
+          query: (async (sql: string, values: any[] = []) => {
+            if (sql.includes("queue_tasks")) {
+              return tx.query(sql, values);
+            }
+            return query(sql, values);
+          }) as typeof query,
+        })),
+      close: async () => {},
+    };
+
+    const origFetch = globalThis.fetch;
+    let postCount = 0;
+    let getCount = 0;
+    const corrByResp = new Map<string, string>();
+    const responsePayloadById = new Map<string, Record<string, unknown>>();
+    globalThis.fetch = async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/v1/responses") && String(init?.method ?? "GET").toUpperCase() === "POST") {
+        postCount++;
+        const parsed = JSON.parse(String(init?.body ?? "{}"));
+        const corrId = String(parsed?.metadata?.[CORRELATION_METADATA_KEY] ?? "");
+        const rid = `resp_trace_${scenario}_${postCount}`;
+        currentResponseId = rid;
+        corrByResp.set(rid, corrId);
+        return new Response(JSON.stringify({ id: rid, object: "response", status: "queued", output: [], metadata: { [CORRELATION_METADATA_KEY]: corrId } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const getMatch = /\/v1\/responses\/(resp_[^/]+)$/.exec(url);
+      if (getMatch && String(init?.method ?? "GET").toUpperCase() === "GET") {
+        getCount++;
+        const rid = getMatch[1];
+        const corrId = corrByResp.get(rid) ?? "";
+        const custom = responsePayloadById.get(rid);
+        return new Response(JSON.stringify(custom ?? {
+          id: rid,
+          object: "response",
+          status: "completed",
+          model: "gpt-6.1-terra",
+          service_tier: "flex",
+          metadata: { [CORRELATION_METADATA_KEY]: corrId },
+          output: [{
+            type: "function_call",
+            id: `fc_${getCount}`,
+            call_id: `call_${getCount}`,
+            name: "finish_facts",
+            arguments: JSON.stringify({
+              candidate: {
+                messages: [{
+                  message_id: appendIds[postCount - 1] === opA || (!prepared.has(opA) && appendIds.includes(opA)) ? "mA" : "mB",
+                  facts: [{
+                    content: appendIds.includes(opA) && !prepared.has(opA) ? "Alice likes tea" : "Bob likes coffee",
+                    subject: "user",
+                    reporter: "user",
+                    certainty: "asserted",
+                    any_of: [{ all_of: [appendIds.includes(opA) && !prepared.has(opA) ? "mA" : "mB"] }],
+                    fact_time: null,
+                  }],
+                }],
+              },
+            }),
+          }],
+          usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`unexpected outbound fetch: ${url}`);
+    };
+    try {
+      const rt = createRuntime(
+        {
+          OPENAI_API_KEY: "sk-local-mock",
+          OPENAI_BASE_URL: "https://provider.invalid/v1",
+          OPENAI_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
+          MAINTENANCE_ENABLED: "true",
+          MEMOIA_CONFIG: JSON.stringify({ enable_event_embedding: false }),
+        },
+        undefined,
+        db as never,
+      );
+
+      // Attempt 1: start task for A+B -> model_running.
+      await startBackgroundTask(rt, taskId);
+      assert.equal(postCount, 1);
+      assert.equal(sim.getRow().status, "model_running");
+      assert.equal(sim.getRow().run_attempts, 1);
+
+      if (scenario === "withdraw_a") {
+        // Real withdrawal semantics: bump revision & B generation, remove A, clear candidates, revoke lease -> pending!
+        revision = "1";
+        appendIds = [opB];
+        generations.set(opB, "2");
+        drafts.clear();
+        reviewed.clear();
+        prepared.clear();
+        sim.setRow((r) => ({ ...r, status: "pending", lease_id: null, lease_expires_at: null, execution_state: null }));
+
+        // Restart remaining B cleanly (Attempt 2: POST 2 -> model_running).
+        await startBackgroundTask(rt, taskId);
+        assert.equal(postCount, 2);
+        assert.equal(sim.getRow().status, "model_running");
+        assert.equal(sim.getRow().run_attempts, 2);
+
+        // Deliver webhook for B with a fresh response (Attempt 3: GET 2 -> finish_facts -> succeeded!).
+        const bodyB = JSON.stringify({ id: "evt_b_1", type: "response.completed", data: { id: currentResponseId } });
+        const headersB = new Headers(signWebhook(bodyB, { webhookId: "msg_b_dup_1" }));
+        const resB = await handleDefaultBackgroundWebhook(rt, bodyB, headersB);
+        assert.deepEqual(resB, { status: 200, body: { accepted: true, outcome: "processed" } });
+        assert.equal(sim.getRow().status, "succeeded");
+        assert.equal(factInsertCount, 1);
+        assert.equal(usageEventIds.size, 1);
+        assert.equal(usageCounterWrites, 1);
+
+        // Check active-task duplicate webhook behavior: park a separate task in model_running with handledWebhookIds
+        // (verified separately below) — here verify final task row is strictly succeeded.
+        const committedLog = capturedLogs.find((l) => l.event === "fact_flush_committed");
+        assert.ok(committedLog, "withdraw_a must emit fact_flush_committed");
+        assert.equal(committedLog.committed_generation, "fact:1");
+        assert.equal(committedLog.attempt, sim.getRow().run_attempts);
+      } else {
+        // Test A+B: deliver webhook for A (continues to B -> model_running with handledWebhookIds containing msg_ab_1!).
+        const ridA = currentResponseId;
+        const bodyA = JSON.stringify({ id: "evt_ab_1", type: "response.completed", data: { id: ridA } });
+        const headersA = new Headers(signWebhook(bodyA, { webhookId: "msg_ab_1" }));
+        const resA = await handleDefaultBackgroundWebhook(rt, bodyA, headersA);
+        assert.deepEqual(resA, { status: 200, body: { accepted: true, outcome: "processed" } }, JSON.stringify({ row: sim.getRow().result_code, failReasons: sim.getRow().fail_reasons, logs: capturedLogs.filter((l) => l.event === "task_attempt_stopped" || l.event === "task_attempt_settled") }));
+        assert.equal(postCount, 2, "must immediately submit turn for append B");
+        assert.equal(sim.getRow().status, "model_running", "still active before append B finishes");
+        assert.equal(sim.getRow().run_attempts, 2);
+
+        // Replay exact same webhook-id WHILE TASK IS STILL ACTIVE (not terminal!) -> ignored, no new attempt!
+        const dupWhileActive = await handleDefaultBackgroundWebhook(rt, bodyA, headersA);
+        assert.equal(dupWhileActive.status, 200);
+        assert.ok(["ignored", "ack_duplicate"].includes(String(dupWhileActive.body.outcome)));
+        assert.equal(sim.getRow().run_attempts, 2);
+        assert.equal(getCount, 1, "duplicate webhook must not trigger a second GET");
+        assert.equal(usageEventIds.size, 1, "duplicate webhook must not double bill");
+
+        // Now complete append B -> succeeded + fact_flush_committed!
+        const ridB = currentResponseId;
+        const bodyB = JSON.stringify({ id: "evt_ab_2", type: "response.completed", data: { id: ridB } });
+        const headersB = new Headers(signWebhook(bodyB, { webhookId: "msg_ab_2" }));
+        const resB = await handleDefaultBackgroundWebhook(rt, bodyB, headersB);
+        assert.deepEqual(resB, { status: 200, body: { accepted: true, outcome: "processed" } });
+        assert.equal(sim.getRow().status, "succeeded");
+        assert.equal(sim.getRow().run_attempts, 3);
+        assert.equal(factInsertCount, 1);
+        assert.equal(usageEventIds.size, 2);
+        assert.equal(usageCounterWrites, 2);
+        const committedLog = capturedLogs.find((l) => l.event === "fact_flush_committed");
+        assert.ok(committedLog, "ab must emit fact_flush_committed");
+        assert.equal(committedLog.committed_generation, "fact:0");
+        assert.equal(committedLog.attempt, 3);
+      }
+
+      const claimedCount = capturedLogs.filter((l) => l.event === "task_claimed").length;
+      const restoredCount = capturedLogs.filter((l) => l.event === "task_trace_restored").length;
+      assert.equal(claimedCount, sim.getRow().run_attempts, `claimed count must equal run_attempts in ${scenario}`);
+      assert.equal(restoredCount, sim.getRow().run_attempts, `restored count must equal run_attempts in ${scenario}`);
+
+      const inboundLogs = [
+        { event: "http_request_complete", app_trace_id: transport, app_parent_span_id: parentA, app_span_id: spanA, operation_id: opA, http_status: 202, occurred_at_ms: 1 },
+        { event: "http_request_complete", app_trace_id: transport, app_parent_span_id: parentB, app_span_id: spanB, operation_id: opB, http_status: 202, occurred_at_ms: 1 },
+      ];
+      const timeline = await projectTraceTimeline(db as never, { userId, projectId }, {
+        environment: "test",
+        userId: "alias",
+        transportTraceId: transport,
+        sources,
+        logs: [...inboundLogs, ...capturedLogs],
+      });
+      assert.equal(timeline.some((e) => e.reason === "missing_claim_log"), false, `unexpected missing_claim_log in ${scenario}: ${JSON.stringify(timeline)}`);
+      const receipts = timeline.filter((e) => e.type === "receipt");
+      assert.ok(receipts.length >= 1, `expected verified receipt event in ${scenario}`);
+      if (scenario === "ab") {
+        assert.deepEqual(receipts[0].sources.map((s: any) => s.inputRef).sort(), ["A", "B"]);
+        assert.equal(receipts[0].executionGeneration, "fact:0");
+      } else {
+        assert.deepEqual(receipts[0].sources.map((s: any) => s.inputRef), ["B"]);
+        assert.equal(receipts[0].executionGeneration, "fact:1");
+        assert.equal(
+          timeline.some((e) => e.attempt === 3 && e.sources?.some((s: any) => s.inputRef === "A")),
+          false,
+          "withdrawn source A must not see post-withdrawal attempt 3",
+        );
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  };
+
+  await runScenario("ab");
+  await runScenario("withdraw_a");
+});
+
+test("Background early exits (mismatch, reclaim unknown submit, bindPendingResponse handoff) emit 1:1 claim, degraded restore, and finish logs", async (t) => {
+  const capturedLogs: Record<string, unknown>[] = [];
+  for (const level of ["info", "log", "warn", "error"] as const) {
+    t.mock.method(console, level, (raw: string) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") capturedLogs.push(parsed);
+      } catch {}
+    });
+  }
+
+  const transport = "1".repeat(32);
+  const spanA = "2".repeat(16);
+  const parentA = "4".repeat(16);
+  const opA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const userId = "11111111-1111-4111-8111-111111111111";
+  const projectId = "trace_neg_proj";
+  const blobId = "22222222-2222-4222-8222-222222222222";
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1) Response ownership mismatch -> manual, run_attempts=2, 2 task_claimed, 2 task_trace_restored, 1 POST, 0 billing, 0 missing_claim_log.
+    {
+      capturedLogs.length = 0;
+      const taskId = crypto.randomUUID();
+      const sim = createTransactionalSimDb({
+        task: makeSimTaskRow({
+          id: taskId,
+          user_id: userId,
+          type: "fact_flush",
+          status: "pending",
+          lease_id: null,
+          lease_expires_at: null,
+          run_attempts: 0,
+          execution_state: null,
+          biz_params: { project_id: projectId, blob_id: blobId },
+        }),
+      });
+      let postCount = 0;
+      let billingWrites = 0;
+      const query = async (sql: string, values: any[] = []) => {
+        if (sql.includes("INSERT INTO memoia.usage_events") || sql.includes("INSERT INTO memoia.usage_counters")) {
+          billingWrites++;
+          return { rows: [], rowCount: 1 };
+        }
+        if (sql.includes("FROM memoia.memory_operations o") && sql.includes("JOIN memoia.projects p")) {
+          return { rows: [{ project_status: "active", forgotten: false }], rowCount: 1 };
+        }
+        if (sql.includes("FROM memoia.memory_operations") && sql.includes("kind='fact_flush'") && sql.includes("append_operation_ids") && !sql.includes("task_trace_sources")) {
+          return { rows: [{ id: taskId, user_id: userId, project_id: projectId, input_revision: "0", append_operation_ids: [opA] }], rowCount: 1 };
+        }
+        if (sql.includes("FROM memoia.memory_operations a") && sql.includes("JOIN memoia.memory_operations f ON f.id=a.fact_flush_id")) {
+          return {
+            rows: [{
+              id: opA, blob_id: blobId, generation: "1", status: "processing", error: null, expired: false, ready: false,
+              input_revision: "0", draft: null, reviewed: null, prepared: null, maintenance_effort: null,
+              messages: [{ message_id: "mA", role: "user", content: "hi", occurred_at: "2026-12-01T00:00:00Z" }],
+            }],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("FROM memoia.projects WHERE project_id=$1")) {
+          return { rows: [{ profile_config: JSON.stringify({ language: "en", enable_event_embedding: false }) }], rowCount: 1 };
+        }
+        if (sql.includes("FROM memoia.memory_operations f") && sql.includes("LEFT JOIN memoia.memory_operations a")) {
+          const cur = sim.getRow();
+          return {
+            rows: [{
+              owned: cur.status === "running" && cur.lease_id === values[1] && cur.run_attempts === values[2],
+              tenant_active: true, current_revision: "0", member_id: opA, member_status: "processing", member_generation: "1", remaining_ms: 600_000,
+            }],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("FROM memoia.memory_operations o") && sql.includes("memoia.task_trace_sources") && sql.includes("LEFT JOIN")) {
+          return {
+            rows: [{
+              manifest: [opA], expected: [`${opA}:1`], total: 1, accounted: 1, revision: "0",
+              source_ref: `${opA}:1`, trace_id: transport, parent_span_id: spanA, trace_flags: "00",
+            }],
+            rowCount: 1,
+          };
+        }
+        if (sql.includes("SELECT 1 FROM memoia.task_trace_sources")) {
+          return { rows: [{ ok: 1 }], rowCount: 1 };
+        }
+        if (sql.includes("FROM memoia.task_trace_sources t JOIN memoia.memory_operations o")) {
+          const cur = sim.getRow();
+          return {
+            rows: [
+              { task_id: opA, generation: "origin:0", source_ref: opA, trace_id: transport, parent_span_id: spanA, trace_flags: "00", created_at: new Date(1), kind: "append", operation_status: "processing", current_generation: null, task_status: null, run_attempts: null, first_started_at: null, finished_at: null, result_code: null, result_fact_count: null },
+              { task_id: taskId, generation: "fact:0", source_ref: `${opA}:1`, trace_id: transport, parent_span_id: spanA, trace_flags: "00", created_at: new Date(2), kind: "fact_flush", operation_status: "processing", current_generation: "fact:0", task_status: cur.status, run_attempts: cur.run_attempts, first_started_at: new Date(2), finished_at: null, result_code: cur.result_code, result_fact_count: null },
+            ],
+            rowCount: 2,
+          };
+        }
+        return sim.db.query(sql, values);
+      };
+      const db = {
+        query,
+        queryTrace: query,
+        transaction: async <T>(fn: (tx: { query: typeof query }) => Promise<T>) =>
+          sim.db.transaction(async (tx) => fn({
+            query: (async (sql: string, values: any[] = []) => sql.includes("queue_tasks") ? tx.query(sql, values) : query(sql, values)) as typeof query,
+          })),
+        close: async () => {},
+      };
+      globalThis.fetch = async (input, init) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.endsWith("/v1/responses")) {
+          postCount++;
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          return new Response(JSON.stringify({ id: "resp_mismatch_1", object: "response", status: "queued", output: [], metadata: body.metadata }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({
+          id: "resp_mismatch_1", object: "response", status: "completed", model: "gpt-6.1-terra", service_tier: "flex",
+          metadata: { [CORRELATION_METADATA_KEY]: "00000000-0000-4000-8000-000000000000" },
+          output: [], usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      };
+      const rt = createRuntime({ OPENAI_API_KEY: "sk-local", OPENAI_BASE_URL: "https://provider.invalid/v1", OPENAI_WEBHOOK_SECRET: TEST_WEBHOOK_SECRET, MAINTENANCE_ENABLED: "true", MEMOIA_CONFIG: JSON.stringify({ enable_event_embedding: false }) }, undefined, db as never);
+      await startBackgroundTask(rt, taskId);
+      const wbBody = JSON.stringify({ id: "evt_mm_1", type: "response.completed", data: { id: "resp_mismatch_1" } });
+      const res = await handleDefaultBackgroundWebhook(rt, wbBody, new Headers(signWebhook(wbBody, { webhookId: "msg_mm_1" })));
+      assert.deepEqual(res, { status: 200, body: { accepted: true, outcome: "rejected_mismatch" } });
+      assert.equal(sim.getRow().status, "manual");
+      assert.equal(sim.getRow().result_code, "background_response_mismatch");
+      assert.equal(sim.getRow().run_attempts, 2);
+      assert.equal(postCount, 1);
+      assert.equal(billingWrites, 0);
+      assert.equal(capturedLogs.filter((l) => l.event === "task_claimed").length, 2);
+      assert.equal(capturedLogs.filter((l) => l.event === "task_trace_restored").length, 2);
+      const mismatchSettled = capturedLogs.find((l) => l.event === "task_attempt_settled" && l.attempt === 2);
+      assert.equal(mismatchSettled?.outcome, "manual");
+      const timeline = await projectTraceTimeline(db as never, { userId, projectId }, {
+        environment: "test", userId: "alias", transportTraceId: transport,
+        sources: [{ traceId: "a".repeat(32), inputRef: "A", parentSpanId: spanA }],
+        logs: [
+          { event: "http_request_complete", app_trace_id: transport, app_parent_span_id: parentA, app_span_id: spanA, operation_id: opA, http_status: 202, occurred_at_ms: 1 },
+          ...capturedLogs,
+        ],
+      });
+      assert.equal(timeline.some((e) => e.reason === "missing_claim_log"), false, `mismatch produced missing_claim_log: ${JSON.stringify(timeline)}`);
+    }
+
+    // 2) Reclaim expired temporary start lease in submitting phase -> manual with matched claim/restore/settled logs.
+    {
+      const taskId = crypto.randomUUID();
+      const events: Array<{ kind: string; id: string; attempt: number; outcome?: string; status?: string }> = [];
+      const sim = createTransactionalSimDb({
+        task: makeSimTaskRow({
+          id: taskId,
+          user_id: userId,
+          type: "fact_flush",
+          status: "running",
+          lease_id: "tmp-lease-old",
+          lease_expires_at: new Date(Date.now() - 5_000),
+          run_attempts: 1,
+          execution_state: {
+            backgroundTurn: {
+              phase: "submitting", correlationId: crypto.randomUUID(), store: true, turnId: crypto.randomUUID(),
+              kind: "fact_extraction", requestedModel: "gpt-6.1-terra", requestedServiceTier: "flex",
+              requestNumber: 1, attempt: 1, flexFallbackUsed: false,
+            },
+          },
+          biz_params: { project_id: projectId, blob_id: blobId },
+        }),
+      });
+      const port = createLegatoBackgroundPort(sim.db as never);
+      const res = await reconcileBackgroundTask({
+        port,
+        client: { responses: { retrieve: async () => { throw new Error("must not call retrieve"); }, cancel: async () => ({}) } } as never,
+        task: (await port.readTask(taskId))!,
+        leaseMs: 60_000,
+        expectedTenant: { projectId, userId, projectActive: true, userForgotten: false },
+        onClaimed: ({ task, owner }) => {
+          events.push({ kind: "claimed", id: `${task.id}:${owner.runAttempt}`, attempt: owner.runAttempt });
+          return {
+            attemptId: `${task.id}:${owner.runAttempt}`,
+            attempt: owner.runAttempt,
+            ensureRestored: () => events.push({ kind: "restored", id: `${task.id}:${owner.runAttempt}`, attempt: owner.runAttempt, status: "incomplete" }),
+            finish: (outcome) => events.push({ kind: "finished", id: `${task.id}:${owner.runAttempt}`, attempt: owner.runAttempt, outcome }),
+            stop: (outcome) => events.push({ kind: "stopped", id: `${task.id}:${owner.runAttempt}`, attempt: owner.runAttempt, outcome }),
+          };
+        },
+        onPreparedOwner: async () => { throw new Error("must not resend submitting turn"); },
+        onTerminalResponse: async () => {},
+        onMissingResponse: async () => "manual_review",
+      });
+      assert.deepEqual(res, { outcome: "manual_review" });
+      assert.equal(sim.getRow().status, "manual");
+      assert.equal(sim.getRow().result_code, "background_submit_unknown");
+      assert.equal(sim.getRow().run_attempts, 2);
+      assert.deepEqual(events.map((e) => [e.kind, e.attempt, e.outcome ?? e.status ?? null]), [
+        ["claimed", 2, null],
+        ["restored", 2, "incomplete"],
+        ["finished", 2, "manual"],
+      ]);
+    }
+
+    // 3) bindPendingResponse handoff from manual -> model_running emits onBindHandoff with incremented runAttempt.
+    {
+      const taskId = crypto.randomUUID();
+      const corrId = crypto.randomUUID();
+      const handoffs: Array<{ attempt: number; leaseId: string | null; status: string }> = [];
+      const sim = createTransactionalSimDb({
+        task: makeSimTaskRow({
+          id: taskId,
+          user_id: userId,
+          type: "fact_flush",
+          status: "manual",
+          lease_id: null,
+          lease_expires_at: null,
+          run_attempts: 1,
+          result_code: "background_bind_failed",
+          execution_state: {
+            pendingBindResponseId: "resp_bind_handoff_1",
+            backgroundTurn: {
+              phase: "submitting", correlationId: corrId, store: true, turnId: crypto.randomUUID(),
+              kind: "fact_extraction", requestedModel: "gpt-6.1-terra", requestedServiceTier: "flex",
+              requestNumber: 1, attempt: 1, flexFallbackUsed: false,
+            },
+          },
+          biz_params: { project_id: projectId, blob_id: blobId },
+        }),
+      });
+      const port = createLegatoBackgroundPort(sim.db as never);
+      const wbBody = JSON.stringify({ id: "evt_bind_1", type: "response.completed", data: { id: "resp_bind_handoff_1" } });
+      await handleBackgroundWebhook({
+        port,
+        client: {
+          responses: {
+            retrieve: async () => ({ id: "resp_bind_handoff_1", object: "response", status: "in_progress", metadata: { [CORRELATION_METADATA_KEY]: corrId } }),
+            cancel: async () => ({}),
+          },
+        } as never,
+        rawBody: wbBody,
+        headers: signWebhook(wbBody, { webhookId: "msg_bind_1" }),
+        webhookSecret: TEST_WEBHOOK_SECRET,
+        onBindHandoff: ({ task, owner }) => {
+          handoffs.push({ attempt: owner.runAttempt, leaseId: task.leaseId, status: task.status });
+        },
+        onClaimed: ({ task, owner }) => ({
+          attemptId: `${task.id}:${owner.runAttempt}`,
+          attempt: owner.runAttempt,
+          ensureRestored: () => {},
+          finish: () => {},
+          stop: () => {},
+        }),
+        onTerminalResponse: async () => {},
+        onMissingResponse: async () => "manual_review",
+      });
+      assert.deepEqual(handoffs, [{ attempt: 2, leaseId: "resp_bind_handoff_1", status: "model_running" }]);
+      assert.equal(sim.getRow().run_attempts, 3);
+    }
+
+    // 4) port.fail actual status boundary: #3 retryable -> retry_wait, #4 retryable -> failed, manual=true -> manual, CAS null -> lease_lost.
+    {
+      const mkFailCase = async (
+        priorFailures: number,
+        failure: { code: string; retryable: boolean; manual?: boolean },
+        simulateCasMiss = false,
+      ) => {
+        const taskId = crypto.randomUUID();
+        const corrId = crypto.randomUUID();
+        const recorded: Array<{ kind: string; outcome?: string }> = [];
+        const sim = createTransactionalSimDb({
+          task: makeSimTaskRow({
+            id: taskId,
+            user_id: userId,
+            type: "maintenance_flush",
+            status: "model_running",
+            lease_id: `resp_fail_${priorFailures}_${failure.manual ? "m" : "r"}`,
+            lease_expires_at: null,
+            run_attempts: priorFailures + 1,
+            fail_reasons: Array.from({ length: priorFailures }, (_, i) => ({ resultCode: "incomplete", retryable: true, runAttempt: i + 1, phase: "execution" })),
+            execution_state: {
+              backgroundTurn: {
+                phase: "awaiting_response", correlationId: corrId, store: true, turnId: crypto.randomUUID(),
+                kind: "agent_loop", requestedModel: "gpt-6-luna", requestedServiceTier: "default",
+                requestNumber: 1, attempt: 1, flexFallbackUsed: true, responseId: `resp_fail_${priorFailures}_${failure.manual ? "m" : "r"}`,
+              },
+            },
+            biz_params: { project_id: projectId },
+          }),
+        });
+        const basePort = createLegatoBackgroundPort(sim.db as never);
+        const port: BackgroundTaskPort = simulateCasMiss
+          ? { ...basePort, fail: async () => null }
+          : basePort;
+        const result = await processBackgroundResponse({
+          port,
+          client: {
+            responses: {
+              retrieve: async () => ({ id: sim.getRow().lease_id!, object: "response", status: "completed", metadata: { [CORRELATION_METADATA_KEY]: corrId } }),
+              cancel: async () => ({}),
+            },
+          } as never,
+          taskId,
+          responseId: sim.getRow().lease_id!,
+          leaseMs: 60_000,
+          verifiedTerminal: true,
+          expectedTenant: { projectId, userId, projectActive: true, userForgotten: false },
+          classifyTerminalError: () => failure,
+          onClaimed: ({ task, owner }) => ({
+            attemptId: `${task.id}:${owner.runAttempt}`,
+            attempt: owner.runAttempt,
+            ensureRestored: () => recorded.push({ kind: "restored" }),
+            finish: (outcome) => recorded.push({ kind: "finished", outcome }),
+            stop: (outcome) => recorded.push({ kind: "stopped", outcome }),
+          }),
+          onTerminalResponse: async () => {
+            throw new Error("boom");
+          },
+          onMissingResponse: async () => "manual_review",
+        });
+        return { result, rowStatus: sim.getRow().status, recorded };
+      };
+
+      const third = await mkFailCase(2, { code: "incomplete", retryable: true });
+      assert.equal(third.rowStatus, "retry_wait");
+      assert.equal(third.result.outcome, "settled_retry_wait");
+      assert.deepEqual(third.recorded.at(-1), { kind: "finished", outcome: "retry_wait" });
+
+      const fourth = await mkFailCase(3, { code: "incomplete", retryable: true });
+      assert.equal(fourth.rowStatus, "failed");
+      assert.equal(fourth.result.outcome, "settled_failed");
+      assert.deepEqual(fourth.recorded.at(-1), { kind: "finished", outcome: "failed" });
+
+      const manual = await mkFailCase(0, { code: "fact_output_limit", retryable: true, manual: true });
+      assert.equal(manual.rowStatus, "manual");
+      assert.equal(manual.result.outcome, "manual_review");
+      assert.deepEqual(manual.recorded.at(-1), { kind: "finished", outcome: "manual" });
+
+      const lost = await mkFailCase(0, { code: "incomplete", retryable: true }, true);
+      assert.equal(lost.result.outcome, "lease_lost");
+      assert.deepEqual(lost.recorded.at(-1), { kind: "stopped", outcome: "lease_lost" });
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

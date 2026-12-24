@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { Database, DatabaseUnavailableError } from "../src/db";
 import {
   MaintenanceContext,
-  consume,
   flush,
   pollMaintenance,
   type Claim,
 } from "../src/maintenance";
+import { reconcileBackgroundTasks } from "../src/background-runtime";
 import { createUser } from "../src/management";
 import { startMaintenanceWorker } from "../src/maintenance-worker";
 import { maintenanceTasks } from "../src/maintenance-task";
@@ -17,13 +17,22 @@ const runtime = {
   db,
   env: {
     OPENAI_API_KEY: "local-mock",
+    OPENAI_BASE_URL: "https://provider.invalid/v1",
     MAINTENANCE_ENABLED: "true",
     MEMOIA_CONFIG: JSON.stringify({ enable_event_embedding: false }),
   },
   deadline: Date.now() + 180_000,
 };
+const manualRuntime = {
+  ...runtime,
+  env: { ...runtime.env, MAINTENANCE_ENABLED: "false" },
+};
 const projectId = `node_worker_${crypto.randomUUID()}`;
 const originalFetch = globalThis.fetch;
+globalThis.fetch = async (input) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+  throw new Error(`Unexpected outbound fetch in node-worker-pg test: ${url}`);
+};
 async function user() {
   const scope = { projectId, userId: crypto.randomUUID() };
   await createUser(db, projectId, { id: scope.userId });
@@ -67,7 +76,7 @@ async function batch(
 }
 const task = (id: string) =>
   db.transaction((tx) => maintenanceTasks.readInTx(tx, id));
-const response = () =>
+const response = (metadata?: Record<string, unknown>) =>
   Response.json({
     id: `resp_${crypto.randomUUID()}`,
     object: "response",
@@ -76,6 +85,7 @@ const response = () =>
     error: null,
     incomplete_details: null,
     model: "gpt-6-luna",
+    ...(metadata ? { metadata } : {}),
     output: [
       {
         type: "message",
@@ -93,81 +103,70 @@ const response = () =>
       output_tokens_details: { reasoning_tokens: 0 },
     },
   });
+const billingId = crypto.randomUUID();
 try {
   await db.query(
     "INSERT INTO memoia.projects(id,project_id,project_secret,status) VALUES($1,$2,'local','active')",
     [crypto.randomUUID(), projectId],
   );
-  await test("Node automatically seals and executes a due noop without Queue or model", async () => {
+  await db.query(
+    "INSERT INTO memoia.billings(id,usage_left) VALUES($1,100000)",
+    [billingId],
+  );
+  await db.query(
+    "INSERT INTO memoia.project_billings(project_id,billing_id) VALUES($1,$2)",
+    [projectId, billingId],
+  );
+  await test("Node automatically seals a due noop into Background and executes without model calls", async () => {
     const scope = await user();
     const blob = await batch(scope);
     globalThis.fetch = async () => {
       throw Error("unexpected model call");
     };
-    const messages = await pollMaintenance(runtime);
-    const message = messages.find((m) => m.user_id === scope.userId);
-    assert.ok(message);
-    await consume(runtime, message);
-    const result = await task(message.operation_id);
+    await pollMaintenance(runtime);
+    const { rows: [op] } = await db.query(
+      "SELECT id FROM memoia.memory_operations WHERE user_id=$1 AND project_id=$2 AND kind='flush'",
+      [scope.userId, projectId],
+    );
+    assert.ok(op);
+    const result = await task(op.id);
     assert.equal(result?.status, "succeeded");
     assert.deepEqual(result?.result?.blob_ids, [blob]);
   });
-  await test("Node ignores notification reservation but honors next_run_at", async () => {
+  await test("Node Background sweep honors next_run_at", async () => {
     const ready = await user(),
       delayed = await user();
     await batch(ready);
     await batch(delayed);
-    const a = await flush(runtime, ready, "ready"),
-      b = await flush(runtime, delayed, "delayed");
-    await db.query(
-      "UPDATE memoia.queue_tasks SET next_dispatch_at=clock_timestamp()+interval '1 hour' WHERE id=ANY($1::uuid[])",
-      [[a.operation_id, b.operation_id]],
-    );
+    const a = await flush(manualRuntime, ready, "ready"),
+      b = await flush(manualRuntime, delayed, "delayed");
     await db.query(
       "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()+interval '1 hour' WHERE id=$1",
       [b.operation_id],
     );
-    const messages = await pollMaintenance(runtime, 10);
-    assert.ok(messages.some((m) => m.operation_id === a.operation_id));
-    assert.ok(!messages.some((m) => m.operation_id === b.operation_id));
-    await consume(
-      runtime,
-      messages.find((m) => m.operation_id === a.operation_id)!,
-    );
+    assert.equal((await task(a.operation_id))?.status, "pending");
+    assert.equal((await task(b.operation_id))?.status, "pending");
+    await reconcileBackgroundTasks(runtime, 10);
+    const aAfterFirst = await task(a.operation_id);
+    assert.equal(aAfterFirst?.status, "succeeded");
+    assert.equal(aAfterFirst?.runAttempts, 1);
+    assert.equal((await task(b.operation_id))?.status, "pending");
     await db.query(
       "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()-interval '1 second' WHERE id=$1",
       [b.operation_id],
     );
-    const next = await pollMaintenance(runtime, 10);
-    assert.ok(next.some((m) => m.operation_id === b.operation_id));
-    await consume(
-      runtime,
-      next.find((m) => m.operation_id === b.operation_id)!,
-    );
+    await reconcileBackgroundTasks(runtime, 10);
+    assert.equal((await task(b.operation_id))?.status, "succeeded");
+    assert.equal((await task(a.operation_id))?.runAttempts, aAfterFirst?.runAttempts);
   });
-  await test("selection limits users and excludes a user with a running claim", async () => {
-    const a = await user(),
-      b = await user(),
-      c = await user();
+  await test("Background owner check rejects stale writer after lease takeover", async () => {
+    const a = await user();
     await batch(a);
-    const a1 = await flush(runtime, a, "one");
-    await batch(a);
-    const a2 = await flush(runtime, a, "two");
-    await batch(b);
-    const b1 = await flush(runtime, b, "one");
-    await batch(c);
-    const c1 = await flush(runtime, c, "one");
-    const selected = await pollMaintenance(runtime, 2);
-    assert.equal(selected.length, 2);
-    assert.equal(new Set(selected.map((m) => m.user_id)).size, 2);
+    const a1 = await flush(manualRuntime, a, "one");
     const claimed = await db.transaction((tx) =>
-      maintenanceTasks.claimInTx(tx, a1.operation_id),
+      maintenanceTasks.claimBackgroundStartInTx(tx, a1.operation_id, { leaseMs: 180_000 }),
     );
     assert.ok(claimed?.leaseId);
-    const running = await pollMaintenance(runtime, 10);
-    assert.ok(!running.some((m) => m.user_id === a.userId));
-    assert.ok(running.some((m) => m.operation_id === b1.operation_id));
-    assert.ok(running.some((m) => m.operation_id === c1.operation_id));
     const row = (
       await db.query("SELECT * FROM memoia.memory_operations WHERE id=$1", [
         a1.operation_id,
@@ -180,7 +179,15 @@ try {
       blobIds: row.request.blob_ids,
       changes: [],
     };
-    const context = new MaintenanceContext(runtime, claim, async () => {});
+    const context = new MaintenanceContext(
+      runtime,
+      claim,
+      async () => {},
+      undefined,
+      undefined,
+      undefined,
+      { leaseId: claimed.leaseId, runAttempt: claimed.runAttempts },
+    );
     await context.prepare();
     const successor = crypto.randomUUID();
     await db.query(
@@ -190,73 +197,14 @@ try {
     await assert.rejects(context.commit(), /no longer owns/i);
     assert.equal((await task(a1.operation_id))?.leaseId, successor);
     await db.query(
-      "UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+      "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()+interval '1 day' WHERE id=$1",
       [a1.operation_id],
-    );
-    await pollMaintenance(runtime, 10);
-    // Keep unfinished tasks outside subsequent polls until the project is removed.
-    await db.query(
-      "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()+interval '1 day' WHERE id=ANY($1::uuid[])",
-      [[a1.operation_id, a2.operation_id, b1.operation_id, c1.operation_id]],
-    );
-  });
-  await test("a restarted worker resumes an agent checkpoint on the same operation", async () => {
-    const scope = await user();
-    const blob = await batch(scope, "added");
-    const op = await flush(runtime, scope, "resume");
-    const complete = maintenanceTasks.completeInTx.bind(maintenanceTasks);
-    maintenanceTasks.completeInTx = async () => { throw new DatabaseUnavailableError(); };
-    let calls = 0;
-    globalThis.fetch = async () => {
-      calls++;
-      return response();
-    };
-    try {
-      const first = (await pollMaintenance(runtime, 10)).find(
-        (m) => m.operation_id === op.operation_id,
-      );
-      assert.ok(first);
-      await consume(runtime, first);
-      const saved = await task(op.operation_id);
-      assert.equal(saved?.status, "retry_wait");
-      assert.equal(saved?.executionState?.phase, "agent_completed");
-      assert.equal(saved?.failureCount, 1);
-      assert.equal(calls, 1);
-    } finally {
-      maintenanceTasks.completeInTx = complete;
-    }
-    await db.query(
-      "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp()-interval '1 second' WHERE id=$1",
-      [op.operation_id],
-    );
-    const restarted = { ...runtime, deadline: Date.now() + 180_000 };
-    const message = (await pollMaintenance(restarted, 10)).find(
-      (m) => m.operation_id === op.operation_id,
-    );
-    assert.ok(message);
-    await consume(restarted, message);
-    const completed = await task(op.operation_id);
-    assert.equal(completed?.status, "succeeded");
-    assert.equal(completed?.failureCount, 1);
-    assert.equal(completed?.runAttempts, 2);
-    assert.deepEqual(completed?.result?.blob_ids, [blob]);
-    assert.equal(calls, 1);
-    assert.equal(
-      Number(
-        (
-          await db.query(
-            "SELECT count(*) AS count FROM memoia.memory_operations WHERE project_id=$1 AND user_id=$2",
-            [projectId, scope.userId],
-          )
-        ).rows[0].count,
-      ),
-      1,
     );
   });
   await test("stopping drains an in-flight task without making it fail", async () => {
     const scope = await user();
     await batch(scope, "added");
-    const op = await flush(runtime, scope, "drain");
+    const op = await flush(manualRuntime, scope, "drain");
     let entered!: () => void;
     let release!: () => void;
     const waiting = new Promise<void>((resolve) => {
@@ -265,10 +213,25 @@ try {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    globalThis.fetch = async () => {
+    const storedResponses = new Map<string, Record<string, unknown>>();
+    globalThis.fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      if (method === "GET") {
+        const match = /\/v1\/responses\/([^/]+)$/.exec(url);
+        if (match && storedResponses.has(match[1]!)) {
+          return Response.json(storedResponses.get(match[1]!));
+        }
+        return Response.json({ error: { message: "Not found" } }, { status: 404 });
+      }
+      const rawBody = typeof init?.body === "string" ? init.body : input instanceof Request ? await input.clone().text() : "{}";
+      const reqBody = JSON.parse(rawBody) as { metadata?: Record<string, unknown> };
       entered();
       await gate;
-      return response();
+      const res = response(reqBody.metadata);
+      const body = (await res.clone().json()) as { id: string };
+      storedResponses.set(body.id, body);
+      return res;
     };
     const worker = startMaintenanceWorker(runtime.env, db, {
       concurrency: 1,
@@ -291,6 +254,14 @@ try {
       assert.equal(inFlight?.failureCount, 0);
       release();
       assert.equal(await worker.stop(5000), true);
+      const afterSubmit = await task(op.operation_id);
+      assert.equal(afterSubmit?.status, "model_running");
+      assert.equal(afterSubmit?.failureCount, 0);
+      await db.query(
+        "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1 AND status='model_running'",
+        [op.operation_id],
+      );
+      await reconcileBackgroundTasks(runtime, 10);
       assert.equal((await task(op.operation_id))?.status, "succeeded");
     } finally {
       if (timer) clearTimeout(timer);
@@ -301,7 +272,8 @@ try {
   await test("input cleanup failure does not starve ready tasks", async (t) => {
     const scope = await user();
     await batch(scope);
-    const op = await flush(runtime, scope, "cleanup-contention");
+    const op = await flush(manualRuntime, scope, "cleanup-contention");
+    assert.equal((await task(op.operation_id))?.status, "pending");
     const statement = db.query.bind(db);
     let cleanupAttempts = 0;
     let usageCleanupAttempts = 0;
@@ -340,12 +312,13 @@ try {
       } as unknown as Database,
       env: { ...runtime.env, MEMOIA_WRITES_ENABLED: "false" },
     };
-    assert.deepEqual(await pollMaintenance(paused), []);
+    await pollMaintenance(paused);
   });
 } finally {
   globalThis.fetch = originalFetch;
   await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [
     projectId,
   ]);
+  await db.query("DELETE FROM memoia.billings WHERE id=$1", [billingId]);
   await db.close();
 }

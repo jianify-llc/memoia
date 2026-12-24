@@ -109,7 +109,10 @@ test(
         );
         assert.equal(location.rows[0].nspname, "extensions");
         const metadata = await db.query(
-          "SELECT to_regclass('memoia.__drizzle_migrations') AS ledger, to_regnamespace('drizzle') AS shared",
+          `SELECT (SELECT n.nspname || '.' || c.relname
+                     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                    WHERE n.nspname='memoia' AND c.relname='__drizzle_migrations') AS ledger,
+                  to_regnamespace('drizzle') AS shared`,
         );
         assert.equal(metadata.rows[0].ledger, "memoia.__drizzle_migrations");
         assert.equal(metadata.rows[0].shared, null);

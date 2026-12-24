@@ -9,7 +9,7 @@ import pg from "pg";
 import { Database } from "../src/db";
 import { createUser } from "../src/management";
 import { getOperation, retryOperation } from "../src/facts";
-import { consume } from "../src/maintenance";
+import { reconcile } from "../src/maintenance";
 
 const adminUrl = process.env.MEMOIA_TEST_ADMIN_DATABASE_URL;
 const run = promisify(execFile);
@@ -435,12 +435,7 @@ test(
           assert.equal(saved.status, "processing");
           assert.equal(saved.expiry, beforeExpiry);
           assert.equal(saved.request.messages[0].message_id, "m2");
-          await consume(runtime, {
-            kind: "flush",
-            user_id: oldUser,
-            project_id: project,
-            operation_id: flushOperation,
-          });
+          await reconcile(runtime);
           assert.equal(
             calls,
             0,

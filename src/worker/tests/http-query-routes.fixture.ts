@@ -410,13 +410,16 @@ test("Worker Queue logs an error immediately before retry and skips forgotten AC
     sqlstate: "40001", trace_id: traceId, span_id: spanId,
   });
   failure = new SourceError("database_unavailable", "queue-source-canary", 503);
-  await run({ ...wakeup, kind: "flush", operation_id: append }, 0);
+  await run(wakeup, 0);
   assert.deepEqual(seen.splice(0), ["error", "retry"]);
   const log = JSON.parse(errors[1]!);
-  assert.equal(log.operation_id, append);
+  assert.equal(log.operation_id, null);
   assert.equal(log.attempt, null);
   assert.equal(log.error_code, "database_unavailable");
   assert.doesNotMatch(errors.join("\n"), /canary/);
+
+  await run({ kind: "unknown", operation_id: append }, 0);
+  assert.deepEqual(seen.splice(0), ["ack"]);
 
   failure = new InactiveUserError();
   await run(wakeup, 4);

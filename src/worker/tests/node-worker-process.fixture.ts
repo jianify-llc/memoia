@@ -16,12 +16,13 @@ const runtime = {
   db,
   env: {
     OPENAI_API_KEY: "local-mock",
-    MAINTENANCE_ENABLED: "true",
+    OPENAI_BASE_URL: "https://provider.invalid/v1",
+    MAINTENANCE_ENABLED: "false",
     MEMOIA_CONFIG: JSON.stringify({ enable_event_embedding: false }),
   },
   deadline: Date.now() + 180_000,
 };
-const response = () => ({
+const response = (metadata?: Record<string, unknown>) => ({
   id: `resp_${crypto.randomUUID()}`,
   object: "response",
   created_at: 1,
@@ -29,6 +30,7 @@ const response = () => ({
   error: null,
   incomplete_details: null,
   model: "gpt-6-luna",
+  ...(metadata ? { metadata } : {}),
   output: [
     {
       type: "message",
@@ -69,12 +71,32 @@ function exited(child: ChildProcess) {
 }
 await test("SIGKILL and restart resume the saved checkpoint on the original task", async () => {
   let requests = 0;
+  const storedResponses = new Map<string, Record<string, unknown>>();
   const server = createServer((req, res) => {
+    if (req.method === "GET") {
+      req.resume();
+      const match = /^\/v1\/responses\/([^/]+)$/.exec(req.url ?? "");
+      if (match && storedResponses.has(match[1]!)) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(storedResponses.get(match[1]!)));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Not found" } }));
+      return;
+    }
     requests++;
-    req.resume();
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
     req.on("end", () => {
+      const reqBody = raw ? (JSON.parse(raw) as { metadata?: Record<string, unknown> }) : {};
+      const body = response(reqBody.metadata);
+      storedResponses.set(body.id, body);
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(response()));
+      res.end(JSON.stringify(body));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -91,8 +113,11 @@ await test("SIGKILL and restart resume the saved checkpoint on the original task
     MEMOIA_WRITES_ENABLED: "true",
   };
   const lock = new pg.Client({ connectionString: databaseUrl });
-  let first: ChildProcess | undefined, second: ChildProcess | undefined;
+  let first: ChildProcess | undefined,
+    retriever: ChildProcess | undefined,
+    second: ChildProcess | undefined;
   let firstExit: ReturnType<typeof exited> | undefined,
+    retrieverExit: ReturnType<typeof exited> | undefined,
     secondExit: ReturnType<typeof exited> | undefined;
   const applicationName = `memoia-crash-${scope.userId}`;
   const crashUrl = new URL(databaseUrl);
@@ -111,10 +136,19 @@ await test("SIGKILL and restart resume the saved checkpoint on the original task
     });
     return child;
   }
+  const billingId = crypto.randomUUID();
   try {
     await db.query(
       "INSERT INTO memoia.projects(id,project_id,project_secret,status) VALUES($1,$2,'local','active')",
       [crypto.randomUUID(), projectId],
+    );
+    await db.query(
+      "INSERT INTO memoia.billings(id,usage_left) VALUES($1,100000)",
+      [billingId],
+    );
+    await db.query(
+      "INSERT INTO memoia.project_billings(project_id,billing_id) VALUES($1,$2)",
+      [projectId, billingId],
     );
     await createUser(db, projectId, { id: scope.userId });
     await db.query(
@@ -155,15 +189,29 @@ await test("SIGKILL and restart resume the saved checkpoint on the original task
     await db.query(`CREATE TRIGGER ${gate} BEFORE UPDATE ON memoia.queue_tasks
       FOR EACH ROW EXECUTE FUNCTION memoia.${gate}()`);
     installed = true;
-    first = start(true);
+    first = start(false);
     firstExit = exited(first);
     const read = async () =>
       db.transaction((tx) => maintenanceTasks.readInTx(tx, op.operation_id));
+    await until(
+      read,
+      (row) => row?.status === "model_running",
+      "background submission handoff",
+    );
+    assert.equal(requests, 1);
+    first.kill("SIGTERM");
+    assert.deepEqual(await firstExit, { code: 0, signal: null }, stderr);
+    await db.query(
+      "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1 AND status='model_running'",
+      [op.operation_id],
+    );
+    retriever = start(true);
+    retrieverExit = exited(retriever);
     const before = await until(
       read,
       (row) =>
         row?.status === "running" &&
-        row.executionState?.phase === "agent_completed",
+        (row.executionState?.maintenance as { phase?: string } | undefined)?.phase === "agent_completed",
       "saved checkpoint",
     );
     assert.equal(requests, 1);
@@ -174,8 +222,8 @@ await test("SIGKILL and restart resume the saved checkpoint on the original task
       )).rows[0],
       Boolean, "final CAS to wait behind the test gate",
     );
-    first.kill("SIGKILL");
-    assert.equal((await firstExit).signal, "SIGKILL");
+    retriever.kill("SIGKILL");
+    assert.equal((await retrieverExit).signal, "SIGKILL");
     await db.query("SELECT pg_terminate_backend($1,5000)", [blocked.pid]);
     await lock.query("SELECT pg_advisory_unlock(83201531)");
     await db.query(
@@ -221,6 +269,10 @@ ${stderr}`, { cause: error });
       first.kill("SIGKILL");
       await firstExit;
     }
+    if (retriever && retriever.exitCode === null && retriever.signalCode === null) {
+      retriever.kill("SIGKILL");
+      await retrieverExit;
+    }
     if (second && second.exitCode === null && second.signalCode === null) {
       second.kill("SIGKILL");
       await secondExit;
@@ -234,6 +286,7 @@ ${stderr}`, { cause: error });
     await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [
       projectId,
     ]);
+    await db.query("DELETE FROM memoia.billings WHERE id=$1", [billingId]);
     await db.close();
   }
 });

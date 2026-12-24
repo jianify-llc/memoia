@@ -12,8 +12,7 @@
  * 4. `awaitBackgroundResponseInTx` forbids same-ID handoff (`RangeError`)
  * 5. Two-connection `prepared` takeover race (exactly one wins) & `submitting` crash zero auto-resend
  * 6. Same-ID expired takeover: old owner cannot write, settle, or swap response ID
- * 7. Legacy `execution_mode = 'queue'` coexistence & regression
- * 8. Durable cross-turn/crash billing dedup (`recordUsageOnce`) + `forgetUser` anonymization/cascade
+ * 7. Durable cross-turn/crash billing dedup (`recordUsageOnce`) + `forgetUser` anonymization/cascade
  * 9. Withdrawal (`cancelInTx` on `model_running`)
  * 10. Real observable DB results for Fact extraction (`memory_facts`), Profile (`user_profiles` +
  *     `memory_profile_revisions`), and Event (`user_events` + `memory_event_facts`)
@@ -385,24 +384,7 @@ test(
       await port.cancel(cancelId, "input_withdrawn");
       assert.equal(await port.lookupByResponseId("resp_to_cancel"), null);
 
-      // 5. Legacy execution_mode='queue' task continues working normally via the SAME maintenanceTasks instance!
-      const qTaskId = crypto.randomUUID();
-      await seedOperation(admin, qTaskId, projectId, user2, "flush");
-      const qCreated = await maintenanceTasks.createInTx(db, {
-        id: qTaskId,
-        requestKey: qTaskId,
-        businessKey: qTaskId,
-        type: "maintenance_flush",
-        userId: user2,
-        bizParams: { project_id: projectId },
-      });
-      assert.equal(qCreated?.executionMode, "queue");
-      const qClaimed = await maintenanceTasks.claimInTx(db, qTaskId, { type: "maintenance_flush", leaseMs: 60_000 });
-      assert.ok(qClaimed?.leaseId);
-      const qDone = await maintenanceTasks.completeInTx(db, qTaskId, qClaimed.leaseId, { resultCode: "COMPLETED", result: {} });
-      assert.equal(qDone?.status, "succeeded");
-
-      // 6. forgetUser cascades queue_tasks (late webhook lookup returns null) and anonymizes
+      // 5. forgetUser cascades queue_tasks (late webhook lookup returns null) and anonymizes
       // usage_events while retaining deterministic dedup ID!
       await forgetUser(runtime, { projectId, userId });
       assert.equal(await port.lookupByResponseId("resp_to_cancel"), null);

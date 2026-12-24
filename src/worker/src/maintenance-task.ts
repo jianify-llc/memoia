@@ -4,59 +4,21 @@ import type { Database, Sql } from "./db.js";
 import type { BackgroundTaskPort, BackgroundTaskSnapshot, BackgroundTurnState } from "./openai-background.js";
 import { hasHandledWebhookId, withHandledWebhookId, withTurnState } from "./openai-background.js";
 
-const taskPolicy = { finishAfterHeartbeatExpiry: true } as const;
-export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid", taskPolicy);
-const leaseMs = 180_000;
+export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid");
 export const inputWithdrawn = { code: "input_withdrawn", retryable: false } as const;
 
-// Check ownership for each physical provider attempt.
+// Check Background ownership for each physical provider attempt.
 export function startLeasedRequest(
-  id: string, owner: string | BackgroundOwner, validate?: (tx: Sql) => Promise<boolean>,
+  id: string, owner: BackgroundOwner, validate?: (tx: Sql) => Promise<boolean>,
 ) {
   return async (tx: Sql) => {
-    if (typeof owner === "object") {
-      if (validate && !(await validate(tx))) {
-        await maintenanceTasks.assertBackgroundOwnedInTx(tx, id, owner, true);
-        return false;
-      }
-      await maintenanceTasks.assertBackgroundOwnedInTx(tx, id, owner, true);
-      return true;
-    }
     if (validate && !(await validate(tx))) {
-      // Commit the discarded checkpoint before reporting the lost lease.
-      await maintenanceTasks.yieldInTx(tx, id, owner, null);
+      await maintenanceTasks.assertBackgroundOwnedInTx(tx, id, owner, true);
       return false;
     }
-    const current = await tx.query(
-      "SELECT 1 FROM memoia.queue_tasks WHERE id=$1 AND execution_mode='queue' AND lease_id=$2", [id, owner],
-    );
-    if (!current.rowCount) throw new TaskLeaseLost();
+    await maintenanceTasks.assertBackgroundOwnedInTx(tx, id, owner, true);
     return true;
   };
-}
-
-export function taskHeartbeat(sql: Sql, id: string, owner: string) {
-  return {
-    renewIntervalMs: 60_000,
-    ...taskPolicy,
-    renew: () => maintenanceTasks.renewInTx(sql, id, owner, leaseMs),
-  };
-}
-
-/** A write to another table and its ownership check must commit or roll back together. */
-export function publishTaskResult<T>(
-  db: Database, id: string, owner: string, write: (tx: Sql) => Promise<T>,
-): Promise<T> {
-  return db.transaction(async (tx) => {
-    const result = await write(tx);
-    const updated = await tx.query(
-      `UPDATE memoia.queue_tasks SET updated_at=clock_timestamp()
-       WHERE id=$1 AND execution_mode='queue' AND lease_id=$2`,
-      [id, owner],
-    );
-    if (!updated.rowCount) throw new TaskLeaseLost();
-    return result;
-  });
 }
 
 /** Background writes strictly verify execution_mode, lease_id, run_attempts, and DB lease expiry. */
@@ -99,8 +61,8 @@ function toBackgroundSnapshot(row: TaskRecord<string>): BackgroundTaskSnapshot |
 
 /**
  * Single TaskRepository-backed adapter implementing BackgroundTaskPort over
- * @jianify/legato 0.1.1-mvp.19. Reuses `maintenanceTasks` so Background strict
- * expiry enforcement runs independently of Queue's `finishAfterHeartbeatExpiry`.
+ * @jianify/legato 0.1.1-mvp.20. Reuses `maintenanceTasks` so Background strict
+ * expiry enforcement runs directly in PostgreSQL.
  */
 export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
   const policyFor = (type: "fact_flush" | "maintenance_flush") =>
@@ -412,6 +374,9 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
             return true;
           }
         }
+        const { rows: [clock] } = await tx.query<{ now: Date }>(
+          "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
+        );
         const decided = await maintenanceTasks.decideInTx(
           tx,
           id,
@@ -420,7 +385,7 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
             status: "pending",
             resultCode: "input_revision_changed",
             executionState: null,
-            nextRunAt: new Date(),
+            nextRunAt: clock.now,
           },
         );
         return Boolean(decided);
@@ -452,6 +417,9 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
         const pending = state?.pendingSyncErrorUsage as { correlationId?: string } | undefined;
         if (!pending || pending.correlationId !== correlationId) return null;
         if (nextState) {
+          const { rows: [clock] } = await tx.query<{ now: Date }>(
+            "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
+          );
           const decided = await maintenanceTasks.decideInTx(
             tx,
             id,
@@ -460,7 +428,7 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
               status: "pending",
               resultCode: "background_usage_reconciled",
               executionState: nextState,
-              nextRunAt: new Date(),
+              nextRunAt: clock.now,
             },
           );
           return decided ? toBackgroundSnapshot(decided) : null;
@@ -540,19 +508,6 @@ export const factFlushRetryPolicy = {
   delays: maintenanceRetryPolicy.delays,
 } as const;
 
-export async function claimTask(sql: Sql, id: string, type: "fact_flush" | "maintenance_flush") {
-  try {
-    return await maintenanceTasks.claimInTx(sql, id, {
-      type,
-      leaseMs,
-      limit: type === "maintenance_flush" ? maintenanceRetryPolicy.limit : null,
-    });
-  } catch (error) {
-    if ((error as { constraint?: string }).constraint === "uq_memoia_running_task_scope") return null;
-    throw error;
-  }
-}
-
 /** Operation is the public identity; task state is the sole execution truth. */
 export function projectFlush(
   row: QueryResultRow,
@@ -621,7 +576,7 @@ export function projectReceipt(row: QueryResultRow): QueryResultRow {
   if (row.task_status == null) throw new Error("Flush execution task is missing");
   const projected = projectFlush(row, {
     status: row.task_status,
-    executionMode: row.task_execution_mode ?? "queue",
+    executionMode: row.task_execution_mode ?? "background",
     resultCode: row.task_result_code,
     result: row.task_result,
     lastFailure: row.task_last_failure,

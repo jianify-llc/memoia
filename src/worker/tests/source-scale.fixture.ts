@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Database } from "../src/db";
 import { forgetUser, getOperation, stageImport } from "../src/facts";
-import { consumeFactFlush, flushBlob } from "../src/fact-flush";
+import { flushBlob } from "../src/fact-flush";
+import { reconcileBackgroundTasks, startBackgroundTask } from "../src/background-runtime";
 import { pythonHash } from "../src/canonical";
 
 test("10,000 existing Facts: small imports retrieve only batch messages, then scoped deletion completes", async () => {
@@ -50,19 +51,38 @@ test("10,000 existing Facts: small imports retrieve only batch messages, then sc
     infoOriginal = console.info;
   let activeMessage = "",
     modelCalls = 0;
-  globalThis.fetch = async (input) => {
+  const storedResponses = new Map<string, Record<string, unknown>>();
+  globalThis.fetch = async (input, init) => {
     const url =
       typeof input === "string"
         ? input
         : input instanceof URL
           ? input.toString()
           : input.url;
+    const method = (
+      init?.method ?? (input instanceof Request ? input.method : "GET")
+    ).toUpperCase();
+    if (method === "GET") {
+      const match = /^\/v1\/responses\/([^/]+)$/.exec(new URL(url).pathname);
+      if (match && storedResponses.has(match[1]!)) {
+        return Response.json(storedResponses.get(match[1]!));
+      }
+      return Response.json({ error: { message: "Not found" } }, { status: 404 });
+    }
     assert.equal(new URL(url).pathname, "/v1/responses");
+    const rawBody =
+      typeof init?.body === "string"
+        ? init.body
+        : input instanceof Request
+          ? await input.clone().text()
+          : "{}";
+    const reqBody = JSON.parse(rawBody) as { metadata?: Record<string, unknown> };
     modelCalls++;
-    return Response.json({
+    const body = {
       id: `resp_${crypto.randomUUID()}`,
       status: "completed",
       model: "gpt-6-luna",
+      ...(reqBody.metadata ? { metadata: reqBody.metadata } : {}),
       output: [{
         id: `fc_${crypto.randomUUID()}`,
         call_id: `call_${crypto.randomUUID()}`,
@@ -83,7 +103,9 @@ test("10,000 existing Facts: small imports retrieve only batch messages, then sc
           }] },
         }),
       }],
-    });
+    };
+    storedResponses.set(body.id, body);
+    return Response.json(body);
   };
   const publish = async (input: Parameters<typeof stageImport>[2]) => {
     const append = await stageImport(runtime, scope, input);
@@ -91,12 +113,13 @@ test("10,000 existing Facts: small imports retrieve only batch messages, then sc
       idempotency_key: `flush-${input.idempotency_key}`,
       append_operation_ids: [append.operation_id],
     });
-    await consumeFactFlush(runtime, {
-      kind: "fact_flush",
-      operation_id: batch.operation_id,
-      user_id: user,
-      project_id: project,
-    });
+    if (batch.status === "processing") {
+      await db.query(
+        "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1 AND status IN ('pending','retry_wait','model_running')",
+        [batch.operation_id],
+      );
+      await reconcileBackgroundTasks(runtime, 10);
+    }
     return getOperation(runtime, scope, { operationId: append.operation_id });
   };
   console.info = (...args) => {
@@ -187,8 +210,9 @@ test("10,000 existing Facts: small imports retrieve only batch messages, then sc
       assert.equal(result.result.fact_ids.length, 1);
       perBatchSelects.push(reads.length - before);
     }
+    // Two-phase Background execution runs submit (14 SELECTs) + reconcile/retrieve/commit (14 SELECTs) = 28 SELECTs.
     assert.ok(
-      perBatchSelects.every((n) => n <= 25),
+      perBatchSelects.every((n) => n <= 30),
       `unexpected SELECT count per batch: ${Math.max(...perBatchSelects)}`,
     );
     assert.equal(modelCalls, 201);

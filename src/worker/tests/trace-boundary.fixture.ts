@@ -111,15 +111,14 @@ test("duplicate queue notifications keep separate contexts and never leak identi
   t.mock.method(console, "error", (line: string) => logs.push(JSON.parse(line)));
   t.mock.method(Database.prototype, "query", async () => { throw new Error("private"); });
   t.mock.method(Database.prototype, "close", async () => {});
-  const body = { kind: "flush", operation_id: "abcdefab-cdef-abcd-efab-cdefabcdefab",
-    user_id: "private", project_id: "private" };
+  const body = { kind: "user", user_id: "private", project_id: "private" };
   const message = () => ({ body, attempts: 3, ack() { assert.fail("unexpected ack"); }, retry() {} });
   await worker.queue({ messages: [message(), message()] } as unknown as MessageBatch<any>, env, ctx);
   assert.equal(logs.length, 2);
   assert.notEqual(logs[0].app_trace_id, logs[1].app_trace_id);
   for (const log of logs) {
     assert.equal(log.event, "queue_message_retry");
-    assert.equal(log.operation_id, body.operation_id);
+    assert.equal(log.operation_id, null);
     assert.equal(log.source_status, "unavailable");
     assert.equal(log.attempt, 3);
   }
@@ -134,7 +133,7 @@ test("Node periodic cleanup uses independent contexts and empty polls stay silen
   let finished!: () => void;
   const twoPolls = new Promise<void>((resolve) => { finished = resolve; });
   const database = { async query(sql: string) {
-    if (sql.startsWith("SELECT * FROM")) {
+    if (sql.startsWith("SELECT user_id,project_id")) {
       polls++;
       if (polls === 2) finished();
     }

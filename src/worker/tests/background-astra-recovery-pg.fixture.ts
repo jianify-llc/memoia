@@ -728,21 +728,6 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
          VALUES ($1::uuid,$1::text,$1::text,'fact_flush',$2,'background','model_running','resp_susp_exp_bg',clock_timestamp()+interval '1 hour',$3::jsonb,$4::jsonb)`,
         [sbId, uSuspBg, JSON.stringify({ project_id: suspProj, blob_id: sbBlob }), JSON.stringify({ factToolOutputs: [{ name: "read_messages", output: "PII_SUSP_BG" }], backgroundTurn: { phase: "awaiting_response", correlationId: "corr_susp_bg", store: false, turnId: crypto.randomUUID(), kind: "fact_extraction", requestedModel: "gpt-6-luna", requestedServiceTier: "flex", requestNumber: 1, attempt: 1, flexFallbackUsed: false } })],
       );
-      const sqId = crypto.randomUUID();
-      const sqBlob = crypto.randomUUID();
-      await insertFactFlushAndAppends(db, {
-        flushId: sqId,
-        projectId: suspProj,
-        userId: uSuspQ,
-        sourceId: "src_sq",
-        blobId: sqBlob,
-        appends: [{ id: crypto.randomUUID(), expiresInMinutes: -1, messages: [{ message_id: "sqm1", role: "user", content: "PII_SUSP_Q" }] }],
-      });
-      await db.query(
-        `INSERT INTO memoia.queue_tasks(id, request_key, business_key, type, user_id, execution_mode, status, run_attempts, lease_id, started_at, lease_expires_at, next_run_at, biz_params, execution_state)
-         VALUES ($1::uuid,$1::text,$1::text,'fact_flush',$2,'queue','running',1,$3::text,clock_timestamp()-interval '5 minutes',clock_timestamp()-interval '1 minute',clock_timestamp()-interval '1 minute',$4::jsonb,$5::jsonb)`,
-        [sqId, uSuspQ, crypto.randomUUID(), JSON.stringify({ project_id: suspProj, blob_id: sqBlob }), JSON.stringify({ secret: "PII_SUSP_Q" })],
-      );
       await purgeExpiredInputs(rt);
       const { rows: [sbAfter] } = await db.query(`SELECT status, result_code, lease_id, execution_state FROM memoia.queue_tasks WHERE id=$1`, [sbId]);
       assert.equal(sbAfter.status, "failed", "Suspended expired background model_running must settle to failed immediately");
@@ -751,11 +736,6 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
       assert.equal(sbAfter.execution_state?.pendingBindResponseId, "resp_susp_exp_bg");
       assert.equal(sbAfter.execution_state?.inputExpired, true);
       assert.equal(sbAfter.execution_state?.factToolOutputs, undefined);
-      const { rows: [sqAfter] } = await db.query(`SELECT status, result_code, lease_id, execution_state FROM memoia.queue_tasks WHERE id=$1`, [sqId]);
-      assert.equal(sqAfter.status, "failed");
-      assert.equal(sqAfter.result_code, "input_required");
-      assert.equal(sqAfter.lease_id, null);
-      assert.equal(sqAfter.execution_state, null);
 
       // Verify successor task can be created & claimed while project is STILL suspended!
       const succId = crypto.randomUUID();
@@ -943,24 +923,11 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
       // =========================================================================
       lb.reset();
       const uSeal = crypto.randomUUID();
-      const uQueue = crypto.randomUUID();
       await seedProjectUser(db, projectId, uSeal);
-      await seedProjectUser(db, projectId, uQueue);
       const sealBlob = crypto.randomUUID();
       const sealFact = crypto.randomUUID();
       await insertBlob(db, sealBlob, projectId, uSeal, "src_seal", ["sm_s"], new Date(Date.now() - 60_000), [{ kind: "fact_added", fact_id: sealFact, version: 1 }]);
       await insertFact(db, sealFact, projectId, uSeal, sealBlob, "Auto seal fact");
-      const qTaskId = crypto.randomUUID();
-      await insertFlushOp(db, qTaskId, projectId, uQueue, { blob_ids: [], legacy_changes: [] });
-      await maintenanceTasks.createInTx(db, {
-        id: qTaskId,
-        requestKey: qTaskId,
-        businessKey: qTaskId,
-        type: "maintenance_flush",
-        userId: uQueue,
-        executionMode: "queue",
-        bizParams: { project_id: projectId },
-      });
       let releaseSeal!: () => void;
       const sealGate = new Promise<void>((r) => { releaseSeal = r; });
       let sealStarted!: () => void;
@@ -976,15 +943,9 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
       });
       const worker = startMaintenanceWorker(makeEnv(connStr, lb.baseUrl), db, { pollIntervalMs: 30, concurrency: 2 });
       await sealStartedP;
-      let qDone = false;
-      for (let i = 0; i < 40; i++) {
-        const s = (await db.query(`SELECT status FROM memoia.queue_tasks WHERE id=$1`, [qTaskId])).rows[0].status;
-        if (s === "succeeded") { qDone = true; break; }
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      assert.equal(qDone, true, "Normal Queue task MUST complete BEFORE blocked auto-seal POST is released!");
+      const stopPromise = worker.stop();
       releaseSeal();
-      await worker.stop();
+      await stopPromise;
 
       // 50 persistent 503s rotate so BOTH healthy users #51 and #52 advance!
       lb.reset();

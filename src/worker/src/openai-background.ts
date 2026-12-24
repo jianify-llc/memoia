@@ -827,6 +827,16 @@ function defaultClassifyTerminalError(
   };
 }
 
+export type BackgroundAttemptTrigger = "start" | "response_callback" | "reclaim";
+
+export type BackgroundAttemptHandle = {
+  attemptId: string;
+  attempt: number;
+  ensureRestored: (reason: "missing_source" | "input_changed" | "source_read_failed") => void;
+  finish: (outcome: string) => void;
+  stop: (outcome: "lease_lost" | "stopped" | "error") => void;
+};
+
 /**
  * Shared terminal response processing for both verified Webhook delivery and
  * 5-minute Cron reconciliation. Verifies trusted tenant state + retrieved response
@@ -846,18 +856,21 @@ export async function processBackgroundResponse(params: {
   /** Re-reads authoritative tenant/project/tombstone state after slow external GET before applying writes. */
   refreshTenant?: () => Promise<{ projectId: string; userId: string; projectActive: boolean; userForgotten: boolean } | null>;
   classifyTerminalError?: (error: unknown, task: BackgroundTaskSnapshot) => TerminalFailureClassification;
-  onPreparedOwner?: (ctx: { task: BackgroundTaskSnapshot; owner: BackgroundOwner; turn: BackgroundTurnState }) => Promise<void>;
+  onClaimed?: (ctx: { task: BackgroundTaskSnapshot; owner: BackgroundOwner; trigger: "response_callback" | "reclaim" }) => BackgroundAttemptHandle;
+  onPreparedOwner?: (ctx: { task: BackgroundTaskSnapshot; owner: BackgroundOwner; turn: BackgroundTurnState; attempt?: BackgroundAttemptHandle }) => Promise<void>;
   onTerminalResponse: (ctx: {
     task: BackgroundTaskSnapshot;
     owner: BackgroundOwner;
     turn: BackgroundTurnState;
     response: OpenAI.Responses.Response;
+    attempt?: BackgroundAttemptHandle;
   }) => Promise<void>;
   onMissingResponse: (ctx: {
     task: BackgroundTaskSnapshot;
     owner: BackgroundOwner;
     turn: BackgroundTurnState;
     error: unknown;
+    attempt?: BackgroundAttemptHandle;
   }) => Promise<"already_completed" | "retry_turn" | "input_expired" | "manual_review">;
 }): Promise<WakeupHandlerResult> {
   const { port, client, taskId, responseId, expectedTenant } = params;
@@ -916,19 +929,28 @@ export async function processBackgroundResponse(params: {
   }
 
   const { task, owner } = claimed;
+  const trigger: "response_callback" | "reclaim" = params.verifiedTerminal ? "response_callback" : "reclaim";
+  const attempt = params.onClaimed?.({ task, owner, trigger });
+  const finishFailed = (failed: BackgroundTaskSnapshot | null) => {
+    attempt?.ensureRestored("missing_source");
+    if (failed) attempt?.finish(failed.status);
+    else attempt?.stop("lease_lost");
+  };
   if (
     task.executionMode !== "background" ||
     task.projectId !== expectedTenant.projectId ||
     task.userId !== expectedTenant.userId ||
     task.leaseId !== responseId
   ) {
+    attempt?.ensureRestored("missing_source");
+    attempt?.stop("lease_lost");
     await cancelResponseBestEffort(client, responseId);
     return { outcome: "rejected_tenant" };
   }
 
   const turn = extractTurnState(task.executionState);
   if (!turn || !isValidCorrelationId(turn.correlationId)) {
-    await port.fail(
+    const failed = await port.fail(
       task.id,
       owner,
       {
@@ -938,13 +960,14 @@ export async function processBackgroundResponse(params: {
       },
       { known: { type: task.type, executionState: task.executionState } },
     );
-    return { outcome: "manual_review" };
+    finishFailed(failed);
+    return { outcome: failed ? "manual_review" : "lease_lost" };
   }
 
   // Post-claim authoritative phase & responseId check (shared by BOTH Webhook and Cron):
   // never re-retrieve an earlier responseId against a newer prepared/submitting turn.
   if (turn.phase === "submitting" || turn.phase === "unknown_submit") {
-    await port.fail(
+    const failed = await port.fail(
       task.id,
       owner,
       {
@@ -954,23 +977,30 @@ export async function processBackgroundResponse(params: {
       },
       { known: { type: task.type, executionState: task.executionState } },
     );
-    return { outcome: "manual_review" };
+    finishFailed(failed);
+    return { outcome: failed ? "manual_review" : "lease_lost" };
   }
   if (turn.phase === "prepared") {
     if (params.onPreparedOwner) {
-      await params.onPreparedOwner({ task, owner, turn });
+      await params.onPreparedOwner({ task, owner, turn, attempt });
       return { outcome: "processed" };
     }
     // Race guard: never leave an expired prepared turn extended for 90s by a late R1 webhook.
     await port.yieldExpiredLease?.(task.id, owner);
+    attempt?.ensureRestored("missing_source");
+    attempt?.stop("stopped");
     return { outcome: "ack_duplicate" };
   }
   if (turn.responseId && turn.responseId !== responseId) {
+    attempt?.ensureRestored("missing_source");
+    attempt?.finish("ignored");
     return { outcome: "ignored" };
   }
 
   const settleOwnedFailure = async (error: unknown): Promise<WakeupHandlerResult> => {
     if (error instanceof TaskYield || error instanceof TaskLeaseLost) {
+      attempt?.ensureRestored("missing_source");
+      attempt?.stop(error instanceof TaskLeaseLost ? "lease_lost" : "stopped");
       return { outcome: "lease_lost" };
     }
     const latest = await port.readTask(task.id);
@@ -980,6 +1010,8 @@ export async function processBackgroundResponse(params: {
       latest.leaseId !== owner.leaseId ||
       latest.runAttempts !== owner.runAttempt
     ) {
+      attempt?.ensureRestored("missing_source");
+      attempt?.stop("lease_lost");
       return { outcome: "lease_lost" };
     }
     const latestTurn = extractTurnState(latest.executionState);
@@ -994,6 +1026,7 @@ export async function processBackgroundResponse(params: {
         },
         { known: { type: latest.type, executionState: latest.executionState } },
       );
+      finishFailed(parked);
       return { outcome: parked ? "manual_review" : "lease_lost" };
     }
     const classified = (params.classifyTerminalError ?? defaultClassifyTerminalError)(error, latest);
@@ -1009,6 +1042,7 @@ export async function processBackgroundResponse(params: {
         ? { clearExecutionState: true }
         : { known: { type: latest.type, executionState: latest.executionState } },
     );
+    finishFailed(failed);
     if (!failed) return { outcome: "lease_lost" };
     if (failed.status === "retry_wait") return { outcome: "settled_retry_wait" };
     if (failed.status === "manual") return { outcome: "manual_review" };
@@ -1027,9 +1061,9 @@ export async function processBackgroundResponse(params: {
   } catch (error) {
     if (isNotFoundError(error)) {
       try {
-        const action = await params.onMissingResponse({ task, owner, turn, error });
+        const action = await params.onMissingResponse({ task, owner, turn, error, attempt });
         if (action === "manual_review") {
-          await port.fail(
+          const failed = await port.fail(
             task.id,
             owner,
             {
@@ -1039,10 +1073,11 @@ export async function processBackgroundResponse(params: {
             },
             { known: { type: task.type, executionState: task.executionState } },
           );
-          return { outcome: "manual_review" };
+          finishFailed(failed);
+          return { outcome: failed ? "manual_review" : "lease_lost" };
         }
         if (action === "input_expired") {
-          await port.fail(
+          const failed = await port.fail(
             task.id,
             owner,
             {
@@ -1051,13 +1086,16 @@ export async function processBackgroundResponse(params: {
             },
             { known: { type: task.type, executionState: task.executionState } },
           );
-          return { outcome: "recovered_missing" };
+          finishFailed(failed);
+          return { outcome: failed ? "recovered_missing" : "lease_lost" };
         }
         return { outcome: "recovered_missing" };
       } catch (missingError) {
         return settleOwnedFailure(missingError);
       }
     }
+    attempt?.ensureRestored("missing_source");
+    attempt?.stop("error");
     // Transient retrieve failure: defer check so failing ID rotates behind healthy tasks.
     await port.deferCheck?.(task.id, responseId, new Date(Date.now() + BACKGROUND_STANDARD_CHECK_MS)).catch(() => false);
     throw error;
@@ -1066,20 +1104,28 @@ export async function processBackgroundResponse(params: {
   // Re-check authoritative tenant/project/tombstone state after external GET completes.
   if (params.refreshTenant) {
     const fresh = await params.refreshTenant();
-    if (!fresh) return { outcome: "ignored" };
+    if (!fresh) {
+      attempt?.ensureRestored("missing_source");
+      attempt?.finish("ignored");
+      return { outcome: "ignored" };
+    }
     if (fresh.userForgotten || fresh.projectId !== task.projectId || fresh.userId !== task.userId) {
+      attempt?.ensureRestored("missing_source");
+      attempt?.stop("lease_lost");
       await cancelResponseBestEffort(client, responseId);
       return { outcome: "rejected_tenant" };
     }
     if (!fresh.projectActive) {
       await port.yieldExpiredLease?.(task.id, owner);
+      attempt?.ensureRestored("missing_source");
+      attempt?.stop("stopped");
       return { outcome: "still_in_progress" };
     }
   }
 
   if (!verifyResponseOwnership(response, { responseId, correlationId: turn.correlationId })) {
     // Validly signed or retrieved response does not belong to this exact turn. Never apply or bill!
-    await port.fail(
+    const failed = await port.fail(
       task.id,
       owner,
       {
@@ -1089,7 +1135,8 @@ export async function processBackgroundResponse(params: {
       },
       { known: { type: task.type, executionState: task.executionState } },
     );
-    return { outcome: "rejected_mismatch" };
+    finishFailed(failed);
+    return { outcome: failed ? "rejected_mismatch" : "lease_lost" };
   }
 
   if (response.status === "queued" || response.status === "in_progress") {
@@ -1103,11 +1150,13 @@ export async function processBackgroundResponse(params: {
       withTurnState(task.executionState, { ...turn, nextCheckAt: nextRunAt.toISOString() }),
     );
     await port.deferCheck?.(task.id, responseId, nextRunAt);
+    attempt?.ensureRestored("missing_source");
+    attempt?.finish("still_in_progress");
     return { outcome: "still_in_progress" };
   }
 
   try {
-    await params.onTerminalResponse({ task, owner, turn, response });
+    await params.onTerminalResponse({ task, owner, turn, response, attempt });
     return { outcome: "processed" };
   } catch (error) {
     return settleOwnedFailure(error);
@@ -1129,6 +1178,8 @@ export async function handleBackgroundWebhook(params: {
   leaseMs?: number;
   afterVerify?: () => void | Promise<void>;
   classifyTerminalError?: Parameters<typeof processBackgroundResponse>[0]["classifyTerminalError"];
+  onClaimed?: Parameters<typeof processBackgroundResponse>[0]["onClaimed"];
+  onBindHandoff?: (ctx: { task: BackgroundTaskSnapshot; owner: BackgroundOwner; trigger: "response_callback" | "reclaim" }) => void;
   onTerminalResponse: Parameters<typeof processBackgroundResponse>[0]["onTerminalResponse"];
   onMissingResponse: Parameters<typeof processBackgroundResponse>[0]["onMissingResponse"];
 }): Promise<WakeupHandlerResult> {
@@ -1178,6 +1229,13 @@ export async function handleBackgroundWebhook(params: {
       computeBackgroundCheckAt(storeFlag),
     );
     if (!bound) return { outcome: "ack_duplicate" };
+    if (bound.runAttempts !== task.runAttempts) {
+      params.onBindHandoff?.({
+        task: bound,
+        owner: { leaseId: responseId, runAttempt: bound.runAttempts },
+        trigger: "response_callback",
+      });
+    }
     effectiveTask = bound;
   }
   // Never claim or extend a lease when the task has already advanced to the next `prepared` turn.
@@ -1213,6 +1271,7 @@ export async function handleBackgroundWebhook(params: {
       };
     },
     classifyTerminalError: params.classifyTerminalError,
+    onClaimed: params.onClaimed,
     onTerminalResponse: params.onTerminalResponse,
     onMissingResponse: params.onMissingResponse,
   });
@@ -1234,7 +1293,8 @@ export async function reconcileBackgroundTask(params: {
   expectedTenant: { projectId: string; userId: string; projectActive: boolean; userForgotten: boolean };
   refreshTenant?: () => Promise<{ projectId: string; userId: string; projectActive: boolean; userForgotten: boolean } | null>;
   classifyTerminalError?: Parameters<typeof processBackgroundResponse>[0]["classifyTerminalError"];
-  onPreparedOwner: (ctx: { task: BackgroundTaskSnapshot; owner: BackgroundOwner; turn: BackgroundTurnState }) => Promise<void>;
+  onClaimed?: Parameters<typeof processBackgroundResponse>[0]["onClaimed"];
+  onPreparedOwner: (ctx: { task: BackgroundTaskSnapshot; owner: BackgroundOwner; turn: BackgroundTurnState; attempt?: BackgroundAttemptHandle }) => Promise<void>;
   onTerminalResponse: Parameters<typeof processBackgroundResponse>[0]["onTerminalResponse"];
   onMissingResponse: Parameters<typeof processBackgroundResponse>[0]["onMissingResponse"];
 }): Promise<WakeupHandlerResult> {
@@ -1253,7 +1313,8 @@ export async function reconcileBackgroundTask(params: {
           webhookId: null,
         });
         if (!reclaimed || reclaimed.duplicate) return { outcome: "ack_duplicate" };
-        await port.fail(
+        const attempt = params.onClaimed?.({ task: reclaimed.task, owner: reclaimed.owner, trigger: "reclaim" });
+        const failed = await port.fail(
           reclaimed.task.id,
           reclaimed.owner,
           {
@@ -1263,14 +1324,18 @@ export async function reconcileBackgroundTask(params: {
           },
           { known: { type: reclaimed.task.type, executionState: reclaimed.task.executionState } },
         );
-        return { outcome: "manual_review" };
+        attempt?.ensureRestored("missing_source");
+        if (failed) attempt?.finish(failed.status);
+        else attempt?.stop("lease_lost");
+        return { outcome: failed ? "manual_review" : "lease_lost" };
       }
       if (turn && turn.phase === "prepared") {
         const reclaimed = await port.claimResponse(task.id, task.leaseId, clampBackgroundLeaseMs(leaseMs), {
           webhookId: null,
         });
         if (!reclaimed || reclaimed.duplicate) return { outcome: "ack_duplicate" };
-        await params.onPreparedOwner({ task: reclaimed.task, owner: reclaimed.owner, turn });
+        const attempt = params.onClaimed?.({ task: reclaimed.task, owner: reclaimed.owner, trigger: "reclaim" });
+        await params.onPreparedOwner({ task: reclaimed.task, owner: reclaimed.owner, turn, attempt });
         return { outcome: "processed" };
       }
     }
@@ -1284,6 +1349,7 @@ export async function reconcileBackgroundTask(params: {
       expectedTenant: params.expectedTenant,
       refreshTenant: params.refreshTenant,
       classifyTerminalError: params.classifyTerminalError,
+      onClaimed: params.onClaimed,
       onPreparedOwner: params.onPreparedOwner,
       onTerminalResponse: params.onTerminalResponse,
       onMissingResponse: params.onMissingResponse,
@@ -1301,10 +1367,11 @@ export async function reconcileBackgroundTask(params: {
       clampBackgroundLeaseMs(leaseMs),
     );
     if (!reclaimed) return { outcome: "ack_duplicate" };
+    const attempt = params.onClaimed?.({ task: reclaimed.task, owner: reclaimed.owner, trigger: "reclaim" });
     const turn = extractTurnState(reclaimed.task.executionState);
     if (decideSubmitPhaseAction(turn) !== "proceed_submit" || !turn) {
       // Submitting crash (before or after send) or missing phase: zero automatic resend.
-      await port.fail(
+      const failed = await port.fail(
         reclaimed.task.id,
         reclaimed.owner,
         {
@@ -1314,9 +1381,12 @@ export async function reconcileBackgroundTask(params: {
         },
         { known: { type: reclaimed.task.type, executionState: reclaimed.task.executionState } },
       );
-      return { outcome: "manual_review" };
+      attempt?.ensureRestored("missing_source");
+      if (failed) attempt?.finish(failed.status);
+      else attempt?.stop("lease_lost");
+      return { outcome: failed ? "manual_review" : "lease_lost" };
     }
-    await params.onPreparedOwner({ task: reclaimed.task, owner: reclaimed.owner, turn });
+    await params.onPreparedOwner({ task: reclaimed.task, owner: reclaimed.owner, turn, attempt });
     return { outcome: "processed" };
   }
 
