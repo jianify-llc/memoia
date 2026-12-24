@@ -180,6 +180,13 @@ const bodyCaptures = new WeakMap<object, TransportCapture>();
 const initCaptures = new WeakMap<RequestInit, TransportCapture>();
 const signalCaptures = new WeakMap<AbortSignal, TransportCapture>();
 const clientCaptures = new WeakMap<OpenAI, TransportCapture>();
+const clientTransports = new WeakMap<object, ReturnType<typeof resolveOpenAITransport>>();
+
+export function getOpenAIClientTransport(
+  client: object,
+): ReturnType<typeof resolveOpenAITransport> | undefined {
+  return clientTransports.get(client);
+}
 
 export function resolveOpenAITransport(
   runtime: Runtime,
@@ -328,7 +335,7 @@ export function provider(
       503,
     );
   const base = readServiceConfig(runtime.env.MEMOIA_CONFIG);
-  return new UsageOpenAI({
+  const client = new UsageOpenAI({
     apiKey: runtime.env.OPENAI_API_KEY,
     baseURL: runtime.env.OPENAI_BASE_URL,
     defaultHeaders: base.llm_openai_default_header ?? undefined,
@@ -337,6 +344,8 @@ export function provider(
     timeout: Math.max(1, Math.min(timeoutMs, runtime.deadline - Date.now())),
     fetch: modelFetch(runtime, fetcher),
   });
+  clientTransports.set(client, resolveOpenAITransport(runtime));
+  return client;
 }
 export function supportsPromptCache(runtime: Runtime, model: string): boolean {
   const base = readServiceConfig(runtime.env.MEMOIA_CONFIG);

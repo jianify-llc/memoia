@@ -97,8 +97,10 @@ test(
               EMBEDDING_BASE_URL: "https://API.OPENAI.COM/v1",
               OPENAI_TRANSPORT: "vpc",
               ACCESS_TOKEN: "local-root",
+              INTERNAL_DISPATCH_SECRET: "runtime-internal-dispatch-secret",
             },
             serviceBindings: {
+              SELF: "memoia",
               OPENAI_RELAY: async (request: Request) => {
                 if (request.method === "GET") {
                   const match = /^http:\/\/openai-relay\.internal\/v1\/responses\/([^/]+)$/.exec(request.url);
@@ -290,7 +292,8 @@ test(
           "UPDATE memoia.queue_tasks SET next_run_at=clock_timestamp() WHERE id=$1 AND status IN ('pending','retry_wait','model_running')",
           [id],
         );
-        await memoiaWorker.scheduled({ cron: "*/5 * * * *", scheduledTime: new Date() });
+        const scheduledResult = await memoiaWorker.scheduled({ cron: "*/5 * * * *", scheduledTime: new Date() });
+        assert.equal(scheduledResult.outcome, "ok");
       };
       const api = async (
         method: string,

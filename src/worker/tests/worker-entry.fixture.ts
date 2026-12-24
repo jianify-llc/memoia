@@ -8,12 +8,30 @@ import { Database, DatabaseUnavailableError } from "../src/db";
 import { consume, pollMaintenance, reconcile } from "../src/maintenance";
 import { startMaintenanceWorker } from "../src/maintenance-worker";
 
-const env = {
+const selfSecret = "fixture-internal-dispatch-secret";
+type TestEnv = {
+  OPENAI_API_KEY: string;
+  MAINTENANCE_ENABLED: string;
+  HYPERDRIVE?: { connectionString: string };
+  MEMOIA_CONFIG?: string;
+  MEMOIA_HEALTHCHECK_DB_TRACE?: string;
+  INTERNAL_DISPATCH_SECRET: string;
+  SELF: { fetch: (request: Request) => Promise<Response> };
+};
+const withSelf = (base: Omit<TestEnv, "INTERNAL_DISPATCH_SECRET" | "SELF"> & Partial<Pick<TestEnv, "INTERNAL_DISPATCH_SECRET" | "SELF">>, innerCtx?: ExecutionContext): TestEnv => {
+  const next: Record<string, unknown> = { INTERNAL_DISPATCH_SECRET: selfSecret };
+  Object.defineProperties(next, Object.getOwnPropertyDescriptors(base));
+  next.SELF = {
+    fetch: (request: Request) => Promise.resolve(worker.fetch(request, next as TestEnv, innerCtx ?? ({} as ExecutionContext))),
+  };
+  return next as TestEnv;
+};
+const env: TestEnv = withSelf({
   OPENAI_API_KEY: "unused",
   MAINTENANCE_ENABLED: "true",
   HYPERDRIVE: { connectionString: "postgres://unused" },
-};
-const schedule = (cron: string) => ({ cron }) as ScheduledController;
+});
+const schedule = (cron: string) => ({ cron, scheduledTime: 1700000000000 }) as ScheduledController;
 
 function observe(t: TestContext) {
   const logs: Record<string, unknown>[] = [];
@@ -83,7 +101,7 @@ test("five-minute Cron runs both jobs, daily Cron only expires usage", async (t)
     "SELECT user_id,project_id FROM",
     "purge_expired_inputs",
   ]);
-  await worker.scheduled(schedule("*/5 * * * *"), { ...env, MAINTENANCE_ENABLED: "false" });
+  await worker.scheduled(schedule("*/5 * * * *"), withSelf({ ...env, MAINTENANCE_ENABLED: "false" }));
   assert.deepEqual(statements.splice(0), ["purge_expired_inputs", "DELETE FROM memoia.task_trace_sources"]);
   await worker.scheduled(schedule("0 0 * * *"), env);
   assert.deepEqual(statements, ["DELETE FROM memoia.usage_counters"]);
@@ -165,21 +183,27 @@ test("Cron initialization logs one safe error before any job and propagates the 
   const { ctx, logs, spans } = observe(t);
   const original = new Error("private-binding-error");
   for (const [bindings, code] of [
-    [{ ...env, HYPERDRIVE: undefined }, "database_unavailable"],
-    [{ ...env, MEMOIA_CONFIG: '{"private-key":"private-value"}' }, "service_configuration_invalid"],
-    [{ ...env, get HYPERDRIVE(): never { throw original; } }, "internal_error"],
+    [withSelf({ ...env, HYPERDRIVE: undefined }, ctx), "database_unavailable"],
+    [withSelf({ ...env, MEMOIA_CONFIG: '{"private-key":"private-value"}' }, ctx), "service_configuration_invalid"],
+    [withSelf({ ...env, get HYPERDRIVE(): never { throw original; } }, ctx), "internal_error"],
   ] as const) {
-    await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), bindings, ctx),
-      code === "internal_error" ? (error: unknown) => error === original : { code });
-    const [trigger, failure] = logs.splice(0);
-    assert.equal(trigger.event, "cron_triggered");
+    await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), bindings, ctx), { code });
+    const trigger = logs.find((entry) => entry.event === "cron_triggered");
+    const failure = logs.find((entry) => entry.event === "cron_initialization_failed");
+    const dispatch = logs.find((entry) => entry.event === "cron_self_dispatch_complete");
+    logs.length = 0;
+    assert.ok(trigger);
+    assert.ok(failure);
+    assert.ok(dispatch);
     assert.match(String(trigger.app_trace_id), /^[0-9a-f]{32}$/);
-    assert.equal(failure.event, "cron_initialization_failed");
     assert.equal(failure.level, "error");
     assert.equal(failure.outcome, "error");
     assert.equal(failure.error_code, code);
     assert.equal(failure.app_trace_id, trigger.app_trace_id);
-    assert.equal(spans.length, 0);
+    assert.equal(failure.internal_dispatch_id, trigger.internal_dispatch_id);
+    assert.equal(dispatch.internal_dispatch_id, trigger.internal_dispatch_id);
+    assert.equal(dispatch.outcome, "error");
+    assert.equal(spans.filter((s) => s.name === "memoia.cron").length, 0);
   }
 });
 
@@ -201,11 +225,11 @@ for (const failed of ["reconcile", "input_cleanup", "both"]) {
       timeline.push(job);
       return { rows: [] };
     });
-    await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), env, ctx),
-      (error) => error === (failed === "input_cleanup" ? errors.input_cleanup : errors.reconcile));
+    await assert.rejects(worker.scheduled(schedule("*/5 * * * *"), withSelf(env, ctx), ctx),
+      { code: "internal_error" });
     assert.deepEqual(started.sort(), ["input_cleanup", "reconcile"]);
     assert.deepEqual(timeline, [...started.filter((job) => job !== failed && failed !== "both"), "closed"]);
-    assert.equal(spans.length, 2);
+    assert.equal(spans.filter((s) => s.name === "memoia.cron").length, 2);
     assert.equal(logs.filter((entry) => entry.event === "cron_triggered").length, 1);
     assert.equal(logs.filter((entry) => entry.event === "cron_job_failed").length, failed === "both" ? 2 : 1);
     assert.equal(logs.filter((entry) => entry.event === "cron_job_complete").length, failed === "both" ? 0 : 1);

@@ -15,6 +15,7 @@ import {
   diagnose, emitStructuredLog, observedHttpMethod, safeProjectId, safeUsageValue, safeUuid, withInvocationLogBudget,
   type SpanAttributes, type SpanHandle,
 } from "./telemetry";
+import type { RequestIngress } from "./internal-dispatch";
 // Generated from the checked-in OpenAPI contract, shared with the SDK.
 // @ts-ignore standalone generated JavaScript
 import * as generated from "../../../sdks/typescript/src/generated/validators.js";
@@ -23,7 +24,11 @@ const factApi = () => import("./facts");
 const maintenanceApi = () => import("./maintenance");
 
 type Env = {
-  Bindings: RuntimeEnv & { httpSpan?: SpanHandle };
+  Bindings: RuntimeEnv & {
+    httpSpan?: SpanHandle;
+    cfColo?: string;
+    ingress?: RequestIngress;
+  };
   Variables: {
     runtime: Runtime;
     principal: Principal;
@@ -38,6 +43,8 @@ type Env = {
       appTrace?: TraceContext;
       parentSpanId?: string;
       ray?: string;
+      cfColo?: string;
+      ingress: RequestIngress;
     };
   };
 };
@@ -232,6 +239,8 @@ function observeResponse(c: Context<Env>, route: string, requestId: string, star
     "memoia.app_parent_span_id": observation.parentSpanId,
     "memoia.project_id": projectId,
     "memoia.operation_id": observation.operationId,
+    cf_colo: observation.cfColo,
+    ingress: observation.ingress,
     "error.code": errorCode,
     outcome,
   }));
@@ -251,6 +260,8 @@ function observeResponse(c: Context<Env>, route: string, requestId: string, star
     app_parent_span_id: observation.parentSpanId,
     app_trace_flags: observation.appTrace?.traceFlags,
     cf_ray: observation.ray,
+    cf_colo: observation.cfColo,
+    ingress: observation.ingress,
     trace_id: span?.ids.trace_id ?? null,
     span_id: span?.ids.span_id ?? null,
     method: observedHttpMethod(c.req.method),
@@ -278,6 +289,8 @@ export function createApp(
       serverId: crypto.randomUUID(), query: {}, appTrace: diagnose(() => newTrace(parent)),
       parentSpanId: parent?.spanId,
       ray: ray && /^[a-zA-Z0-9-]{1,64}$/.test(ray) ? ray : undefined,
+      cfColo: c.env?.cfColo,
+      ingress: c.env?.ingress ?? (c.req.path === "/webhooks/openai" ? "webhook" : "http"),
     });
     try {
       await withAppTrace(c.get("requestObservation").appTrace ?? null, next);

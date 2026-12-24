@@ -4,12 +4,14 @@ interface __BaseEnv_CloudflareBindings {
 	HYPERDRIVE: Hyperdrive;
 	MAINTENANCE_QUEUE: Queue;
 	OPENAI_RELAY: Fetcher;
+	SELF?: Fetcher;
 	MAINTENANCE_ENABLED: string;
 	MEMOIA_WRITES_ENABLED: string;
 	OPENAI_TRANSPORT: string;
 	ACCESS_TOKEN: string;
 	OPENAI_API_KEY: string;
 	OPENAI_WEBHOOK_SECRET?: string;
+	INTERNAL_DISPATCH_SECRET?: string;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {

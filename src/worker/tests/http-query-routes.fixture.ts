@@ -150,6 +150,10 @@ const env = {
   OPENAI_API_KEY: "unused",
   MAINTENANCE_ENABLED: "true",
   HYPERDRIVE: { connectionString: "postgres://unused" },
+  INTERNAL_DISPATCH_SECRET: "fixture-internal-dispatch-secret",
+  SELF: {
+    fetch: (request: Request) => worker.fetch(request, env, {} as ExecutionContext),
+  },
 };
 
 function captureTracing() {
@@ -307,7 +311,7 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
   assert.equal(flags, "00");
   assert.equal(typeof observedAt, "number");
   assert.deepEqual({ ...errorLog, duration_ms: 0 }, {
-    event: "http_request_error", request_id: upstreamId, trace_id: traceId, span_id: spanId,
+    event: "http_request_error", request_id: upstreamId, ingress: "http", trace_id: traceId, span_id: spanId,
     method: "GET", route: "/api/users", http_status: 500, outcome: "http_error", error_code: "internal_error",
     error_name: "DatabaseError", sqlstate: "XX123", duration_ms: 0,
   });
@@ -384,7 +388,10 @@ test("Worker HTTP correlates safe fields, preserves responses and isolates telem
 test("Worker Queue logs an error immediately before retry and skips forgotten ACK", async (t) => {
   const errors: string[] = [];
   const seen: string[] = [];
-  t.mock.method(console, "error", (raw: string) => { errors.push(raw); seen.push("error"); });
+  t.mock.method(console, "error", (raw: string) => {
+    errors.push(raw);
+    if (JSON.parse(raw).event === "queue_message_retry") seen.push("error");
+  });
   t.mock.method(console, "info", () => {});
   const { ctx } = captureTracing();
   const pgError = new pg.DatabaseError("pg-queue-canary", 0, "error");
@@ -395,24 +402,26 @@ test("Worker Queue logs an error immediately before retry and skips forgotten AC
     throw failure;
   });
   const run = (body: object, attempts: number) => worker.queue({ messages: [{
-    body, attempts, ack() { seen.push("ack"); },
+    id: "msg-queue-fixture", body, attempts, ack() { seen.push("ack"); },
     retry(options: unknown) { assert.deepEqual(options, { delaySeconds: 60 }); seen.push("retry"); },
   }] } as unknown as Parameters<typeof worker.queue>[0], env, ctx);
   const wakeup = { kind: "user", user_id: user, project_id: "project_slug" };
   await run(wakeup, 3);
   assert.deepEqual(seen.splice(0), ["error", "retry"]);
-  const { app_trace_id: queueTrace, app_span_id: queueSpan, ...queueLog } = JSON.parse(errors[0]!);
+  const retryLogs = () => errors.map((raw) => JSON.parse(raw)).filter((entry) => entry.event === "queue_message_retry");
+  const { app_trace_id: queueTrace, app_span_id: queueSpan, internal_dispatch_id: dispatchId, ...queueLog } = retryLogs()[0]!;
   assert.match(queueTrace, /^[0-9a-f]{32}$/);
   assert.match(queueSpan, /^[0-9a-f]{16}$/);
+  assert.match(dispatchId, /^[0-9a-f-]{36}$/);
   assert.deepEqual(queueLog, {
     event: "queue_message_retry", source_status: "unavailable", outcome: "retry", kind: "user", attempt: 3,
-    operation_id: null, error_code: "internal_error",
+    operation_id: null, http_status: 503, error_code: "internal_error",
     sqlstate: "40001", trace_id: traceId, span_id: spanId,
   });
   failure = new SourceError("database_unavailable", "queue-source-canary", 503);
   await run(wakeup, 0);
   assert.deepEqual(seen.splice(0), ["error", "retry"]);
-  const log = JSON.parse(errors[1]!);
+  const log = retryLogs()[1]!;
   assert.equal(log.operation_id, null);
   assert.equal(log.attempt, null);
   assert.equal(log.error_code, "database_unavailable");
@@ -424,5 +433,5 @@ test("Worker Queue logs an error immediately before retry and skips forgotten AC
   failure = new InactiveUserError();
   await run(wakeup, 4);
   assert.deepEqual(seen, ["ack"]);
-  assert.equal(errors.length, 2);
+  assert.equal(retryLogs().length, 2);
 });

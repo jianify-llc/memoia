@@ -17,7 +17,7 @@ const optionalSecrets = {
   ADMIN_TOKEN: 'fixture-admin-token',
 };
 
-for (const scenario of ['invalid-write-enablement','invalid-maintenance-enablement','invalid-online-redaction','invalid-online-observability','success','script-settings-mismatch','script-settings-read-failed','script-settings-patch-failed','deployments-read-failed-after-patch','documented-consumer-owner','conflicting-consumer-owner','missing-consumer-owner','consumer-owner-drift','online-artifact','tampered-artifact','expired-before-upload','missing-consumer','consumer-drift','cron-drift','wrong-hyperdrive','hyperdrive-cache-enabled','missing-access-token','missing-openai-key','invalid-config-json','invalid-config-array','invalid-config-null','optional-secrets','wrong-secret-type','duplicate-secret','missing-version-secret','wrong-version-binding','wrong-version-var','wrong-version-relay','wrong-version-placement','public-entry','preview-entry','configured-public-route','wrong-active-version','rollback-success','rollback-invalid-current','rollback-invalid-version','rollback-wrong-hyperdrive','rollback-wrong-queue','rollback-missing-secret','rollback-missing-config']) test(`release chain: ${scenario}`,{timeout:60000},async()=>{
+for (const scenario of ['invalid-write-enablement','invalid-maintenance-enablement','invalid-online-redaction','invalid-online-observability','success','script-settings-mismatch','script-settings-read-failed','script-settings-patch-failed','deployments-read-failed-after-patch','documented-consumer-owner','conflicting-consumer-owner','missing-consumer-owner','consumer-owner-drift','online-artifact','tampered-artifact','expired-before-upload','missing-consumer','consumer-drift','cron-drift','wrong-hyperdrive','hyperdrive-cache-enabled','missing-access-token','missing-openai-key','missing-internal-dispatch-secret','missing-self-config','self-with-entrypoint','missing-test-required-secret','invalid-config-json','invalid-config-array','invalid-config-null','optional-secrets','wrong-secret-type','duplicate-secret','missing-version-secret','wrong-version-binding','wrong-version-var','wrong-version-relay','wrong-version-self','post-cutover-self-drift','wrong-version-placement','public-entry','preview-entry','configured-public-route','wrong-active-version','rollback-success','rollback-invalid-current','rollback-invalid-version','rollback-wrong-hyperdrive','rollback-wrong-queue','rollback-missing-secret','rollback-missing-config']) test(`release chain: ${scenario}`,{timeout:60000},async()=>{
   const root=resolve(import.meta.dirname,'../..'), worker=resolve(root,'src/worker'), dir=await mkdtemp(resolve(tmpdir(),'memoia-chain-'));
   const online=scenario==='online-artifact' || scenario==='tampered-artifact' || scenario.startsWith('invalid-online-'), stage=online?'online':'test';
   const rollback=scenario.startsWith('rollback-');
@@ -89,7 +89,7 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
       result={id:version,etag:'fixture',metadata:{has_preview:false},startup_time_ms:1,resources:{script:{etag:'fixture'}}};
     }
     else if(path===`${script}/versions` && method==='GET')result={items:[{id:version,metadata:{created_on:'2026-01-01T00:00:00Z'},annotations:{}}]};
-    else if(path.startsWith(`${script}/versions/`))result={id:path.split('/').pop(),metadata:{created_on:'2026-01-01T00:00:00Z'},annotations:{},resources:{bindings:[{name:'HYPERDRIVE',type:'hyperdrive',id:['wrong-version-binding','rollback-wrong-hyperdrive'].includes(scenario)?'c'.repeat(32):hyper},{name:'MAINTENANCE_QUEUE',type:'queue',queue_name:scenario==='rollback-wrong-queue'?'other-queue':queueName},{name:'MEMOIA_WRITES_ENABLED',type:'plain_text',text:scenario==='rollback-invalid-version'?'flase':scenario==='wrong-version-var'||rollback?'true':'false'},{name:'MAINTENANCE_ENABLED',type:'plain_text',text:'false'},...versionSecrets,...(uploadMetadata.bindings??[]).filter(b=>['OPENAI_RELAY','OPENAI_TRANSPORT'].includes(b.name)).map(b=>scenario==='wrong-version-relay'&&b.name==='OPENAI_RELAY'?{...b,service_id:'wrong'}:b)],...(uploadMetadata.placement?{script:{placement:{mode:uploadMetadata.placement.mode,target:[{id:12,type:'region',region:scenario==='wrong-version-placement'?'aws:us-east-1':uploadMetadata.placement.region}]}}}:{}),script_runtime:{containers:[]}}};
+    else if(path.startsWith(`${script}/versions/`))result={id:path.split('/').pop(),metadata:{created_on:'2026-01-01T00:00:00Z'},annotations:{},resources:{bindings:[{name:'HYPERDRIVE',type:'hyperdrive',id:['wrong-version-binding','rollback-wrong-hyperdrive'].includes(scenario)?'c'.repeat(32):hyper},{name:'MAINTENANCE_QUEUE',type:'queue',queue_name:scenario==='rollback-wrong-queue'?'other-queue':queueName},{name:'MEMOIA_WRITES_ENABLED',type:'plain_text',text:scenario==='rollback-invalid-version'?'flase':scenario==='wrong-version-var'||rollback?'true':'false'},{name:'MAINTENANCE_ENABLED',type:'plain_text',text:'false'},...versionSecrets,...(uploadMetadata.bindings??[]).filter(b=>['OPENAI_RELAY','OPENAI_TRANSPORT','SELF'].includes(b.name)).map(b=>scenario==='wrong-version-relay'&&b.name==='OPENAI_RELAY'?{...b,service_id:'wrong'}:(scenario==='wrong-version-self'||(scenario==='post-cutover-self-drift'&&active===version))&&b.name==='SELF'?{...b,service:'other-worker'}:b)],...(uploadMetadata.placement?{script:{placement:{mode:uploadMetadata.placement.mode,target:[{id:12,type:'region',region:scenario==='wrong-version-placement'?'aws:us-east-1':uploadMetadata.placement.region}]}}}:{}),script_runtime:{containers:[]}}};
     else if(path===`${script}/deployments` && method==='GET'){
       if(scenario==='deployments-read-failed-after-patch' && patchedSettings) {res.writeHead(503);res.end();return;}
       result={deployments:[{id:'deployment',versions:[{version_id:active,percentage:100}]}]};
@@ -103,7 +103,14 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
     const origin=`http://127.0.0.1:${(server.address() as any).port}`;const config=resolve(dir,'wrangler.json');
     const override = scenario==='invalid-online-observability' ? {...defaultObservability,logs:undefined}
       : (scenario==='invalid-online-redaction'||testRouting) ? testObservability : undefined;
-    const configText=JSON.stringify({main:resolve(worker,'src/index.ts'),...(scenario==='configured-public-route'?{routes:[{pattern:'memoia.example.com/*',zone_name:'example.com'}]}:{}),compatibility_date:'2026-10-30',compatibility_flags:['nodejs_compat'],workers_dev:false,preview_urls:false,observability:rollback?undefined:defaultObservability,rules:[{type:'Text',globs:['**/*.md'],fallthrough:true}],env:{[stage]:{name,observability:override,secrets:{required:['ACCESS_TOKEN','OPENAI_API_KEY']},vars:{MEMOIA_WRITES_ENABLED:['invalid-write-enablement','rollback-invalid-current'].includes(scenario)?'flase':'false',MAINTENANCE_ENABLED:scenario==='invalid-maintenance-enablement'?'TRUE':'false',...(testRouting?{OPENAI_TRANSPORT:'vpc'}:{})},...(testRouting?{placement:{region},vpc_services:[{binding:'OPENAI_RELAY',service_id:relayId}]}:{}),...(scenario==='rollback-missing-config'?{}:{hyperdrive:[{binding:'HYPERDRIVE',id:hyper}]}),queues:{producers:[{binding:'MAINTENANCE_QUEUE',queue:queueName}],consumers:[{queue:queueName,max_batch_size:1,max_concurrency:4,max_retries:3}]},triggers:{crons:['* * * * *','*/5 * * * *','0 0 * * *']}}}});await writeFile(config,configText);
+    const isTestStage = !online;
+    const selfServices = isTestStage && scenario !== 'missing-self-config'
+      ? { services: [{ binding: 'SELF', service: name, ...(scenario === 'self-with-entrypoint' ? { entrypoint: 'WorkerEntrypoint' } : {}) }] }
+      : {};
+    const declaredRequired = isTestStage && scenario !== 'missing-test-required-secret'
+      ? ['ACCESS_TOKEN', 'OPENAI_API_KEY', 'INTERNAL_DISPATCH_SECRET']
+      : ['ACCESS_TOKEN', 'OPENAI_API_KEY'];
+    const configText=JSON.stringify({main:resolve(worker,'src/index.ts'),...(scenario==='configured-public-route'?{routes:[{pattern:'memoia.example.com/*',zone_name:'example.com'}]}:{}),compatibility_date:'2026-10-30',compatibility_flags:['nodejs_compat'],workers_dev:false,preview_urls:false,observability:rollback?undefined:defaultObservability,rules:[{type:'Text',globs:['**/*.md'],fallthrough:true}],env:{[stage]:{name,observability:override,secrets:{required:declaredRequired},vars:{MEMOIA_WRITES_ENABLED:['invalid-write-enablement','rollback-invalid-current'].includes(scenario)?'flase':'false',MAINTENANCE_ENABLED:scenario==='invalid-maintenance-enablement'?'TRUE':'false',...(isTestStage?{OPENAI_TRANSPORT:'vpc'}:{})},...(isTestStage?{placement:{region},vpc_services:[{binding:'OPENAI_RELAY',service_id:relayId}],...selfServices}:{}),...(scenario==='rollback-missing-config'?{}:{hyperdrive:[{binding:'HYPERDRIVE',id:hyper}]}),queues:{producers:[{binding:'MAINTENANCE_QUEUE',queue:queueName}],consumers:[{queue:queueName,max_batch_size:1,max_concurrency:4,max_retries:3}]},triggers:{crons:['* * * * *','*/5 * * * *','0 0 * * *']}}}});await writeFile(config,configText);
     let releaseArgs=rollback?['rollback',stage,version]:['deploy',stage];
     if(online && !scenario.startsWith('invalid-online-')){
       const artifact=resolve(dir,'artifact'),bundle=resolve(artifact,'bundle'),empty=resolve(dir,'empty.env');await mkdir(artifact);await writeFile(empty,'',{mode:0o600});
@@ -115,14 +122,16 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
     const sentinel=resolve(dir,'unexpected-output.jsonl');await writeFile(resolve(dir,'.env'),`WRANGLER_OUTPUT_FILE_PATH=${sentinel}\n`);
     const fakeClock=scenario==='expired-before-upload'?'let n=0; const now=()=>++n<=8?0:900001;':'const now=Date.now;';
     const wrapper=resolve(dir,'runner.ts');await writeFile(wrapper,`import {release} from ${JSON.stringify(resolve(root,'deploy/release.ts'))}; ${fakeClock} release({now,args:${JSON.stringify(releaseArgs)},configPath:${JSON.stringify(config)},wranglerCwd:${JSON.stringify(dir)},apiBase:${JSON.stringify(origin)},wranglerEnv:{CLOUDFLARE_API_BASE_URL:${JSON.stringify(origin)},WRANGLER_SEND_METRICS:'false',WRANGLER_HIDE_BANNER:'true'}}).catch(e=>{console.error(e);process.exitCode=1});`);
+    const testDispatchSecret = testRouting ? { INTERNAL_DISPATCH_SECRET: 'fixture-internal-dispatch-secret' } : {};
     const env: NodeJS.ProcessEnv = {
       PATH:process.env.PATH, HOME:process.env.HOME, TMPDIR:dir, CI:'true',
       CLOUDFLARE_API_TOKEN:'fixture-token', CLOUDFLARE_ACCOUNT_ID:account, UNRELATED_SECRET:'fixture-unrelated-secret',
-      ...(!rollback ? {...requiredSecrets, ADMIN_TOKEN:'  '} : {}),
+      ...(!rollback ? {...requiredSecrets, ...testDispatchSecret, ADMIN_TOKEN:'  '} : {}),
       ...(['optional-secrets','wrong-secret-type','duplicate-secret','missing-version-secret'].includes(scenario) ? optionalSecrets : {}),
     };
     if (scenario === 'missing-access-token') delete env.ACCESS_TOKEN;
     if (scenario === 'missing-openai-key') env.OPENAI_API_KEY = '  ';
+    if (scenario === 'missing-internal-dispatch-secret') env.INTERNAL_DISPATCH_SECRET = '  ';
     const invalidConfig: Record<string,string> = {
       'invalid-config-json':'{fixture-invalid-json}',
       'invalid-config-array':'["fixture-array-value"]',
@@ -132,8 +141,8 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
     const result=await new Promise<{code:number|null,output:string}>((ok,fail)=>{const p=spawn(resolve(worker,'node_modules/.bin/tsx'),[wrapper],{cwd:root,env});let output='';p.stdout.on('data',x=>output+=x);p.stderr.on('data',x=>output+=x);p.on('error',fail);p.on('close',code=>ok({code,output}));});
     const deployWrites=[`POST ${script}/versions`,`POST ${script}/deployments`,`PATCH ${script}/script-settings`];
     assert.ok(!(await readdir(dir)).some(name => name.startsWith('memoia-release-')), 'release temporary directories were not removed');
-    assert.doesNotMatch(result.output,/fixture-access-token|fixture-openai-key|fixture-unrelated-secret|fixture-admin-token/);
-    if (scenario === 'missing-access-token' || scenario === 'missing-openai-key' || scenario in invalidConfig) {
+    assert.doesNotMatch(result.output,/fixture-access-token|fixture-openai-key|fixture-internal-dispatch-secret|fixture-unrelated-secret|fixture-admin-token/);
+    if (scenario === 'missing-access-token' || scenario === 'missing-openai-key' || scenario === 'missing-internal-dispatch-secret' || scenario in invalidConfig) {
       assert.notEqual(result.code,0);
       if (scenario in invalidConfig) {
         assert.match(result.output,/MEMOIA_CONFIG must be a JSON object/);
@@ -141,9 +150,21 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
       } else {
         assert.match(result.output,scenario === 'missing-access-token'
           ? /Missing required Worker secrets: ACCESS_TOKEN\n/
-          : /Missing required Worker secrets: OPENAI_API_KEY\n/);
+          : scenario === 'missing-openai-key'
+            ? /Missing required Worker secrets: OPENAI_API_KEY\n/
+            : /Missing required Worker secrets: INTERNAL_DISPATCH_SECRET\n/);
       }
       assert.deepEqual(calls,[]);
+    }
+    else if (scenario === 'missing-self-config' || scenario === 'self-with-entrypoint') {
+      assert.notEqual(result.code,0);
+      assert.match(result.output,/SELF service binding/);
+      assert.deepEqual(calls,[]);assert.deepEqual(writes,[]);
+    }
+    else if (scenario === 'missing-test-required-secret') {
+      assert.notEqual(result.code,0);
+      assert.match(result.output,/Required Worker secrets must be declared/);
+      assert.deepEqual(calls,[]);assert.deepEqual(writes,[]);
     }
     else if(scenario.startsWith('invalid-')) {
       assert.notEqual(result.code,0);
@@ -160,7 +181,11 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
       assert.equal(leaked,false);
       await assert.rejects(access(sentinel));
       assert.deepEqual(writes,deployWrites);
-      const expectedSecrets = scenario === 'optional-secrets' ? {...requiredSecrets,...optionalSecrets} : requiredSecrets;
+      const expectedSecrets = {
+        ...requiredSecrets,
+        ...testDispatchSecret,
+        ...(scenario === 'optional-secrets' ? optionalSecrets : {}),
+      };
       const uploadedSecrets = (uploadMetadata.bindings ?? []).filter(binding => binding.type === 'secret_text');
       assert.deepEqual(Object.fromEntries(uploadedSecrets.map(({name,text}) => [name,text])), expectedSecrets);
       if (scenario === 'optional-secrets') {
@@ -200,7 +225,8 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
     else if(scenario==='rollback-missing-secret') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: ACCESS_TOKEN/);assert.deepEqual(writes,[]);}
     else if(scenario==='wrong-active-version') {assert.notEqual(result.code,0);assert.match(result.output,/Active version differs/);assert.equal(readActiveVersion,undefined);assert.deepEqual(writes,deployWrites);}
     else if(scenario==='consumer-owner-drift') {assert.notEqual(result.code,0);assert.match(result.output,/Queue consumer changed during publication/);assert.deepEqual(writes,deployWrites);}
-    else if(scenario==='wrong-version-binding' || scenario==='wrong-version-var' || scenario==='wrong-version-relay') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
+    else if(scenario==='wrong-version-binding' || scenario==='wrong-version-var' || scenario==='wrong-version-relay' || scenario==='wrong-version-self') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
+    else if(scenario==='post-cutover-self-drift') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: SELF/);assert.deepEqual(writes,deployWrites);}
     else if(['wrong-secret-type','duplicate-secret','missing-version-secret'].includes(scenario)) {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: ADMIN_TOKEN/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
     else if(scenario==='wrong-version-placement') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version placement differs/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
     else {assert.notEqual(result.code,0);assert.deepEqual(writes,[]);if(scenario==='expired-before-upload')assert.match(result.output,/deadline exceeded/);}

@@ -16,6 +16,7 @@ export interface RuntimeEnv
   OPENAI_API_KEY: string;
   OPENAI_BASE_URL?: string;
   OPENAI_WEBHOOK_SECRET?: string;
+  INTERNAL_DISPATCH_SECRET?: string;
   EMBEDDING_API_KEY?: string;
   EMBEDDING_BASE_URL?: string;
   ACCESS_TOKEN?: string;

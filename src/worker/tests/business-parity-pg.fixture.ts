@@ -509,6 +509,10 @@ try {
     const queueEnv = {
       ...runtime.env,
       HYPERDRIVE: { connectionString: process.env.MEMOIA_TEST_DATABASE_URL! },
+      INTERNAL_DISPATCH_SECRET: "fixture-internal-dispatch-secret",
+      SELF: {
+        fetch: (request: Request) => worker.fetch(request, queueEnv, {} as ExecutionContext),
+      },
     };
     const wakeup = {
       kind: "user" as const,
@@ -518,7 +522,7 @@ try {
     const deliver = async (body: unknown) =>
       worker.queue(
         {
-          messages: [{ body, ack: () => acks++, retry: () => retries++ }],
+          messages: [{ id: "msg-parity-fixture", attempts: 1, body, ack: () => acks++, retry: () => retries++ }],
         } as unknown as MessageBatch<typeof wakeup>,
         queueEnv,
       );

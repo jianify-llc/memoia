@@ -8,8 +8,9 @@ import { configuredHyperdrive, verifyHyperdrive } from './hyperdrive.js';
 const worker = resolve(import.meta.dirname, '../src/worker');
 const wrangler = resolve(worker, 'node_modules/.bin/wrangler');
 const requiredSecretNames = ['ACCESS_TOKEN', 'OPENAI_API_KEY'];
+const testRequiredSecretNames = [...requiredSecretNames, 'INTERNAL_DISPATCH_SECRET'];
 const runtimeSecretNames = [
-  ...requiredSecretNames, 'OPENAI_BASE_URL', 'OPENAI_WEBHOOK_SECRET',
+  ...requiredSecretNames, 'OPENAI_BASE_URL', 'OPENAI_WEBHOOK_SECRET', 'INTERNAL_DISPATCH_SECRET',
   'EMBEDDING_API_KEY', 'EMBEDDING_BASE_URL',
   'MEMOIA_CONFIG', 'ADMIN_URL', 'ADMIN_TOKEN',
 ];
@@ -71,13 +72,19 @@ export async function release(options: {args?: string[], configPath?: string, ap
   const observability = action === 'deploy' ? expectedObservability(config, selected, stage) : undefined;
   const checkTestRouting = action === 'deploy' && stage === 'test';
   const relay = selected.vpc_services?.[0];
+  const selfService = selected.services?.[0];
   if (checkTestRouting && (
     selected.placement?.region !== 'aws:ap-northeast-1' ||
     selected.vars?.OPENAI_TRANSPORT !== 'vpc' ||
     selected.vpc_services?.length !== 1 ||
     relay?.binding !== 'OPENAI_RELAY' ||
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(relay.service_id ?? '')
-  )) throw new Error('Memoia Test requires Tokyo placement and the existing OpenAI VPC binding');
+    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(relay.service_id ?? '') ||
+    !Array.isArray(selected.services) ||
+    selected.services.length !== 1 ||
+    selfService?.binding !== 'SELF' ||
+    selfService?.service !== expected ||
+    selfService?.entrypoint !== undefined
+  )) throw new Error('Memoia Test requires Tokyo placement, the existing OpenAI VPC binding, and the SELF service binding');
   if (config.workers_dev !== false || config.preview_urls !== false || selected.workers_dev === true || selected.preview_urls === true) throw new Error('Public workers.dev and preview URLs must be disabled');
   let bundleEntry: string | undefined;
   if (action === 'deploy' && stage === 'online') {
@@ -101,8 +108,9 @@ export async function release(options: {args?: string[], configPath?: string, ap
   }
   const secretPayload: Record<string, string> = {};
   if (action === 'deploy') {
+    const expectedRequired = checkTestRouting ? testRequiredSecretNames : requiredSecretNames;
     const required = selected.secrets?.required;
-    if (!Array.isArray(required) || !requiredSecretNames.every(name => required.includes(name))) throw new Error('Required Worker secrets must be declared');
+    if (!Array.isArray(required) || !expectedRequired.every(name => required.includes(name))) throw new Error('Required Worker secrets must be declared');
     const secretEnv = options.secretEnv ?? process.env;
     for (const name of runtimeSecretNames) {
       const value = secretEnv[name];
@@ -146,6 +154,14 @@ export async function release(options: {args?: string[], configPath?: string, ap
     if (checkTestRouting) {
       requireBinding('OPENAI_RELAY','vpc_service','service_id',relay.service_id);
       requireBinding('OPENAI_TRANSPORT','plain_text','text','vpc');
+      requireBinding('INTERNAL_DISPATCH_SECRET','secret_text');
+      const selfMatches = bindings.filter((item:any) => item.name === 'SELF');
+      if (
+        selfMatches.length !== 1 ||
+        selfMatches[0].type !== 'service' ||
+        selfMatches[0].service !== expected ||
+        selfMatches[0].entrypoint !== undefined
+      ) throw new Error('Uploaded version binding mismatch: SELF');
       const placement = uploadedVersion.resources?.script?.placement;
       const targets = placement?.target;
       if (

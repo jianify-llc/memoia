@@ -154,7 +154,7 @@ test("Node adapter serves the shared API with the same correlation and error log
     assert.equal(flags, "00");
     assert.equal(typeof observedAt, "number");
     assert.deepEqual(event, {
-      event: "http_request_error", request_id: "node:123", trace_id: null, span_id: null,
+      event: "http_request_error", request_id: "node:123", ingress: "http", trace_id: null, span_id: null,
       method: "GET", route: "/api/users", http_status: 500, outcome: "http_error", error_code: "internal_error",
       error_name: "DatabaseError", sqlstate: "XX000",
     });

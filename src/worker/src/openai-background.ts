@@ -7,7 +7,7 @@ import OpenAI from "openai";
 import { TaskLeaseLost, TaskYield } from "@jianify/legato";
 import { z } from "zod";
 import { SourceError } from "./errors.js";
-import { isProviderQuotaError } from "./models.js";
+import { getOpenAIClientTransport, isProviderQuotaError } from "./models.js";
 import { emitStructuredLog } from "./telemetry.js";
 
 export const OPENAI_WEBHOOK_TOLERANCE_SECONDS = 300;
@@ -479,6 +479,7 @@ export function decideSubmitPhaseAction(
 /** Controlled observability wrapper for Background SDK calls; never logs response IDs, bodies, or credentials. */
 async function observeBackgroundCall<T>(
   meta: {
+    client: object;
     operation: "responses.create" | "responses.retrieve" | "responses.cancel";
     routeTemplate: "/v1/responses" | "/v1/responses/:id" | "/v1/responses/:id/cancel";
     operationId?: string;
@@ -488,6 +489,7 @@ async function observeBackgroundCall<T>(
 ): Promise<T> {
   const startedAt = performance.now();
   const providerCallId = crypto.randomUUID();
+  const transport = getOpenAIClientTransport(meta.client) ?? null;
   try {
     const value = await fn();
     emitStructuredLog({
@@ -496,7 +498,7 @@ async function observeBackgroundCall<T>(
       provider: "openai",
       kind: "responses_background",
       operation: meta.operation,
-      transport: "openai_sdk",
+      transport,
       http_method: meta.operation === "responses.retrieve" ? "GET" : "POST",
       route_template: meta.routeTemplate,
       project_id: meta.projectId ?? null,
@@ -520,7 +522,7 @@ async function observeBackgroundCall<T>(
       provider: "openai",
       kind: "responses_background",
       operation: meta.operation,
-      transport: "openai_sdk",
+      transport,
       http_method: meta.operation === "responses.retrieve" ? "GET" : "POST",
       route_template: meta.routeTemplate,
       project_id: meta.projectId ?? null,
@@ -553,7 +555,7 @@ export async function cancelResponseBestEffort(
   if (!isValidResponseId(responseId)) return false;
   try {
     await observeBackgroundCall(
-      { operation: "responses.cancel", routeTemplate: "/v1/responses/:id/cancel" },
+      { client, operation: "responses.cancel", routeTemplate: "/v1/responses/:id/cancel" },
       () => client.responses.cancel(responseId, signal ? { signal } : undefined),
     );
     return true;
@@ -639,7 +641,7 @@ export async function submitBackgroundTurn(params: {
   let response: OpenAI.Responses.Response;
   try {
     response = await observeBackgroundCall(
-      { operation: "responses.create", routeTemplate: "/v1/responses", operationId: taskId },
+      { client, operation: "responses.create", routeTemplate: "/v1/responses", operationId: taskId },
       () => client.responses.create(outbound, { maxRetries: 0 }),
     );
   } catch (error) {
@@ -893,7 +895,7 @@ export async function processBackgroundResponse(params: {
   if (initialTask?.status === "model_running" && initialTask.leaseId === responseId) {
     try {
       const probed = await observeBackgroundCall(
-        { operation: "responses.retrieve", routeTemplate: "/v1/responses/:id", operationId: taskId, projectId: expectedTenant.projectId },
+        { client, operation: "responses.retrieve", routeTemplate: "/v1/responses/:id", operationId: taskId, projectId: expectedTenant.projectId },
         () => client.responses.retrieve(responseId, { maxRetries: 0 }),
       );
       if (probed.status === "queued" || probed.status === "in_progress") {
@@ -1055,7 +1057,7 @@ export async function processBackgroundResponse(params: {
     response =
       preRetrieved ??
       (await observeBackgroundCall(
-        { operation: "responses.retrieve", routeTemplate: "/v1/responses/:id", operationId: task.id, projectId: expectedTenant.projectId },
+        { client, operation: "responses.retrieve", routeTemplate: "/v1/responses/:id", operationId: task.id, projectId: expectedTenant.projectId },
         () => client.responses.retrieve(responseId, { maxRetries: 0 }),
       ));
   } catch (error) {

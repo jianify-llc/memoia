@@ -204,7 +204,8 @@ export function transportResult(capture: TransportCapture, startedAt: number, re
 }
 
 const PRIORITY_SPAN_KEYS = `
-  provider_call_id provider operation transport kind project_id operation_id request_number
+  provider_call_id provider operation transport kind ingress cf_colo internal_dispatch_id
+  project_id operation_id request_number
   attempt request_sent http_status duration_ms outcome response_status incomplete_reason
   request_query.api-version request_query.version request_query.alt
   provider_error_code provider_error_type upstream_request_id upstream_cf_ray response_id
@@ -372,7 +373,7 @@ function* splitLogFields(fields: LogFields, limit: number): Generator<LogFields>
 function compactError(payload: LogFields) {
   const fields: LogFields = { truncated_for_log_budget: true };
   for (const key of [
-    "event", "kind", "provider_call_id", "request_id", "project_id", "operation_id", "trace_id", "span_id", "app_trace_id", "app_span_id", "app_parent_span_id", "app_trace_flags", "attempt_id", "cf_ray", "method", "route",
+    "event", "kind", "ingress", "cf_colo", "internal_dispatch_id", "provider_call_id", "request_id", "project_id", "operation_id", "trace_id", "span_id", "app_trace_id", "app_span_id", "app_parent_span_id", "app_trace_flags", "attempt_id", "cf_ray", "method", "route",
     "provider", "operation", "job", "outcome", "error_code", "provider_error_code", "provider_error_type", "sqlstate",
   ]) {
     if (Object.hasOwn(payload, key)) fields[key] = cleanSingleLine(payload[key], key.endsWith("_code") ? 128 : 64);

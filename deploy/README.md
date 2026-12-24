@@ -69,7 +69,7 @@ Test 的资源清单、首次注册、停写迁移顺序、命令及完整链路
 
 `deploy/release.ts` 使用锁定的 Wrangler 4.155.0 执行 `versions upload --no-x-provision --secrets-file`。上传后核对本次提交的每个密钥都在该版本中有唯一的 `secret_text` 绑定，同时核对 Hyperdrive、Queue 和开关。发布器随即清理临时 JSON，再切换 100% 流量并读回活动版本与绑定。Online 的候选 Job 生成与源码和配置绑定的制品，审批后的发布步骤才接收业务密钥，校验制品与 manifest SHA256 并通过 `--no-bundle` 上传。Wrangler 的普通进程环境与本地 env 文件均不承载业务密钥。发布失败后先读回平台实际状态。
 
-Memoia Test 的 HTTP Placement 为 `aws:ap-northeast-1`，不指定 Queue 或 Cron 的执行地点。Fact 抽取和维护模型请求通过 `OPENAI_RELAY` 绑定复用 `test-nginx-relay` 的 `POST /v1/responses`。使用官方 OpenAI 地址的 Embedding 通过同一绑定的 `POST /v1/embeddings` 发送，继续使用自身的凭据、模型和维度。发布在切流前和切流后核对版本中的区域、传输模式与绑定，CI 身份需要能绑定现有 VPC Service。参考 [Cloudflare VPC 绑定权限](https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/#required-roles)。
+Memoia Test 的 HTTP Placement 为 `aws:ap-northeast-1`。`env.test` 声明指向自身的 Service Binding `SELF`（`service: "memoia-test"`，不设 `entrypoint`，命中默认 HTTP `fetch()`），配合专用 Secret `INTERNAL_DISPATCH_SECRET` 将 `*/5 * * * *` Cron 与有效 `kind: "user"` Queue 消息签名转发至不可路由的虚拟地址 `https://memoia-self.internal/_internal/{scheduled,queue}`，同时保留 `0 0 * * *` 每日清理与未知队列消息在原入口处理；`deploy/release.ts` 仅在 `deploy test` 时强校验 `SELF`（无 `entrypoint`）和 `INTERNAL_DISPATCH_SECRET`，回滚至无这两项的历史版本仍可通过。阶段 2 实测前须在 Test GitHub Environment 配置 `INTERNAL_DISPATCH_SECRET`，并以 Cloudflare Observability 两条独立 Invocation 的平台原生 `colo` 为权威依据核对 `internal_dispatch_id` 串联结果。Fact 抽取和维护模型请求通过 `OPENAI_RELAY` 绑定复用 `test-nginx-relay` 的 `POST /v1/responses`。使用官方 OpenAI 地址的 Embedding 通过同一绑定的 `POST /v1/embeddings` 发送，继续使用自身的凭据、模型和维度。发布在切流前和切流后核对版本中的区域、传输模式与绑定，CI 身份需要能绑定现有 VPC Service。参考 [Cloudflare VPC 绑定权限](https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/#required-roles)。
 
 ## 版本恢复
 

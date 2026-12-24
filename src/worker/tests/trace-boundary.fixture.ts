@@ -7,8 +7,14 @@ import { createApp } from "../src/http.js";
 import type { Runtime } from "../src/runtime.js";
 import pg from "pg";
 
-const env = { OPENAI_API_KEY: "unused", ACCESS_TOKEN: "fixture-token", MAINTENANCE_ENABLED: "true",
-  HYPERDRIVE: { connectionString: "postgres://unused" } };
+const env = {
+  OPENAI_API_KEY: "unused",
+  ACCESS_TOKEN: "fixture-token",
+  MAINTENANCE_ENABLED: "true",
+  HYPERDRIVE: { connectionString: "postgres://unused" },
+  INTERNAL_DISPATCH_SECRET: "fixture-internal-dispatch-secret",
+  SELF: { fetch: (request: Request) => worker.fetch(request, env, ctx) },
+};
 const trace = "1234567890abcdef1234567890abcdef";
 const parent = "1234567890abcdef";
 const ctx = { tracing: undefined, waitUntil() {} } as unknown as ExecutionContext;
@@ -79,15 +85,20 @@ test("repeated scheduled triggers and subjobs have distinct IDs without a platfo
   const event = { cron: "*/5 * * * *", scheduledTime: 1234 } as ScheduledController;
   await worker.scheduled(event, env, ctx); await worker.scheduled(event, env, ctx);
   const roots = logs.filter((l) => l.event === "cron_triggered");
+  const innerCompletes = logs.filter((l) => l.event === "self_scheduled_complete");
   const jobs = logs.filter((l) => l.event === "cron_job_complete");
-  assert.equal(roots.length, 2); assert.equal(jobs.length, 4);
+  assert.equal(roots.length, 2); assert.equal(innerCompletes.length, 2); assert.equal(jobs.length, 4);
   assert.notEqual(roots[0].app_trace_id, roots[1].app_trace_id);
   for (const root of roots) {
     assert.equal(root.scheduled_at_ms, 1234);
+    const inner = innerCompletes.find((e) => e.internal_dispatch_id === root.internal_dispatch_id);
+    assert.ok(inner);
+    assert.match(inner.app_span_id, /^[0-9a-f]{16}$/);
     const children = jobs.filter((j) => j.app_trace_id === root.app_trace_id);
     assert.deepEqual(new Set(children.map((j) => j.job)), new Set(["reconcile", "input_cleanup"]));
     assert.notEqual(children[0].app_span_id, children[1].app_span_id);
-    assert.ok(children.every((j) => j.app_parent_span_id === root.app_span_id));
+    assert.ok(children.every((j) => j.internal_dispatch_id === root.internal_dispatch_id));
+    assert.ok(children.every((j) => typeof j.app_parent_span_id === "string" && j.app_parent_span_id.length > 0 && j.app_parent_span_id === inner.app_span_id));
   }
 });
 
@@ -97,13 +108,15 @@ test("queue retry records an independent context and does not claim execution", 
   t.mock.method(Database.prototype, "query", async () => { throw new Error("private"); });
   t.mock.method(Database.prototype, "close", async () => {});
   let retries = 0, acks = 0;
-  const message = { body: { kind: "user", user_id: "private", project_id: "private" }, attempts: 2,
+  const message = { id: "msg-1", body: { kind: "user", user_id: "private", project_id: "private" }, attempts: 2,
     ack() { acks++; }, retry() { retries++; } };
   await worker.queue({ messages: [message] } as unknown as MessageBatch<any>, env, ctx);
-  assert.equal(retries, 1); assert.equal(acks, 0); assert.equal(logs.length, 1);
-  assert.equal(logs[0].event, "queue_message_retry"); assert.equal(logs[0].source_status, "unavailable");
-  assert.match(logs[0].app_trace_id, /^[0-9a-f]{32}$/);
-  assert.equal(logs[0].attempt, 2); assert.doesNotMatch(JSON.stringify(logs), /private/);
+  assert.equal(retries, 1); assert.equal(acks, 0);
+  const outer = logs.filter((l) => l.event === "queue_message_retry");
+  assert.equal(outer.length, 1);
+  assert.equal(outer[0].source_status, "unavailable");
+  assert.match(outer[0].app_trace_id, /^[0-9a-f]{32}$/);
+  assert.equal(outer[0].attempt, 2); assert.doesNotMatch(JSON.stringify(logs), /private/);
 });
 
 test("duplicate queue notifications keep separate contexts and never leak identity", async (t) => {
@@ -112,11 +125,13 @@ test("duplicate queue notifications keep separate contexts and never leak identi
   t.mock.method(Database.prototype, "query", async () => { throw new Error("private"); });
   t.mock.method(Database.prototype, "close", async () => {});
   const body = { kind: "user", user_id: "private", project_id: "private" };
-  const message = () => ({ body, attempts: 3, ack() { assert.fail("unexpected ack"); }, retry() {} });
+  let messageSeq = 0;
+  const message = () => ({ id: `msg-${++messageSeq}`, body, attempts: 3, ack() { assert.fail("unexpected ack"); }, retry() {} });
   await worker.queue({ messages: [message(), message()] } as unknown as MessageBatch<any>, env, ctx);
-  assert.equal(logs.length, 2);
-  assert.notEqual(logs[0].app_trace_id, logs[1].app_trace_id);
-  for (const log of logs) {
+  const outer = logs.filter((l) => l.event === "queue_message_retry");
+  assert.equal(outer.length, 2);
+  assert.notEqual(outer[0].app_trace_id, outer[1].app_trace_id);
+  for (const log of outer) {
     assert.equal(log.event, "queue_message_retry");
     assert.equal(log.operation_id, null);
     assert.equal(log.source_status, "unavailable");

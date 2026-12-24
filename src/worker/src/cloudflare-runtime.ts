@@ -8,6 +8,8 @@ export interface CloudflareRuntimeEnv extends RuntimeEnv {
   MAINTENANCE_QUEUE?: Pick<CloudflareBindings["MAINTENANCE_QUEUE"], "send">;
   OPENAI_TRANSPORT?: string;
   OPENAI_RELAY?: Pick<CloudflareBindings["OPENAI_RELAY"], "fetch">;
+  SELF?: Pick<Fetcher, "fetch">;
+  INTERNAL_DISPATCH_SECRET?: string;
 }
 
 /** Cloudflare owns queue and relay bindings; the model client receives a fetch function. */
