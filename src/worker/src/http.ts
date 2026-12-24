@@ -592,18 +592,20 @@ export function createApp(
   app.get("/api/users/:user_id/maintenance", async (c) =>
     c.json(await (await maintenanceApi()).getStatus(runtime(c), scope(c))),
   );
-  app.post("/api/users/:user_id/flush", async (c) =>
-    receipt(
+  app.post("/api/users/:user_id/flush", async (c) => {
+    const input = body(c, "FlushInput");
+    return receipt(
       c,
       await (
         await maintenanceApi()
       ).flush(
         runtime(c),
         scope(c),
-        body(c, "FlushInput").idempotency_key,
+        input.idempotency_key,
+        input.usage_tag,
       ),
-    ),
-  );
+    );
+  });
   app.get("/api/users/:user_id/sources", async (c) => {
     const p = page(c, { limit: 50, offset: 0 });
     return c.json({

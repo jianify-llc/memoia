@@ -168,9 +168,9 @@ Fact 人工编辑、删除或时间证据变化时同步清理相关历史画像
 
 主要接口（均在 /api 下）：
 - POST users/{uid}/blobs：source_id、idempotency_key、带 message_id/role/content/occurred_at 的文字消息并返回 staged。
-- POST users/{uid}/blobs/flush?blob_id=…：以同一 Session Blob ID 提交 1–32 个已暂存的追加 Operation，固定本次 Fact 范围。处理中新增消息属于后续范围。提交前已有段过期时返回 409 expired_append_inputs 和 append_operation_ids，整份请求未受理，有效段可使用原追加回执另行封批。
+- POST users/{uid}/blobs/flush?blob_id=…：以同一 Session Blob ID 提交 1–32 个已暂存的追加 Operation，固定本次 Fact 范围。处理中新增消息属于后续范围。提交前已有段过期时返回 409 expired_append_inputs 和 append_operation_ids，整份请求未受理，有效段可使用原追加回执另行封批。可选请求体字符串 `usage_tag`（`^[a-z0-9_-]{1,32}$`，不参与幂等摘要，省略或 `null` 表示无标签）用于透传业务归因（如调用方历史补导传 `"backfill"`），仅随该次 `fact_flush` 及其触发的派生维护记入 `usage_events`，不改变任何抽取、检索或维护行为。
 - GET users/{uid}/blobs/detail/by-id?blob_id=…、sources/detail/by-id?source_id=…：有界来源/批次及当前证据。Blob 查询优先匹配会话公开 ID，无精确匹配时可用回执中的 `blob_id`（UUID）查询没有公开 ID 的批次。
-- POST users/{uid}/flush：稳定 idempotency_key，返回固定集合及 kind=flush 的 Operation。
+- POST users/{uid}/flush：稳定 idempotency_key，返回固定集合及 kind=flush 的 Operation；支持同上可选 `usage_tag`（不参与幂等摘要）。
 - GET users/{uid}/operations/by-key?idempotency_key=…、operations/{id}：查询原回执。Source、Blob 标识与幂等键按原值放入查询参数，`.` 和 `..` 均为有效值。POST operations/{id}/retry 仅恢复 Fact flush 和维护 flush。Fact flush 复用原范围及仍有效的检查点；输入过期后，原回执持续返回 input_required。
   `fact_output_limit` 表示模型输出达到额度而被截断，回执返回 `retryable: true`，后台已停止自动重试，原输入和有效草稿保留至原有效期，可用同一 ID 显式重试，过期后原回执转为 `input_required`、`retryable: false`。
 - GET users/{uid}/maintenance：未封闭 Blob 数量及最近 flush 状态、错误、尝试次数和固定 Blob ID。
@@ -232,7 +232,7 @@ SDK 0.10.0 新增 `queryFacts`、`queryEvents`、`queryProfiles`，分别对应 
 
 `GET /api/project/usage/events?date=2026-11-16&user_id=<uuid>&limit=100` 读取当前项目的逐次用量。可按项目内用户过滤，每页最多 100 条，按数据库保存的 UTC 入账时间（毫秒精度）和明细 ID 升序。按原查询传回 `next_cursor` 续读。首页的 `first_recorded_date` 是项目或所选用户的首个记录日，与该页明细来自同一快照；请求日期无明细时仍返回首日。TypeScript SDK 使用 `listUsageEvents`。
 
-`date` 按明细写入时的 UTC 日过滤，`occurred_at` 用于按发生时间归账。使用明细 ID 去重。明细包括实际 Fact 抽取、派生维护和 embedding 的供应商、模型、服务层级及可用的 Token 数据。暂存、封批登记和回执查询不记模型用量。缺少供应商计量时数值为 `null`。
+`date` 按明细写入时的 UTC 日过滤，`occurred_at` 用于按发生时间归账。使用明细 ID 去重。明细包括实际 Fact 抽取、派生维护和 embedding 的供应商、模型、服务层级、可用的 Token 数据及可选透传字段 `usage_tag`（未携带时省略或为 `null`；维护批次若显式传入则取显式值，否则若本批封闭的 `fact_flush` 中包含带 `usage_tag` 的操作则继承该标签，无需新增数据库列，沿用 `usage_events.usage` JSONB 载荷并向后兼容旧 SDK 与 Inspector）。暂存、封批登记和回执查询不记模型用量。缺少供应商计量时数值为 `null`。
 
 永久遗忘立即生效。删除用户时，逐次用量只清空 `user_id`，保留明细 ID、入账顺序和计费数据。删除后返回的在途模型用量也按项目匿名入账。项目导出包含 `user_id: null` 的记录，按用户过滤时仅返回仍与该用户关联的记录。同步方按明细 ID 去重，对匿名记录及本地已无对应用户的记录继续按成本入账。删除项目时清理该项目的全部明细。
 

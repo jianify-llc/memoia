@@ -234,3 +234,91 @@ test(
     }
   },
 );
+
+test(
+  "usage API preserves usage_tag before and after user deletion and omits it when absent",
+  { skip: !url },
+  async () => {
+    const db = new Database(url!);
+    const project = crypto.randomUUID();
+    const secret = "localonly";
+    const userId = crypto.randomUUID();
+    const headers = { Authorization: `Bearer sk-${project}-${secret}` };
+    const app = createApp((env, signal) => createRuntime(env, signal, db));
+    const date = "2026-12-24";
+    const recordedAt = `${date}T00:00:01.000Z`;
+    const occurredAt = new Date(`${date}T00:00:00.000Z`);
+    const baseUsage = {
+      kind: "fact_extraction" as const,
+      provider: "openai" as const,
+      model: "model-for-test",
+      service_tier: "default",
+      input_tokens: 12,
+      output_tokens: 4,
+    };
+    try {
+      await db.query(
+        "INSERT INTO memoia.projects (project_id, project_secret, status, id) VALUES ($1,$2,'active',gen_random_uuid())",
+        [project, `sk-${project}-${secret}`],
+      );
+      await db.query(
+        "INSERT INTO memoia.users (project_id, id) VALUES ($1,$2)",
+        [project, userId],
+      );
+      const tagged = await writeUsageEvent(
+        db,
+        { projectId: project, userId },
+        occurredAt,
+        { ...baseUsage, usage_tag: "backfill" },
+      );
+      const untagged = await writeUsageEvent(
+        db,
+        { projectId: project, userId },
+        occurredAt,
+        baseUsage,
+      );
+      await db.query(
+        "UPDATE memoia.usage_events SET recorded_at=$1 WHERE project_id=$2",
+        [recordedAt, project],
+      );
+
+      const readPage = async () => {
+        const res = await app.request(
+          `/api/project/usage/events?date=${date}`,
+          { headers },
+          { OPENAI_API_KEY: "fixture" },
+        );
+        assert.equal(res.status, 200, await res.clone().text());
+        return (await res.json()) as UsagePage;
+      };
+
+      const beforeDelete = await readPage();
+      const taggedBefore = beforeDelete.events.find((e) => e.id === tagged.id);
+      const untaggedBefore = beforeDelete.events.find((e) => e.id === untagged.id);
+      assert.ok(taggedBefore);
+      assert.ok(untaggedBefore);
+      assert.equal(taggedBefore.user_id, userId);
+      assert.equal(taggedBefore.usage_tag, "backfill");
+      assert.equal(untaggedBefore.user_id, userId);
+      assert.equal(Object.hasOwn(untaggedBefore, "usage_tag"), false);
+
+      await db.query(
+        "DELETE FROM memoia.users WHERE project_id=$1 AND id=$2",
+        [project, userId],
+      );
+
+      const afterDelete = await readPage();
+      const taggedAfter = afterDelete.events.find((e) => e.id === tagged.id);
+      const untaggedAfter = afterDelete.events.find((e) => e.id === untagged.id);
+      assert.ok(taggedAfter);
+      assert.ok(untaggedAfter);
+      assert.equal(taggedAfter.user_id, null);
+      assert.equal(taggedAfter.usage_tag, "backfill");
+      assert.equal(untaggedAfter.user_id, null);
+      assert.equal(Object.hasOwn(untaggedAfter, "usage_tag"), false);
+    } finally {
+      await db.query("DELETE FROM memoia.projects WHERE project_id=$1", [project]);
+      await db.close();
+    }
+  },
+);

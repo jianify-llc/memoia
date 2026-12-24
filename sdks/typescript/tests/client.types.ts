@@ -24,6 +24,10 @@ const input: BlobImport = {
 };
 client.importBlob(user, input);
 client.flushBlob(user, input.source_id, { idempotency_key: "extract:1", append_operation_ids: [user] });
+client.flushBlob(user, input.source_id, { idempotency_key: "extract:2", append_operation_ids: [user], usage_tag: "backfill" });
+client.flushBlob(user, input.source_id, { idempotency_key: "extract:3", append_operation_ids: [user], usage_tag: null });
+client.flushUser(user, { idempotency_key: "flush:1", usage_tag: "backfill" });
+client.flushUser(user, { idempotency_key: "flush:2", usage_tag: null });
 // @ts-expect-error Fact imports no longer expose reasoning mode.
 client.importBlob(user, { ...input, reasoning_mode: "standard" });
 // @ts-expect-error Pro is not part of the import contract.

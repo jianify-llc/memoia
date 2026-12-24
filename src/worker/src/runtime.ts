@@ -2,6 +2,7 @@
 import { Database, type Sql } from "./db.js";
 import { SourceError } from "./errors.js";
 import { readServiceConfig } from "./config.js";
+import { normalizeUsageTag } from "./usage.js";
 
 export type Wakeup =
   | { kind: "user"; user_id: string; project_id: string }
@@ -55,6 +56,7 @@ export interface Runtime {
   signal?: AbortSignal;
   tracing?: Tracing;
   operationId?: string;
+  usageTag?: string;
   retrievalUsageWrites?: Promise<void>[];
   /** Optional handler invoked by POST /webhooks/openai after raw-body signature verification. */
   backgroundWebhook?: (params: {
@@ -104,6 +106,10 @@ export function createRuntime(
 }
 export async function closeRuntime(runtime: Runtime): Promise<void> {
   if (runtime.ownsDatabase !== false) await runtime.db.close();
+}
+export function withUsageTag(runtime: Runtime, usageTag: unknown): Runtime {
+  const normalized = normalizeUsageTag(usageTag);
+  return normalized ? { ...runtime, usageTag: normalized } : runtime;
 }
 export function assertRunning(runtime: Runtime, reserveMs = 0): void {
   if (runtime.signal?.aborted || Date.now() + reserveMs >= runtime.deadline)

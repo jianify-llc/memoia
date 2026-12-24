@@ -119,6 +119,31 @@ describe("staging and Fact flush", () => {
     await assert.rejects(malformed.flushBlob(user, sourceId, batch), error =>
       error instanceof MemoiaError && error.expiredAppendOperationIds === undefined);
   });
+  it("accepts optional usage_tag on flushBlob and flushUser and rejects invalid format before transport", async () => {
+    const calls = [];
+    const api = client(async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      return json(String(url).includes("/blobs/flush") ? flush : { ...complete, kind: "flush", status: "processing", blob_id: null, source_id: null, result: null, flush: { operation_id: complete.operation_id, status: "pending", blob_ids: [], attempts: 0, available_at: null, error: null, retryable: false } });
+    });
+    const taggedBatch = { idempotency_key: "extract:tag", append_operation_ids: [staged.operation_id], usage_tag: "backfill" };
+    await api.flushBlob(user, sourceId, taggedBatch);
+    await api.flushBlob(user, sourceId, { ...taggedBatch, usage_tag: null });
+    await api.flushUser(user, { idempotency_key: "maint:tag", usage_tag: "hist_import-1" });
+    await api.flushUser(user, { idempotency_key: "maint:null", usage_tag: null });
+    assert.deepEqual(calls.map((c) => c.body.usage_tag), ["backfill", null, "hist_import-1", null]);
+
+    const noFetch = client(() => { throw new Error("must not fetch"); });
+    for (const badTag of ["", "UPPER", "has space", "a".repeat(33)]) {
+      assert.throws(
+        () => noFetch.flushBlob(user, sourceId, { ...taggedBatch, usage_tag: badTag }),
+        (error) => error.code === "INVALID_INPUT",
+      );
+      assert.throws(
+        () => noFetch.flushUser(user, { idempotency_key: "maint:bad", usage_tag: badTag }),
+        (error) => error.code === "INVALID_INPUT",
+      );
+    }
+  });
   it("rejects raw image attachments before transport", () => {
     const api = client(() => { throw new Error("must not fetch"); });
     assert.throws(() => api.importBlob(user, { ...input, messages: [{ ...input.messages[0], images: [] }] }),
@@ -920,6 +945,14 @@ describe("usage completeness", () => {
       next_cursor: `2026-12-01T00:00:01.000Z/${anonymous.id}`,
     };
     assert.deepEqual(await client(async () => json(page)).listUsageEvents({ date: "2026-12-01" }), page);
+    const tagged = { ...page, events: [{ ...anonymous, usage_tag: "backfill" }] };
+    assert.deepEqual(await client(async () => json(tagged)).listUsageEvents({ date: "2026-12-01" }), tagged);
+    const nullTagged = { ...page, events: [{ ...anonymous, usage_tag: null }] };
+    assert.deepEqual(await client(async () => json(nullTagged)).listUsageEvents({ date: "2026-12-01" }), nullTagged);
+    await assert.rejects(
+      client(async () => json({ ...page, events: [{ ...anonymous, usage_tag: "INVALID TAG" }] })).listUsageEvents({ date: "2026-12-01" }),
+      (error) => error.code === "INVALID_RESPONSE",
+    );
     const missingUser = { ...anonymous, user_id: undefined };
     await assert.rejects(
       client(async () => json({ ...page, events: [missingUser] })).listUsageEvents({ date: "2026-12-01" }),

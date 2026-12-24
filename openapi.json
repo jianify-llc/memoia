@@ -3983,6 +3983,14 @@
             "minLength": 1,
             "pattern": "^[^/]+$",
             "title": "Idempotency Key"
+          },
+          "usage_tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9_-]{1,32}$",
+            "description": "Optional attribution tag recorded on usage events emitted by this maintenance flush. Excluded from idempotency digest."
           }
         },
         "additionalProperties": false,
@@ -6587,6 +6595,14 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          "usage_tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9_-]{1,32}$",
+            "description": "Optional attribution tag recorded on usage events emitted by this Fact flush and its triggered maintenance. Excluded from idempotency digest."
           }
         },
         "required": [
@@ -6700,6 +6716,14 @@
           "usage_valid": {
             "type": "boolean",
             "description": "False when the provider returned inconsistent or invalid token details."
+          },
+          "usage_tag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9_-]{1,32}$",
+            "description": "Optional attribution tag copied from the triggering flush operation."
           }
         }
       },

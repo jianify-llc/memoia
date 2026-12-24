@@ -61,7 +61,7 @@ import {
 } from "./openai-background.js";
 import { isRetryableDatabaseError, LeaseLostError } from "./db.js";
 import { SourceError } from "./errors.js";
-import type { Runtime } from "./runtime.js";
+import { withUsageTag, type Runtime } from "./runtime.js";
 import { emitStructuredLog } from "./telemetry.js";
 import {
   evidenceTime,
@@ -915,13 +915,14 @@ async function submitMaintenanceTurnForOwner(params: {
 }
 
 async function executePreparedOwner(
-  runtime: Runtime,
+  baseRuntime: Runtime,
   port: BackgroundTaskPort,
   client: OpenAI,
   task: BackgroundTaskSnapshot,
   owner: BackgroundOwner,
   turn: BackgroundTurnState,
 ) {
+  const runtime = withUsageTag(baseRuntime, task.bizParams?.usage_tag);
   if (task.type === "fact_flush") {
     const loaded = await loadFactFlushState(runtime.db, task.id);
     if (loaded?.appends.some((a) => a.expired)) {
@@ -1044,7 +1045,7 @@ async function executePreparedOwner(
 }
 
 async function handleTerminal(
-  runtime: Runtime,
+  baseRuntime: Runtime,
   port: BackgroundTaskPort,
   client: OpenAI,
   ctx: {
@@ -1055,6 +1056,7 @@ async function handleTerminal(
   },
 ) {
   const { task, owner, turn, response } = ctx;
+  const runtime = withUsageTag(baseRuntime, task.bizParams?.usage_tag);
   const scope = { userId: task.userId, projectId: task.projectId };
 
   if (task.type === "fact_flush") {
@@ -1461,7 +1463,7 @@ async function handleTerminal(
 }
 
 async function handleMissing(
-  runtime: Runtime,
+  baseRuntime: Runtime,
   port: BackgroundTaskPort,
   client: OpenAI,
   ctx: {
@@ -1471,6 +1473,7 @@ async function handleMissing(
   },
 ): Promise<"already_completed" | "retry_turn" | "input_expired" | "manual_review"> {
   const { task, owner, turn } = ctx;
+  const runtime = withUsageTag(baseRuntime, task.bizParams?.usage_tag);
   if (task.type === "fact_flush") {
     const loaded = await loadFactFlushState(runtime.db, task.id, turn.appendId);
     const append = loaded?.appends.find((a) => a.id === turn.appendId);
@@ -1671,12 +1674,13 @@ export async function startBackgroundTask(runtime: Runtime, taskId: string): Pro
 
   const started = await port.claimStart(taskId, DEFAULT_START_LEASE_MS, initialTurn);
   if (!started) return;
-  const client = provider(runtime);
+  const taskRuntime = withUsageTag(runtime, started.task.bizParams?.usage_tag);
+  const client = provider(taskRuntime);
   try {
     if (resumeReviewedFact?.reviewed) {
-      const config = await getConfig(runtime, task.projectId);
+      const config = await getConfig(taskRuntime, task.projectId);
       await prepareAndCommitFactAppend({
-        runtime,
+        runtime: taskRuntime,
         port,
         client,
         task: started.task,
@@ -1690,7 +1694,7 @@ export async function startBackgroundTask(runtime: Runtime, taskId: string): Pro
       });
       return;
     }
-    await executePreparedOwner(runtime, port, client, started.task, started.owner, initialTurn);
+    await executePreparedOwner(taskRuntime, port, client, started.task, started.owner, initialTurn);
   } catch (error) {
     if (error instanceof TaskYield || error instanceof TaskLeaseLost) return;
     const latest = await port.readTask(taskId).catch(() => null);
@@ -1941,7 +1945,7 @@ export async function reconcileBackgroundTasks(runtime: Runtime, limit = 50): Pr
         };
         if (pending.correlationId && pending.kind && pending.usage != null) {
           await recordUsageOnce(
-            { ...runtime, operationId: task.id },
+            withUsageTag({ ...runtime, operationId: task.id }, task.bizParams?.usage_tag),
             liveTenant.projectId,
             `openai_sync_error:${pending.correlationId}`,
             pending.usage,

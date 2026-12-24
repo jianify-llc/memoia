@@ -23,7 +23,7 @@ import {
   JINA_EMBEDDING_MODEL,
   readServiceConfig,
 } from "./config.js";
-import { usageEventIdForCall, writeUsageEvent } from "./usage.js";
+import { normalizeUsageTag, usageEventIdForCall, writeUsageEvent } from "./usage.js";
 import type { components } from "../../../sdks/typescript/src/generated/openapi";
 
 const quotaErrors = new Set([
@@ -597,6 +597,7 @@ export async function recordUsage(
     requested_reasoning_effort?: string | null;
     userId?: string;
     requestedModel?: string;
+    usageTag?: string | null;
   },
   diagnostics?: ResponsesDiagnostics,
 ): Promise<void> {
@@ -640,6 +641,7 @@ export async function recordUsage(
     }, validationError ? "error" : "info"));
   }
   const userId = providerMetadata?.userId;
+  const usageTag = normalizeUsageTag(providerMetadata?.usageTag ?? runtime.usageTag);
   if (userId && (kind === "fact_extraction" || kind === "agent_loop")) {
     try {
       await writeUsageEvent(runtime.db, { projectId, userId }, occurredAt, {
@@ -649,6 +651,7 @@ export async function recordUsage(
           providerMetadata.model ?? providerMetadata.requestedModel ?? null,
         service_tier: providerMetadata.service_tier ?? null,
         usage_valid: !invalidTokens && !invalidCache && consistentCacheUsage(safeUsageValue(input), details),
+        ...(usageTag ? { usage_tag: usageTag } : {}),
         input_tokens: complete ? Number(input) : null,
         output_tokens: complete ? Number(output) : null,
         ...details,
@@ -717,6 +720,7 @@ export async function recordUsageOnce(
     service_tier?: string | null;
     userId: string;
     requestedModel?: string;
+    usageTag?: string | null;
   },
 ): Promise<{ recorded: boolean; eventId: string; externalDebit: ExternalDebitOutcome }> {
   const occurredAt = new Date();
@@ -739,12 +743,14 @@ export async function recordUsageOnce(
   const details = summarizeCacheUsage(usage);
   const tooLong = !malformed && kind === "agent_loop" && output != null && Number(output) > 32768;
   const eventId = await usageEventIdForCall(dedupKey);
+  const usageTag = normalizeUsageTag(providerMetadata.usageTag ?? runtime.usageTag);
   const meterPayload = {
     kind,
     provider: "openai" as const,
     model: providerMetadata.model ?? providerMetadata.requestedModel ?? null,
     service_tier: providerMetadata.service_tier ?? null,
     usage_valid: !invalidTokens && !invalidCache && consistentCacheUsage(safeUsageValue(input), details),
+    ...(usageTag ? { usage_tag: usageTag } : {}),
     input_tokens: complete ? Number(input) : null,
     output_tokens: complete ? Number(output) : null,
     ...details,
@@ -1383,12 +1389,14 @@ async function recordEmbeddingUsage(
   input: unknown,
 ): Promise<void> {
   if (!scope) return;
+  const usageTag = normalizeUsageTag(runtime.usageTag);
   try {
     await writeUsageEvent(runtime.db, scope, new Date(), {
       kind: "embedding",
       provider,
       model,
       service_tier: null,
+      ...(usageTag ? { usage_tag: usageTag } : {}),
       input_tokens: safeUsageValue(input),
       output_tokens: 0,
     });

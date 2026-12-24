@@ -3,6 +3,7 @@ import {
   isDatabaseTransportError,
   type UserScope,
 } from "./db.js";
+import { SourceError } from "./errors.js";
 import type { Runtime } from "./runtime.js";
 
 export type ExternalDebitRecord = {
@@ -14,12 +15,29 @@ export type ExternalDebitRecord = {
   updated_at: string;
 };
 
+export const USAGE_TAG_PATTERN = /^[a-z0-9_-]{1,32}$/;
+
+export function normalizeUsageTag(value: unknown): string | undefined {
+  return typeof value === "string" && USAGE_TAG_PATTERN.test(value)
+    ? value
+    : undefined;
+}
+
+export function parseUsageTag(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" || !USAGE_TAG_PATTERN.test(value)) {
+    throw new SourceError("invalid_input", "Invalid usage_tag", 422);
+  }
+  return value;
+}
+
 type MeteredUsage = {
   kind: "fact_extraction" | "agent_loop" | "embedding";
   provider: "openai" | "jina" | "ollama";
   model: string | null;
   service_tier: string | null;
   usage_valid?: boolean;
+  usage_tag?: string;
   input_tokens: number | null;
   output_tokens: number | null;
   cached_tokens?: number | null;

@@ -1024,6 +1024,8 @@ export interface components {
         FlushInput: {
             /** Idempotency Key */
             idempotency_key: string;
+            /** @description Optional attribution tag recorded on usage events emitted by this maintenance flush. Excluded from idempotency digest. */
+            usage_tag?: string | null;
         };
         /** FlushProgress */
         FlushProgress: {
@@ -1890,6 +1892,8 @@ export interface components {
         FactFlushInput: {
             idempotency_key: string;
             append_operation_ids: string[];
+            /** @description Optional attribution tag recorded on usage events emitted by this Fact flush and its triggered maintenance. Excluded from idempotency digest. */
+            usage_tag?: string | null;
         };
         UsageEvent: {
             /** Format: uuid */
@@ -1915,6 +1919,8 @@ export interface components {
             cache_write_12h_tokens?: number | null;
             /** @description False when the provider returned inconsistent or invalid token details. */
             usage_valid?: boolean;
+            /** @description Optional attribution tag copied from the triggering flush operation. */
+            usage_tag?: string | null;
         };
         UsageEvents: {
             project_id: string;

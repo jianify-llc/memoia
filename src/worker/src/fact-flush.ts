@@ -15,15 +15,16 @@ import { commitFactFlush, getOperation, prepareFactAppend, publicOperation } fro
 import { dispatch } from "./maintenance.js";
 import { claimTask, factFlushRetryPolicy, inputWithdrawn, maintenanceTasks, projectFlush, projectOperation, taskHeartbeat } from "./maintenance-task.js";
 import { getConfig } from "./models.js";
-import type { Runtime, Wakeup } from "./runtime.js";
+import { withUsageTag, type Runtime, type Wakeup } from "./runtime.js";
 import { emitStructuredLog } from "./telemetry.js";
 import { recoverFactTrace, taskTraces, withTraceSavepoint } from "./trace-store.js";
 import { newTrace, withAppTrace } from "./app-trace.js";
 import { diagnose } from "./telemetry.js";
+import { parseUsageTag } from "./usage.js";
 
 const MAX_FLUSH_APPENDS = 32;
 
-type FlushInput = { idempotency_key: string; append_operation_ids: string[] };
+type FlushInput = { idempotency_key: string; append_operation_ids: string[]; usage_tag?: string | null };
 
 function rejectWithdrawn(rows: { error_code?: string }[]) {
   if (rows.some((row) => row.error_code === inputWithdrawn.code))
@@ -46,6 +47,7 @@ export async function flushBlob(
       `Provide 1 to ${MAX_FLUSH_APPENDS} distinct append operation IDs`,
       422,
     );
+  const usageTag = parseUsageTag(input.usage_tag);
   const hash = await pythonHash({
     blob_id: blobId,
     append_operation_ids: appendIds,
@@ -104,6 +106,7 @@ export async function flushBlob(
           hash,
           JSON.stringify({
             append_operation_ids: appendIds,
+            ...(usageTag ? { usage_tag: usageTag } : {}),
           }),
           blob.source_id,
           blob.internal_id,
@@ -147,7 +150,11 @@ export async function flushBlob(
       executionMode: runtime.env.OPENAI_WEBHOOK_SECRET?.trim() ? "background" : "queue",
       type: "fact_flush",
       userId: scope.userId,
-      bizParams: { project_id: scope.projectId, blob_id: blob.internal_id },
+      bizParams: {
+        project_id: scope.projectId,
+        blob_id: blob.internal_id,
+        ...(usageTag ? { usage_tag: usageTag } : {}),
+      },
     });
     if (!task)
       throw new SourceError("fact_flush_in_progress", "The Blob already has an active Fact flush", 409, true);
@@ -322,7 +329,7 @@ export async function consumeFactFlush(
       ...taskHeartbeat(db, id, owner),
       execute: async (budget) => {
         try {
-          const slice = { ...runtime, deadline: Infinity };
+          const slice = withUsageTag({ ...runtime, deadline: Infinity }, claimed.bizParams?.usage_tag);
           // Each slice shares one project configuration across its appends and model calls.
           let configRead: ReturnType<typeof getConfig> | undefined;
           const readConfig = () =>

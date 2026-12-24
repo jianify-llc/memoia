@@ -16,9 +16,11 @@ import { recoverMaintenanceTrace, taskTraces, withTraceSavepoint } from "./trace
 import { newTrace, withAppTrace } from "./app-trace.js";
 import {
   assertRunning,
+  withUsageTag,
   type Runtime,
   type Wakeup,
 } from "./runtime.js";
+import { normalizeUsageTag, parseUsageTag } from "./usage.js";
 import {
   embeddings,
   eventIndexText,
@@ -555,7 +557,9 @@ async function seal(
   runtime: Runtime,
   scope: UserScope,
   key?: string,
+  usageTagInput?: string | null,
 ): Promise<QueryResultRow | null> {
+  const explicitTag = parseUsageTag(usageTagInput);
   return runtime.db.transaction(async (tx) => {
     if (key !== undefined) {
       const old = await tx.query(
@@ -570,13 +574,14 @@ async function seal(
     }
     const rows = (
       await tx.query(
-        `SELECT b.id,b.external_id,b.xmin::text AS row_version,o.maintenance_effort,prior.efforts,
+        `SELECT b.id,b.external_id,b.xmin::text AS row_version,o.maintenance_effort,prior.efforts,prior.usage_tags,
           page.fact_changes IS NOT NULL AS paged,
           COALESCE(page.fact_changes,b.fact_changes) AS fact_changes
         FROM memoia.memory_blobs b
         LEFT JOIN LATERAL (
           SELECT COALESCE(jsonb_agg(p.change ORDER BY p.position),'[]'::jsonb) AS fact_changes,
-            array_agg(p.change->>'version') FILTER (WHERE NOT (p.change ? 'maintenance_reasoning_effort')) AS versions
+            array_agg(p.change->>'version') FILTER (WHERE NOT (p.change ? 'maintenance_reasoning_effort')) AS versions,
+            array_agg(p.change->>'version') FILTER (WHERE p.change ? 'version') AS all_versions
           FROM (SELECT change,position FROM jsonb_array_elements(b.fact_changes)
                 WITH ORDINALITY list(change,position) LIMIT 100) p
         ) page ON (b.external_id IS NOT NULL OR b.kind='retract')
@@ -588,11 +593,18 @@ async function seal(
           ORDER BY o.created_at DESC,o.id DESC LIMIT 1
         ) o ON true
         LEFT JOIN LATERAL (
-          SELECT jsonb_object_agg(t.result->>'memory_version', f.request->>'maintenance_reasoning_effort') AS efforts
+          SELECT jsonb_object_agg(t.result->>'memory_version', f.request->>'maintenance_reasoning_effort')
+                   FILTER (WHERE f.request->>'maintenance_reasoning_effort' IS NOT NULL
+                             AND page.versions IS NOT NULL
+                             AND t.result->>'memory_version'=ANY(page.versions)) AS efforts,
+                 jsonb_object_agg(t.result->>'memory_version', f.request->>'usage_tag')
+                   FILTER (WHERE f.request->>'usage_tag' IS NOT NULL
+                             AND t.result->>'memory_version'=ANY(page.all_versions)) AS usage_tags
           FROM memoia.memory_operations f JOIN memoia.queue_tasks t ON t.id=f.id
-          WHERE page.versions IS NOT NULL AND f.blob_id=b.id AND f.user_id=b.user_id AND f.project_id=b.project_id
-            AND f.kind='fact_flush' AND f.request->>'maintenance_reasoning_effort' IS NOT NULL
-            AND t.status='succeeded' AND t.result->>'memory_version'=ANY(page.versions)
+          WHERE page.all_versions IS NOT NULL AND f.blob_id=b.id AND f.user_id=b.user_id AND f.project_id=b.project_id
+            AND f.kind='fact_flush'
+            AND (f.request->>'maintenance_reasoning_effort' IS NOT NULL OR f.request->>'usage_tag' IS NOT NULL)
+            AND t.status='succeeded' AND t.result->>'memory_version'=ANY(page.all_versions)
         ) prior ON true
         WHERE b.user_id=$1 AND b.project_id=$2 AND b.fact_completed_at IS NOT NULL AND b.flush_operation_id IS NULL
         ORDER BY b.fact_completed_at,b.id LIMIT 100`,
@@ -624,6 +636,8 @@ async function seal(
     let size = 0;
     let effort: ReasoningEffort | undefined;
     let effortVersion = -1;
+    let inheritedTag: string | undefined;
+    let inheritedTagVersion = -1;
     const changesForTask = (items: Change[]) =>
       items.map(({ maintenance_reasoning_effort: _, ...change }) => change);
     for (const row of rows) {
@@ -659,11 +673,17 @@ async function seal(
           effort = override;
           effortVersion = version;
         }
+        const candidateTag = normalizeUsageTag(row.usage_tags?.[String(change.version ?? "")]);
+        if (candidateTag !== undefined && version >= inheritedTagVersion) {
+          inheritedTag = candidateTag;
+          inheritedTagVersion = version;
+        }
       }
       chosen.push({ ...row, fact_changes: changesForTask(changes) });
       size += cost(changes);
       if (size > 262144) break;
     }
+    const usageTag = explicitTag ?? inheritedTag;
     const id = crypto.randomUUID();
     const blobIds = chosen.map((b) => b.id);
     const empty = !blobIds.length;
@@ -693,6 +713,7 @@ async function seal(
             blob_ids: blobIds,
             public_blob_ids: chosen.map((b) => b.external_id ?? b.id),
             legacy_changes: chosen.filter((b) => b.paged).flatMap((b) => b.fact_changes),
+            ...(usageTag ? { usage_tag: usageTag } : {}),
           }),
           "processing",
           empty
@@ -711,7 +732,11 @@ async function seal(
       executionMode: runtime.env.OPENAI_WEBHOOK_SECRET?.trim() ? "background" : "queue",
       type: "maintenance_flush",
       userId: scope.userId,
-      bizParams: { project_id: scope.projectId, ...(effort === undefined ? {} : { reasoning_effort: effort }) },
+      bizParams: {
+        project_id: scope.projectId,
+        ...(effort === undefined ? {} : { reasoning_effort: effort }),
+        ...(usageTag ? { usage_tag: usageTag } : {}),
+      },
     });
     if (!task) throw new Error("Could not create flush task");
     if (empty) {
@@ -782,8 +807,13 @@ async function seal(
     return fail("flush_conflict", "Pending Blob changes changed before sealing", true);
   });
 }
-export async function flush(runtime: Runtime, scope: UserScope, key: string) {
-  const row = await seal(runtime, scope, key);
+export async function flush(
+  runtime: Runtime,
+  scope: UserScope,
+  key: string,
+  usageTag?: string | null,
+) {
+  const row = await seal(runtime, scope, key, usageTag);
   if (!row) throw new Error("Explicit flush has no receipt");
   if (row.status === "processing") {
     if (row.execution_mode === "background") {
@@ -1096,12 +1126,12 @@ export async function consume(runtime: Runtime, message: Wakeup) {
         ...taskHeartbeat(runtime.db, c.id, c.owner),
         execute: async (budget) => {
           try {
-            const sliceRuntime: Runtime = {
+            const sliceRuntime: Runtime = withUsageTag({
               ...runtime,
               operationId: c.id,
               deadline: Infinity,
               startModelRequest: startLeasedRequest(c.id, c.owner, (tx) => context.checkModelInput(tx)),
-            };
+            }, claimed.bizParams?.usage_tag);
             // A withdrawal can trim either representation before this lease is won.
             const batches = await sliceRuntime.db.query(
               `SELECT fact_changes,fact_completed_at,id FROM memoia.memory_blobs
