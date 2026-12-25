@@ -71,20 +71,18 @@ export async function release(options: {args?: string[], configPath?: string, ap
   if (selected?.name !== expected) throw new Error('Missing or incorrect environment Worker identity');
   const observability = action === 'deploy' ? expectedObservability(config, selected, stage) : undefined;
   const checkTestRouting = action === 'deploy' && stage === 'test';
-  const relay = selected.vpc_services?.[0];
   const selfService = selected.services?.[0];
   if (checkTestRouting && (
     selected.placement?.region !== 'aws:ap-northeast-1' ||
-    selected.vars?.OPENAI_TRANSPORT !== 'vpc' ||
-    selected.vpc_services?.length !== 1 ||
-    relay?.binding !== 'OPENAI_RELAY' ||
-    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(relay.service_id ?? '') ||
+    Object.hasOwn(selected, 'vpc_services') ||
+    Object.hasOwn(selected.vars ?? {}, 'OPENAI_RELAY') ||
+    Object.hasOwn(selected.vars ?? {}, 'OPENAI_TRANSPORT') ||
     !Array.isArray(selected.services) ||
     selected.services.length !== 1 ||
     selfService?.binding !== 'SELF' ||
     selfService?.service !== expected ||
     selfService?.entrypoint !== undefined
-  )) throw new Error('Memoia Test requires Tokyo placement, the existing OpenAI VPC binding, and the SELF service binding');
+  )) throw new Error('Memoia Test requires Tokyo placement, the SELF service binding, and direct OpenAI transport without vpc_services, OPENAI_RELAY, or OPENAI_TRANSPORT');
   if (config.workers_dev !== false || config.preview_urls !== false || selected.workers_dev === true || selected.preview_urls === true) throw new Error('Public workers.dev and preview URLs must be disabled');
   let bundleEntry: string | undefined;
   if (action === 'deploy' && stage === 'online') {
@@ -152,8 +150,10 @@ export async function release(options: {args?: string[], configPath?: string, ap
     requireBinding('MAINTENANCE_QUEUE','queue','queue_name',selected.queues.producers[0].queue);
     for (const name of versionSecretNames) requireBinding(name,'secret_text');
     if (checkTestRouting) {
-      requireBinding('OPENAI_RELAY','vpc_service','service_id',relay.service_id);
-      requireBinding('OPENAI_TRANSPORT','plain_text','text','vpc');
+      const forbiddenRelayBindings = bindings.filter((item:any) =>
+        item.name === 'OPENAI_RELAY' || item.type === 'vpc_service' || item.name === 'OPENAI_TRANSPORT'
+      );
+      if (forbiddenRelayBindings.length > 0) throw new Error(`Uploaded version must not contain removed relay bindings: ${forbiddenRelayBindings.map((item:any) => item.name ?? item.type).join(', ')}`);
       requireBinding('INTERNAL_DISPATCH_SECRET','secret_text');
       const selfMatches = bindings.filter((item:any) => item.name === 'SELF');
       if (

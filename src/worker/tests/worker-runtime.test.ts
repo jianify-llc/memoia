@@ -95,181 +95,176 @@ test(
               OPENAI_BASE_URL: "https://api.openai.com/v1",
               EMBEDDING_API_KEY: "embedding-fixture",
               EMBEDDING_BASE_URL: "https://API.OPENAI.COM/v1",
-              OPENAI_TRANSPORT: "vpc",
               ACCESS_TOKEN: "local-root",
               INTERNAL_DISPATCH_SECRET: "runtime-internal-dispatch-secret",
             },
             serviceBindings: {
               SELF: "memoia",
-              OPENAI_RELAY: async (request: Request) => {
-                if (request.method === "GET") {
-                  const match = /^http:\/\/openai-relay\.internal\/v1\/responses\/([^/]+)$/.exec(request.url);
-                  if (match && storedResponses.has(match[1]!)) {
-                    return Response.json(storedResponses.get(match[1]!));
-                  }
-                  return Response.json({ error: { message: "Not found" } }, { status: 404 });
-                }
-                assert.equal(request.method, "POST");
-                if (
-                  request.url === "http://openai-relay.internal/v1/embeddings"
-                ) {
-                  embeddingCalls++;
-                  const payload = (await request.json()) as {
-                    model: string;
-                    dimensions: number;
-                    input: string[];
-                  };
-                  if (
-                    transientEmbeddingFailure &&
-                    payload.input.some((item) =>
-                      item.includes("morning coffee"),
-                    )
-                  ) {
-                    transientEmbeddingFailure = false;
-                    return Response.json(
-                      { error: { message: "Unavailable" } },
-                      { status: 503, headers: { "x-should-retry": "false" } },
-                    );
-                  }
-                  assert.equal(
-                    request.headers.get("authorization"),
-                    "Bearer embedding-fixture",
-                  );
-                  assert.equal(payload.model, "text-embedding-3-large");
-                  assert.equal(payload.dimensions, 1536);
-                  return Response.json({
-                    data: [{ index: 0, embedding: Array(1536).fill(0.01) }],
-                  });
-                }
-                relayCalls++;
-                assert.equal(
-                  request.url,
-                  "http://openai-relay.internal/v1/responses",
+            },
+            outboundService: async (request: Request) => {
+              const url = new URL(request.url);
+              if (url.origin !== "https://api.openai.com") {
+                externalCalls++;
+                return Response.json(
+                  { error: "Unexpected provider call" },
+                  { status: 500 },
                 );
+              }
+              if (request.method === "GET") {
+                const match = /^\/v1\/responses\/([^/]+)$/.exec(url.pathname);
+                if (match && storedResponses.has(match[1]!)) {
+                  return Response.json(storedResponses.get(match[1]!));
+                }
+                return Response.json({ error: { message: "Not found" } }, { status: 404 });
+              }
+              assert.equal(request.method, "POST");
+              if (url.pathname === "/v1/embeddings") {
+                embeddingCalls++;
+                const payload = (await request.json()) as {
+                  model: string;
+                  dimensions: number;
+                  input: string[];
+                };
+                if (
+                  transientEmbeddingFailure &&
+                  payload.input.some((item) =>
+                    item.includes("morning coffee"),
+                  )
+                ) {
+                  transientEmbeddingFailure = false;
+                  return Response.json(
+                    { error: { message: "Unavailable" } },
+                    { status: 503, headers: { "x-should-retry": "false" } },
+                  );
+                }
                 assert.equal(
                   request.headers.get("authorization"),
-                  "Bearer unused",
+                  "Bearer embedding-fixture",
                 );
-                const payload = (await request.json()) as {
-                  store: boolean;
-                  background: boolean;
-                  service_tier: string;
-                  metadata?: Record<string, unknown>;
-                  tools: { name: string }[];
-                  input: {
-                    type?: string;
-                    content?: string | {
-                      text: string;
-                      prompt_cache_breakpoint?: { ttl: string };
-                    }[];
-                  }[];
-                  instructions: string;
-                  previous_response_id?: string;
-                  prompt_cache_options?: { mode: string; ttl: string };
-                };
-                assert.equal(payload.store, true);
-                assert.equal(payload.background, true);
-                assert.equal(
-                  payload.service_tier,
-                  relayCalls === 3 ? "default" : "flex",
-                );
-                assert.equal(payload.instructions, expectedFactInstructions);
-                assert.deepEqual(payload.prompt_cache_options, {
-                  mode: "implicit",
-                  ttl: "30m",
+                assert.equal(payload.model, "text-embedding-3-large");
+                assert.equal(payload.dimensions, 1536);
+                return Response.json({
+                  data: [{ index: 0, embedding: Array(1536).fill(0.01) }],
                 });
-                const firstContent = payload.input[0]?.content;
-                assert.equal(Array.isArray(firstContent) ? firstContent[0]?.text : undefined, "---");
-                assert.equal(
-                  Array.isArray(firstContent) ? firstContent[0]?.prompt_cache_breakpoint?.ttl : undefined,
-                  "12h",
-                );
-                assert.equal(payload.previous_response_id, undefined);
-                assert.ok(
-                  payload.tools.some(({ name }) => name === "finish_facts"),
-                );
-                const candidate = {
-                  messages: [
-                    {
-                      message_id: "m1",
-                      facts: [
-                        {
-                          content: "The user likes tea.",
-                          subject: "the user",
-                          reporter: "the user",
-                          certainty: "asserted",
-                          fact_time: null,
-                          any_of: [{ all_of: ["m1"] }],
-                        },
-                      ],
-                    },
-                  ],
-                };
-                const first = relayCalls === 1;
-                if (relayCalls === 2 || relayCalls === 3)
-                  assert.ok(
-                    JSON.stringify(payload.input).includes("tool_results"),
-                  );
-                if (
-                  JSON.stringify(payload.input).includes(
-                    "Rejected memoia test input",
-                  )
-                )
-                  return Response.json(
-                    {
-                      error: {
-                        message: "Rejected input",
-                        code: "context_length_exceeded",
-                      },
-                    },
-                    { status: 400 },
-                  );
-                if (relayCalls > 3) {
-                  const morning = JSON.stringify(payload.input).includes(
-                    "morning coffee",
-                  );
-                  const id = morning ? "retry-m3" : "retry-m4";
-                  candidate.messages[0]!.message_id = id;
-                  candidate.messages[0]!.facts[0]!.content = morning
-                    ? "The user likes morning coffee."
-                    : "The user likes tea.";
-                  candidate.messages[0]!.facts[0]!.any_of[0]!.all_of = [id];
-                }
-                if (relayCalls === 2)
-                  return Response.json(
-                    { error: { message: "Flex unavailable" } },
-                    { status: 429, headers: { "retry-after": "900" } },
-                  );
-                const body = {
-                  id: `resp_fact_${relayCalls}`,
-                  status: "completed",
-                  model: "fake-model",
-                  ...(payload.metadata ? { metadata: payload.metadata } : {}),
-                  output: [
-                    {
-                      id: `fc_fact_${relayCalls}`,
-                      call_id: `call_fact_${relayCalls}`,
-                      type: "function_call",
-                      status: "completed",
-                      name: first ? "stage_facts" : "finish_facts",
-                      arguments: JSON.stringify(
-                        first
-                          ? candidate
-                          : { candidate: relayCalls === 3 ? null : candidate },
-                      ),
-                    },
-                  ],
-                };
-                storedResponses.set(body.id, body);
-                return Response.json(body);
-              },
-            },
-            outboundService: () => {
-              externalCalls++;
-              return Response.json(
-                { error: "Unexpected provider call" },
-                { status: 500 },
+              }
+              relayCalls++;
+              assert.equal(url.pathname, "/v1/responses");
+              assert.equal(
+                request.headers.get("authorization"),
+                "Bearer unused",
               );
+              const payload = (await request.json()) as {
+                store: boolean;
+                background: boolean;
+                service_tier: string;
+                metadata?: Record<string, unknown>;
+                tools: { name: string }[];
+                input: {
+                  type?: string;
+                  content?: string | {
+                    text: string;
+                    prompt_cache_breakpoint?: { ttl: string };
+                  }[];
+                }[];
+                instructions: string;
+                previous_response_id?: string;
+                prompt_cache_options?: { mode: string; ttl: string };
+              };
+              assert.equal(payload.store, true);
+              assert.equal(payload.background, true);
+              assert.equal(
+                payload.service_tier,
+                relayCalls === 3 ? "default" : "flex",
+              );
+              assert.equal(payload.instructions, expectedFactInstructions);
+              assert.deepEqual(payload.prompt_cache_options, {
+                mode: "implicit",
+                ttl: "30m",
+              });
+              const firstContent = payload.input[0]?.content;
+              assert.equal(Array.isArray(firstContent) ? firstContent[0]?.text : undefined, "---");
+              assert.equal(
+                Array.isArray(firstContent) ? firstContent[0]?.prompt_cache_breakpoint?.ttl : undefined,
+                "12h",
+              );
+              assert.equal(payload.previous_response_id, undefined);
+              assert.ok(
+                payload.tools.some(({ name }) => name === "finish_facts"),
+              );
+              const candidate = {
+                messages: [
+                  {
+                    message_id: "m1",
+                    facts: [
+                      {
+                        content: "The user likes tea.",
+                        subject: "the user",
+                        reporter: "the user",
+                        certainty: "asserted",
+                        fact_time: null,
+                        any_of: [{ all_of: ["m1"] }],
+                      },
+                    ],
+                  },
+                ],
+              };
+              const first = relayCalls === 1;
+              if (relayCalls === 2 || relayCalls === 3)
+                assert.ok(
+                  JSON.stringify(payload.input).includes("tool_results"),
+                );
+              if (
+                JSON.stringify(payload.input).includes(
+                  "Rejected memoia test input",
+                )
+              )
+                return Response.json(
+                  {
+                    error: {
+                      message: "Rejected input",
+                      code: "context_length_exceeded",
+                    },
+                  },
+                  { status: 400 },
+                );
+              if (relayCalls > 3) {
+                const morning = JSON.stringify(payload.input).includes(
+                  "morning coffee",
+                );
+                const id = morning ? "retry-m3" : "retry-m4";
+                candidate.messages[0]!.message_id = id;
+                candidate.messages[0]!.facts[0]!.content = morning
+                  ? "The user likes morning coffee."
+                  : "The user likes tea.";
+                candidate.messages[0]!.facts[0]!.any_of[0]!.all_of = [id];
+              }
+              if (relayCalls === 2)
+                return Response.json(
+                  { error: { message: "Flex unavailable" } },
+                  { status: 429, headers: { "retry-after": "900" } },
+                );
+              const body = {
+                id: `resp_fact_${relayCalls}`,
+                status: "completed",
+                model: "fake-model",
+                ...(payload.metadata ? { metadata: payload.metadata } : {}),
+                output: [
+                  {
+                    id: `fc_fact_${relayCalls}`,
+                    call_id: `call_fact_${relayCalls}`,
+                    type: "function_call",
+                    status: "completed",
+                    name: first ? "stage_facts" : "finish_facts",
+                    arguments: JSON.stringify(
+                      first
+                        ? candidate
+                        : { candidate: relayCalls === 3 ? null : candidate },
+                    ),
+                  },
+                ],
+              };
+              storedResponses.set(body.id, body);
+              return Response.json(body);
             },
           },
           {

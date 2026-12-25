@@ -797,30 +797,18 @@ test("observability retains cf_colo, ingress, internal_dispatch_id, sanitizes in
   assert.equal(compact.cf_colo, "HND");
   assert.equal(compact.internal_dispatch_id, "dispatch-456");
 
-  const relayRuntime = createCloudflareRuntime({
-    OPENAI_API_KEY: "unused",
-    OPENAI_TRANSPORT: "vpc",
-    OPENAI_BASE_URL: "https://api.openai.com/v1",
-    HYPERDRIVE: { connectionString: "postgres://unused" },
-    OPENAI_RELAY: {
-      fetch: async () => Response.json({ id: "resp_12345678", status: "cancelled" }),
-    },
-  });
   const directRuntime = createCloudflareRuntime({
     OPENAI_API_KEY: "unused",
     OPENAI_BASE_URL: "https://api.openai.com/v1",
     HYPERDRIVE: { connectionString: "postgres://unused" },
   });
-  const relayClient = provider(relayRuntime);
+  assert.equal(directRuntime.modelFetch, undefined);
   const directClient = provider(directRuntime, async () => Response.json({ id: "resp_12345678", status: "cancelled" }));
   logs.length = 0;
-  assert.equal(await cancelResponseBestEffort(relayClient, "resp_12345678"), true);
   assert.equal(await cancelResponseBestEffort(directClient, "resp_12345678"), true);
-  await relayRuntime.db.close();
   await directRuntime.db.close();
   const providerLogs = logs.filter((l) => l.data.event === "provider.call").map((l) => l.data);
-  assert.equal(providerLogs.length, 2);
-  assert.equal(providerLogs[0]!.transport, "cloudflare_relay");
-  assert.equal(providerLogs[1]!.transport, "openai_direct");
-  assert.ok(!providerLogs.some((l) => l.transport === "openai_sdk"));
+  assert.equal(providerLogs.length, 1);
+  assert.equal(providerLogs[0]!.transport, "openai_direct");
+  assert.ok(!providerLogs.some((l) => l.transport === "openai_sdk" || l.transport === "cloudflare_relay"));
 });

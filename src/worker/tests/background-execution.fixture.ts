@@ -461,49 +461,17 @@ test("recordUsageOnce tracks ADMIN_URL unsent and sent-unconfirmed fault windows
   }
 });
 
-test("Cloudflare Relay allows exact GET/cancel for a single valid response ID only", async () => {
-  const seen: string[] = [];
+test("Cloudflare runtime uses direct OpenAI transport without a relay modelFetch adapter", async () => {
   const runtime = createCloudflareRuntime({
     OPENAI_API_KEY: "unused",
     OPENAI_BASE_URL: "https://api.openai.com/v1",
-    OPENAI_TRANSPORT: "vpc",
     HYPERDRIVE: { connectionString: "postgres://unused:unused@127.0.0.1:1/unused" },
-    OPENAI_RELAY: {
-      fetch: async (input: RequestInfo | URL) => {
-        const req = input instanceof Request ? input : new Request(input);
-        seen.push(`${req.method} ${new URL(req.url).pathname}`);
-        return Response.json({ id: "resp_ok_1" });
-      },
-    } as never,
   });
-
-  assert.ok(runtime.modelFetch);
-  await runtime.modelFetch!("https://api.openai.com/v1/responses", { method: "POST", body: "{}" });
-  await runtime.modelFetch!("https://api.openai.com/v1/embeddings", { method: "POST", body: "{}" });
-  await runtime.modelFetch!("https://api.openai.com/v1/responses/resp_abc123", { method: "GET" });
-  await runtime.modelFetch!("https://api.openai.com/v1/responses/resp_abc123/cancel", { method: "POST" });
-  assert.deepEqual(seen, [
-    "POST /v1/responses",
-    "POST /v1/embeddings",
-    "GET /v1/responses/resp_abc123",
-    "POST /v1/responses/resp_abc123/cancel",
-  ]);
-
-  // Reject disallowed methods, invalid IDs, extra segments, and traversal.
-  for (const [method, url] of [
-    ["DELETE", "https://api.openai.com/v1/responses/resp_abc123"],
-    ["GET", "https://api.openai.com/v1/responses"],
-    ["GET", "https://api.openai.com/v1/responses/not_a_resp_id"],
-    ["GET", "https://api.openai.com/v1/responses/resp_abc123/cancel"],
-    ["POST", "https://api.openai.com/v1/responses/resp_abc123/extra"],
-    ["GET", "https://api.openai.com/v1/responses/resp_abc123/items"],
-    ["POST", "https://api.openai.com/v1/responses/../embeddings"],
-  ] as const) {
-    await assert.rejects(
-      runtime.modelFetch!(url, { method }),
-      (err: { code?: string }) => err.code === "model_configuration_rejected",
-      `Expected reject for ${method} ${url}`,
-    );
+  try {
+    assert.equal(runtime.modelFetch, undefined);
+    assert.equal(runtime.env.DATABASE_URL, "postgres://unused:unused@127.0.0.1:1/unused");
+  } finally {
+    await runtime.db.close();
   }
 });
 

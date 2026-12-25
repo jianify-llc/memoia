@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-test("OpenAI Background execution, webhook, Relay, and adapter unit contracts", () => {
+test("OpenAI Background execution, webhook, and adapter unit contracts", () => {
   const output = fileURLToPath(
     new URL(`./.background-execution-${crypto.randomUUID()}.mjs`, import.meta.url),
   );

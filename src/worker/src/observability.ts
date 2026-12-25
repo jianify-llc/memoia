@@ -31,7 +31,6 @@ export type EmbeddingPhase = "query" | "document";
 export type ModelTransport =
   | "openai_direct"
   | "openai_compatible"
-  | "cloudflare_relay"
   | "jina_direct"
   | "jina_compatible"
   | "ollama_http"

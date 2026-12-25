@@ -17,7 +17,7 @@ const optionalSecrets = {
   ADMIN_TOKEN: 'fixture-admin-token',
 };
 
-for (const scenario of ['invalid-write-enablement','invalid-maintenance-enablement','invalid-online-redaction','invalid-online-observability','success','script-settings-mismatch','script-settings-read-failed','script-settings-patch-failed','deployments-read-failed-after-patch','documented-consumer-owner','conflicting-consumer-owner','missing-consumer-owner','consumer-owner-drift','online-artifact','tampered-artifact','expired-before-upload','missing-consumer','consumer-drift','cron-drift','wrong-hyperdrive','hyperdrive-cache-enabled','missing-access-token','missing-openai-key','missing-internal-dispatch-secret','missing-self-config','self-with-entrypoint','missing-test-required-secret','invalid-config-json','invalid-config-array','invalid-config-null','optional-secrets','wrong-secret-type','duplicate-secret','missing-version-secret','wrong-version-binding','wrong-version-var','wrong-version-relay','wrong-version-self','post-cutover-self-drift','wrong-version-placement','public-entry','preview-entry','configured-public-route','wrong-active-version','rollback-success','rollback-invalid-current','rollback-invalid-version','rollback-wrong-hyperdrive','rollback-wrong-queue','rollback-missing-secret','rollback-missing-config']) test(`release chain: ${scenario}`,{timeout:60000},async()=>{
+for (const scenario of ['invalid-write-enablement','invalid-maintenance-enablement','invalid-online-redaction','invalid-online-observability','success','script-settings-mismatch','script-settings-read-failed','script-settings-patch-failed','deployments-read-failed-after-patch','documented-consumer-owner','conflicting-consumer-owner','missing-consumer-owner','consumer-owner-drift','online-artifact','tampered-artifact','expired-before-upload','missing-consumer','consumer-drift','cron-drift','wrong-hyperdrive','hyperdrive-cache-enabled','missing-access-token','missing-openai-key','missing-internal-dispatch-secret','missing-self-config','self-with-entrypoint','configured-vpc-services','configured-openai-relay-var','configured-openai-transport','missing-test-required-secret','invalid-config-json','invalid-config-array','invalid-config-null','optional-secrets','wrong-secret-type','duplicate-secret','missing-version-secret','wrong-version-binding','wrong-version-var','unexpected-version-relay','unexpected-version-vpc-service','unexpected-version-transport','post-cutover-relay-drift','wrong-version-self','post-cutover-self-drift','wrong-version-placement','public-entry','preview-entry','configured-public-route','wrong-active-version','rollback-success','rollback-legacy-relay-with-self','rollback-legacy-without-self','rollback-invalid-current','rollback-invalid-version','rollback-wrong-hyperdrive','rollback-wrong-queue','rollback-missing-secret','rollback-missing-config']) test(`release chain: ${scenario}`,{timeout:60000},async()=>{
   const root=resolve(import.meta.dirname,'../..'), worker=resolve(root,'src/worker'), dir=await mkdtemp(resolve(tmpdir(),'memoia-chain-'));
   const online=scenario==='online-artifact' || scenario==='tampered-artifact' || scenario.startsWith('invalid-online-'), stage=online?'online':'test';
   const rollback=scenario.startsWith('rollback-');
@@ -89,7 +89,27 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
       result={id:version,etag:'fixture',metadata:{has_preview:false},startup_time_ms:1,resources:{script:{etag:'fixture'}}};
     }
     else if(path===`${script}/versions` && method==='GET')result={items:[{id:version,metadata:{created_on:'2026-01-01T00:00:00Z'},annotations:{}}]};
-    else if(path.startsWith(`${script}/versions/`))result={id:path.split('/').pop(),metadata:{created_on:'2026-01-01T00:00:00Z'},annotations:{},resources:{bindings:[{name:'HYPERDRIVE',type:'hyperdrive',id:['wrong-version-binding','rollback-wrong-hyperdrive'].includes(scenario)?'c'.repeat(32):hyper},{name:'MAINTENANCE_QUEUE',type:'queue',queue_name:scenario==='rollback-wrong-queue'?'other-queue':queueName},{name:'MEMOIA_WRITES_ENABLED',type:'plain_text',text:scenario==='rollback-invalid-version'?'flase':scenario==='wrong-version-var'||rollback?'true':'false'},{name:'MAINTENANCE_ENABLED',type:'plain_text',text:'false'},...versionSecrets,...(uploadMetadata.bindings??[]).filter(b=>['OPENAI_RELAY','OPENAI_TRANSPORT','SELF'].includes(b.name)).map(b=>scenario==='wrong-version-relay'&&b.name==='OPENAI_RELAY'?{...b,service_id:'wrong'}:(scenario==='wrong-version-self'||(scenario==='post-cutover-self-drift'&&active===version))&&b.name==='SELF'?{...b,service:'other-worker'}:b)],...(uploadMetadata.placement?{script:{placement:{mode:uploadMetadata.placement.mode,target:[{id:12,type:'region',region:scenario==='wrong-version-placement'?'aws:us-east-1':uploadMetadata.placement.region}]}}}:{}),script_runtime:{containers:[]}}};
+    else if(path.startsWith(`${script}/versions/`)) {
+      const legacyRelayBindings = scenario === 'rollback-legacy-relay-with-self'
+        ? [
+            {name:'OPENAI_RELAY',type:'vpc_service',service_id:relayId},
+            {name:'OPENAI_TRANSPORT',type:'plain_text',text:'vpc'},
+            {name:'SELF',type:'service',service:name},
+            {name:'INTERNAL_DISPATCH_SECRET',type:'secret_text'},
+          ]
+        : [];
+      const unexpectedRelayBindings =
+        scenario === 'unexpected-version-relay'
+          ? [{name:'OPENAI_RELAY',type:'plain_text',text:'unexpected'}]
+          : scenario === 'post-cutover-relay-drift' && active === version
+            ? [{name:'OPENAI_RELAY',type:'vpc_service',service_id:relayId}]
+            : scenario === 'unexpected-version-vpc-service'
+              ? [{name:'OTHER_VPC',type:'vpc_service',service_id:relayId}]
+              : scenario === 'unexpected-version-transport'
+                ? [{name:'OPENAI_TRANSPORT',type:'plain_text',text:'vpc'}]
+                : [];
+      result={id:path.split('/').pop(),metadata:{created_on:'2026-01-01T00:00:00Z'},annotations:{},resources:{bindings:[{name:'HYPERDRIVE',type:'hyperdrive',id:['wrong-version-binding','rollback-wrong-hyperdrive'].includes(scenario)?'c'.repeat(32):hyper},{name:'MAINTENANCE_QUEUE',type:'queue',queue_name:scenario==='rollback-wrong-queue'?'other-queue':queueName},{name:'MEMOIA_WRITES_ENABLED',type:'plain_text',text:scenario==='rollback-invalid-version'?'flase':scenario==='wrong-version-var'||rollback?'true':'false'},{name:'MAINTENANCE_ENABLED',type:'plain_text',text:'false'},...versionSecrets,...legacyRelayBindings,...unexpectedRelayBindings,...(uploadMetadata.bindings??[]).filter(b=>b.name==='SELF').map(b=>(scenario==='wrong-version-self'||(scenario==='post-cutover-self-drift'&&active===version))?{...b,service:'other-worker'}:b)],...(uploadMetadata.placement?{script:{placement:{mode:uploadMetadata.placement.mode,target:[{id:12,type:'region',region:scenario==='wrong-version-placement'?'aws:us-east-1':uploadMetadata.placement.region}]}}}:{}),script_runtime:{containers:[]}}};
+    }
     else if(path===`${script}/deployments` && method==='GET'){
       if(scenario==='deployments-read-failed-after-patch' && patchedSettings) {res.writeHead(503);res.end();return;}
       result={deployments:[{id:'deployment',versions:[{version_id:active,percentage:100}]}]};
@@ -110,7 +130,10 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
     const declaredRequired = isTestStage && scenario !== 'missing-test-required-secret'
       ? ['ACCESS_TOKEN', 'OPENAI_API_KEY', 'INTERNAL_DISPATCH_SECRET']
       : ['ACCESS_TOKEN', 'OPENAI_API_KEY'];
-    const configText=JSON.stringify({main:resolve(worker,'src/index.ts'),...(scenario==='configured-public-route'?{routes:[{pattern:'memoia.example.com/*',zone_name:'example.com'}]}:{}),compatibility_date:'2026-10-30',compatibility_flags:['nodejs_compat'],workers_dev:false,preview_urls:false,observability:rollback?undefined:defaultObservability,rules:[{type:'Text',globs:['**/*.md'],fallthrough:true}],env:{[stage]:{name,observability:override,secrets:{required:declaredRequired},vars:{MEMOIA_WRITES_ENABLED:['invalid-write-enablement','rollback-invalid-current'].includes(scenario)?'flase':'false',MAINTENANCE_ENABLED:scenario==='invalid-maintenance-enablement'?'TRUE':'false',...(isTestStage?{OPENAI_TRANSPORT:'vpc'}:{})},...(isTestStage?{placement:{region},vpc_services:[{binding:'OPENAI_RELAY',service_id:relayId}],...selfServices}:{}),...(scenario==='rollback-missing-config'?{}:{hyperdrive:[{binding:'HYPERDRIVE',id:hyper}]}),queues:{producers:[{binding:'MAINTENANCE_QUEUE',queue:queueName}],consumers:[{queue:queueName,max_batch_size:1,max_concurrency:4,max_retries:3}]},triggers:{crons:['* * * * *','*/5 * * * *','0 0 * * *']}}}});await writeFile(config,configText);
+    const legacyVpcConfig = scenario === 'configured-vpc-services'
+      ? { vpc_services: [{ binding: 'OPENAI_RELAY', service_id: relayId }] }
+      : {};
+    const configText=JSON.stringify({main:resolve(worker,'src/index.ts'),...(scenario==='configured-public-route'?{routes:[{pattern:'memoia.example.com/*',zone_name:'example.com'}]}:{}),compatibility_date:'2026-10-30',compatibility_flags:['nodejs_compat'],workers_dev:false,preview_urls:false,observability:rollback?undefined:defaultObservability,rules:[{type:'Text',globs:['**/*.md'],fallthrough:true}],env:{[stage]:{name,observability:override,secrets:{required:declaredRequired},vars:{MEMOIA_WRITES_ENABLED:['invalid-write-enablement','rollback-invalid-current'].includes(scenario)?'flase':'false',MAINTENANCE_ENABLED:scenario==='invalid-maintenance-enablement'?'TRUE':'false',...(scenario==='configured-openai-relay-var'?{OPENAI_RELAY:'unexpected'}:{}),...(scenario==='configured-openai-transport'?{OPENAI_TRANSPORT:'vpc'}:{})},...(isTestStage?{placement:{region},...legacyVpcConfig,...selfServices}:{}),...(scenario==='rollback-missing-config'?{}:{hyperdrive:[{binding:'HYPERDRIVE',id:hyper}]}),queues:{producers:[{binding:'MAINTENANCE_QUEUE',queue:queueName}],consumers:[{queue:queueName,max_batch_size:1,max_concurrency:4,max_retries:3}]},triggers:{crons:['* * * * *','*/5 * * * *','0 0 * * *']}}}});await writeFile(config,configText);
     let releaseArgs=rollback?['rollback',stage,version]:['deploy',stage];
     if(online && !scenario.startsWith('invalid-online-')){
       const artifact=resolve(dir,'artifact'),bundle=resolve(artifact,'bundle'),empty=resolve(dir,'empty.env');await mkdir(artifact);await writeFile(empty,'',{mode:0o600});
@@ -159,6 +182,11 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
     else if (scenario === 'missing-self-config' || scenario === 'self-with-entrypoint') {
       assert.notEqual(result.code,0);
       assert.match(result.output,/SELF service binding/);
+      assert.deepEqual(calls,[]);assert.deepEqual(writes,[]);
+    }
+    else if (scenario === 'configured-vpc-services' || scenario === 'configured-openai-relay-var' || scenario === 'configured-openai-transport') {
+      assert.notEqual(result.code,0);
+      assert.match(result.output,/without vpc_services, OPENAI_RELAY, or OPENAI_TRANSPORT/);
       assert.deepEqual(calls,[]);assert.deepEqual(writes,[]);
     }
     else if (scenario === 'missing-test-required-secret') {
@@ -220,12 +248,14 @@ for (const scenario of ['invalid-write-enablement','invalid-maintenance-enableme
       }
       assert.deepEqual(writes,deployWrites);
     }
-    else if(scenario==='rollback-success' || scenario==='rollback-invalid-current') {assert.equal(result.code,0,`${calls.join('\n')}\n${result.output}`);assert.equal(active,version);assert.equal(readActiveVersion,undefined);assert.deepEqual(writes,[`POST ${script}/deployments`]);}
+    else if(scenario==='rollback-success' || scenario==='rollback-legacy-relay-with-self' || scenario==='rollback-legacy-without-self' || scenario==='rollback-invalid-current') {assert.equal(result.code,0,`${calls.join('\n')}\n${result.output}`);assert.equal(active,version);assert.equal(readActiveVersion,undefined);assert.deepEqual(writes,[`POST ${script}/deployments`]);}
     else if(scenario==='rollback-invalid-version') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: MEMOIA_WRITES_ENABLED/);assert.deepEqual(writes,[]);}
     else if(scenario==='rollback-missing-secret') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: ACCESS_TOKEN/);assert.deepEqual(writes,[]);}
     else if(scenario==='wrong-active-version') {assert.notEqual(result.code,0);assert.match(result.output,/Active version differs/);assert.equal(readActiveVersion,undefined);assert.deepEqual(writes,deployWrites);}
     else if(scenario==='consumer-owner-drift') {assert.notEqual(result.code,0);assert.match(result.output,/Queue consumer changed during publication/);assert.deepEqual(writes,deployWrites);}
-    else if(scenario==='wrong-version-binding' || scenario==='wrong-version-var' || scenario==='wrong-version-relay' || scenario==='wrong-version-self') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
+    else if(scenario==='wrong-version-binding' || scenario==='wrong-version-var' || scenario==='wrong-version-self') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
+    else if(['unexpected-version-relay','unexpected-version-vpc-service','unexpected-version-transport'].includes(scenario)) {assert.notEqual(result.code,0);assert.match(result.output,/must not contain removed relay bindings/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
+    else if(scenario==='post-cutover-relay-drift') {assert.notEqual(result.code,0);assert.match(result.output,/must not contain removed relay bindings/);assert.deepEqual(writes,deployWrites);}
     else if(scenario==='post-cutover-self-drift') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: SELF/);assert.deepEqual(writes,deployWrites);}
     else if(['wrong-secret-type','duplicate-secret','missing-version-secret'].includes(scenario)) {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version binding mismatch: ADMIN_TOKEN/);assert.deepEqual(writes,[`POST ${script}/versions`]);}
     else if(scenario==='wrong-version-placement') {assert.notEqual(result.code,0);assert.match(result.output,/Uploaded version placement differs/);assert.deepEqual(writes,[`POST ${script}/versions`]);}

@@ -1196,28 +1196,29 @@ for (const kind of ["fact", "maintenance", "embedding"] as const) {
   });
 }
 
-test("the VPC adapter sends after releasing the lease check and stops on revocation", async (t) => {
+test("direct Cloudflare runtime sends after releasing the lease check and stops on revocation", async (t) => {
   const h = harness(t);
   h.state.oldLease = true;
   h.state.retracted = [{ id: appendId, fact_flush_id: oldFlush, empty: false }];
   t.mock.method(pg, "Pool", class { on() {} });
-  const relay = t.mock.fn(async (request: Request) => {
-    assert.equal(request.url, "http://openai-relay.internal/v1/embeddings");
+  const directFetch = t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    assert.equal(request.url, "https://api.openai.com/v1/embeddings");
     assert.equal(h.state.inTx, false);
     assert.deepEqual((await request.json() as { input: string[] }).input, ["private"]);
     return Response.json({ data: [{ index: 0, embedding: Array(1536).fill(0.1) }] });
   });
   const runtime = createCloudflareRuntime({
     HYPERDRIVE: { connectionString: "offline" }, OPENAI_API_KEY: "offline",
-    OPENAI_TRANSPORT: "vpc", OPENAI_RELAY: { fetch: (input) => relay(new Request(input)) },
   });
+  assert.equal(runtime.modelFetch, undefined);
   runtime.db = h.runtime.db;
   runtime.startModelRequest = startLeasedRequest(oldFlush, oldOwner);
   const send = () => embeddings(runtime, scope.projectId, ["private"], "document", scope.userId);
   await send();
   await deleteMessages(h.runtime, scope, source, local);
   await assert.rejects(send(), TaskLeaseLost);
-  assert.equal(relay.mock.callCount(), 1);
+  assert.equal(directFetch.mock.callCount(), 1);
   assert.equal(h.sent.mock.callCount(), 0);
 });
 

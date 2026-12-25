@@ -27,7 +27,7 @@ function fixture(version: string, member: boolean, usable: boolean, globalRead =
     if (sql.startsWith("SELECT has_table_privilege")) return { rows: [Object.fromEntries(Array.from({ length: Number(version) >= 170000 ? 8 : 7 }, (_, i) => [`p${i}`, i === 0 && globalRead]))] };
     throw new Error(`Unexpected SQL: ${sql}`);
   } } as unknown as pg.Client;
-  return { run: () => traceAccess(db, false, { MEMOIA_TRACE_RUNTIME_ROLE: "runtime", MAINTENANCE_ENABLED: "false", MEMOIA_WRITES_ENABLED: "false", OPENAI_API_KEY: "fixture", ACCESS_TOKEN: "fixture", OPENAI_TRANSPORT: "direct" }), queries, parameters };
+  return { run: () => traceAccess(db, false, { MEMOIA_TRACE_RUNTIME_ROLE: "runtime", MAINTENANCE_ENABLED: "false", MEMOIA_WRITES_ENABLED: "false", OPENAI_API_KEY: "fixture", ACCESS_TOKEN: "fixture" }), queries, parameters };
 }
 
 test("role audit permits admin-only membership on PG17 but checks all reachable roles", async () => {

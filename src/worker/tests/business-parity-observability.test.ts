@@ -1071,7 +1071,7 @@ test("build failure before network records request_sent=false and outcome=build_
   assert.equal(diagnostics.snapshot?.outcome, "build_error");
 });
 
-test("resolveOpenAITransport distinguishes direct, compatible, and cloudflare_relay without leaking URLs", async () => {
+test("resolveOpenAITransport distinguishes direct and compatible without leaking URLs", async () => {
   const { resolveOpenAITransport } = await import("../src/models");
   const base = { db: {} as Runtime["db"], deadline: Date.now() + 1000 };
   assert.equal(
@@ -1089,9 +1089,9 @@ test("resolveOpenAITransport distinguishes direct, compatible, and cloudflare_re
     resolveOpenAITransport({
       ...base,
       modelFetch: fetch,
-      env: { OPENAI_API_KEY: "k", OPENAI_TRANSPORT: "vpc" } as Runtime["env"],
+      env: { OPENAI_API_KEY: "k" },
     }),
-    "cloudflare_relay",
+    "openai_direct",
   );
 });
 

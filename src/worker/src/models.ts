@@ -191,12 +191,8 @@ export function getOpenAIClientTransport(
 export function resolveOpenAITransport(
   runtime: Runtime,
   baseUrl: string | undefined = runtime.env.OPENAI_BASE_URL,
-): "cloudflare_relay" | "openai_direct" | "openai_compatible" {
-  if (!usesOpenAIBaseUrl(baseUrl)) return "openai_compatible";
-  const transport = (runtime.env as { OPENAI_TRANSPORT?: unknown })
-    .OPENAI_TRANSPORT;
-  if (transport === "vpc" && runtime.modelFetch) return "cloudflare_relay";
-  return "openai_direct";
+): "openai_direct" | "openai_compatible" {
+  return usesOpenAIBaseUrl(baseUrl) ? "openai_direct" : "openai_compatible";
 }
 
 function resolveEmbeddingTransport(
@@ -258,18 +254,14 @@ async function dispatchModelRequest(
   return pending;
 }
 
-// Run after the SDK has finished preparing each physical request. Both native
-// fetch and the VPC binding adapter hand off synchronously before their first await.
+// Run after the SDK has finished preparing each physical request.
+// Native fetch (or an injected test fetch) runs after pre-dispatch checks release DB locks.
 function modelFetch(runtime: Runtime, transport: typeof fetch = fetch, sdkTimeout = false): typeof fetch {
   return (url, init) => {
     const capture = init?.signal ? signalCaptures.get(init.signal) : undefined;
-    // Encode the relay request before the final check. Its adapter forwards the stream.
-    const relay = (runtime.startModelRequest || runtime.checkModelRequest) && transport === runtime.modelFetch &&
-      resolveOpenAITransport(runtime) === "cloudflare_relay"
-      ? new Request(url, init) : undefined;
     return dispatchModelRequest(runtime, () => {
       init?.signal?.throwIfAborted();
-      return relay ? transport(relay) : transport(url, init);
+      return transport(url, init);
     }, capture, init?.body, sdkTimeout ? init?.signal ?? undefined : undefined);
   };
 }
