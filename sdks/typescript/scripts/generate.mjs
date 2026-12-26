@@ -48,13 +48,14 @@ const targets = {
   validateForgottenUser: ["delete", route, "response"],
   validateOperation: ["post", `${route}/blobs`, "response"],
   validateImport: ["post", `${route}/blobs`, "request"],
-  validateBlob: ["get", `${route}/blobs/{blob_id}`, "response"],
-  validateMessageDeletion: ["delete", `${route}/sources/{source_id}/messages`, "request"],
+  validateBlob: ["get", `${route}/blobs/detail/by-id`, "response"],
+  validateMessageDeletion: ["delete", `${route}/sources/messages/by-id`, "request"],
   validateUpdateFact: ["put", `${route}/facts/{fact_id}`, "request"],
   validateDeleteFact: ["delete", `${route}/facts/{fact_id}`, "request"],
   validateSources: ["get", `${route}/sources`, "response"],
-  validateSource: ["get", `${route}/sources/{source_id}`, "response"],
-  validateSourceQuery: ["get", `${route}/sources/{source_id}`, "query"],
+  validateSource: ["get", `${route}/sources/detail/by-id`, "response"],
+  // getSource takes source_id separately from the pagination object.
+  validateSourceQuery: ["get", `${route}/sources/detail/by-id`, "query", "source_id"],
   validateProfiles: ["get", `${route}/profiles`, "response"],
   validateSearch: ["post", `${route}/search`, "response"],
   validateHistory: ["get", `${route}/history`, "response"],
@@ -86,11 +87,11 @@ addFormats(ajv);
 ajv.addFormat("uuid4", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 ajv.addFormat("uuid5", /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 const refs = {};
-for (const [name, [method, path, kind]] of Object.entries(targets)) {
+for (const [name, [method, path, kind, positionalParameter]] of Object.entries(targets)) {
   const operation = api.paths[path]?.[method];
   const success = Object.entries(operation?.responses ?? {}).find(([status, response]) => /^2\d\d$/.test(status) && response.content?.["application/json"]);
   const body = kind === "request" ? operation?.requestBody : typeof kind === "number" ? operation?.responses?.[kind] : success?.[1];
-  const parameters = operation?.parameters?.filter((parameter) => parameter.in === kind);
+  const parameters = operation?.parameters?.filter((parameter) => parameter.in === kind && parameter.name !== positionalParameter);
   const schema = kind === "query" || kind === "path" ? {
     type: "object", additionalProperties: false,
     properties: Object.fromEntries(parameters.map((parameter) => [parameter.name, parameter.schema])),

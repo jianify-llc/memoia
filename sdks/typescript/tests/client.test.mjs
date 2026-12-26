@@ -667,6 +667,30 @@ describe("fixed source identity and acknowledgement", () => {
     }
   });
 
+  it("validates Source pagination separately from the positional ID", async () => {
+    const calls = [];
+    const api = client(async (url) => {
+      calls.push(new URL(url).search);
+      return json({ source_id: sourceId });
+    });
+    for (const page of [{ source_id: "other" }, { limit: 101 }, { message_offset: -1 }]) {
+      assert.throws(() => api.getSource(user, sourceId, undefined, page), { code: "INVALID_INPUT" });
+    }
+    await assert.rejects(api.getSource(user, sourceId), { code: "INVALID_RESPONSE" });
+    assert.deepEqual(calls, [`?source_id=${sourceId}`]);
+  });
+
+  it("preserves identifier errors before sending query requests", () => {
+    const api = client(async () => assert.fail("unexpected request"));
+    for (const id of ["", "bad/id"]) {
+      assert.throws(() => api.getBlob(user, id), TypeError);
+      assert.throws(() => api.getSource(user, id), TypeError);
+      assert.throws(() => api.deleteMessages(user, id, { idempotency_key: "delete", message_ids: ["1"] }), TypeError);
+      assert.throws(() => api.flushBlob(user, id, { idempotency_key: "flush", append_operation_ids: [eventId] }), { code: "INVALID_INPUT" });
+    }
+    assert.throws(() => api.getOperationByKey(user, ""), { code: "INVALID_INPUT" });
+  });
+
   it("does not replay a message deletion with a lost acknowledgement", async () => {
     let calls = 0;
     const api = client(async () => { calls++; throw new TypeError("connection closed"); });

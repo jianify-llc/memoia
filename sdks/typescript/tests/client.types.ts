@@ -1,4 +1,4 @@
-import type { BlobImport, ClientOptions, Evidence, Events, FactTime, MemoiaClient, ProfileBatchQuery, ProfileBatchResponse, QueriedEvents, Search, UpdateFact, Usage } from "../dist/index.js";
+import type { Blob, BlobImport, ClientOptions, Evidence, Events, FactTime, MemoiaClient, Operation, ProfileBatchQuery, ProfileBatchResponse, QueriedEvents, Search, Source, SourceQuery, UpdateFact, Usage } from "../dist/index.js";
 
 declare const serviceBinding: { fetch: typeof fetch };
 const boundOptions: ClientOptions = { binding: serviceBinding, apiKey: "fixture" };
@@ -23,7 +23,15 @@ const input: BlobImport = {
   messages: [{ message_id: "1", role: "user", content: "Tokyo", occurred_at: "2026-10-22T00:00:00Z" }],
 };
 client.importBlob(user, input);
-client.flushBlob(user, input.source_id, { idempotency_key: "extract:1", append_operation_ids: [user] });
+const receipt: Promise<Operation> = client.getOperationByKey(user, input.idempotency_key);
+const blob: Promise<Blob> = client.getBlob(user, input.source_id);
+const page: SourceQuery = { limit: 7, message_offset: 1, blob_offset: 2, evidence_offset: 3 };
+const detail: Promise<Source> = client.getSource(user, input.source_id, undefined, page);
+client.getSource(user, input.source_id);
+// @ts-expect-error The source ID is positional and cannot be supplied in the page.
+client.getSource(user, input.source_id, undefined, { limit: 7, source_id: "other" });
+const deletion: Promise<Operation> = client.deleteMessages(user, input.source_id, { idempotency_key: "delete", message_ids: ["1"] });
+const flush: Promise<Operation> = client.flushBlob(user, input.source_id, { idempotency_key: "extract:1", append_operation_ids: [user] });
 client.flushBlob(user, input.source_id, { idempotency_key: "extract:2", append_operation_ids: [user], usage_tag: "backfill" });
 client.flushBlob(user, input.source_id, { idempotency_key: "extract:3", append_operation_ids: [user], usage_tag: null });
 client.flushUser(user, { idempotency_key: "flush:1", usage_tag: "backfill" });
