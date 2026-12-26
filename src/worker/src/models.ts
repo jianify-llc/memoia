@@ -6,7 +6,6 @@ import { addUsage, debitBilling, type Sql, type UserScope } from "./db.js";
 import defaultTopics from "./default-topics.json";
 import { encode } from "gpt-tokenizer/encoding/o200k_base";
 import { encode as encodeOpenAIEmbedding } from "gpt-tokenizer/encoding/cl100k_base";
-import { parse } from "yaml";
 import { assertRunning, usesOpenAIBaseUrl, type Runtime } from "./runtime.js";
 import { SourceError } from "./errors.js";
 import {
@@ -22,7 +21,7 @@ import { isRecord, read } from "./telemetry.js";
 import {
   EMBEDDING_DIMENSIONS,
   JINA_EMBEDDING_MODEL,
-  normalizeLanguage,
+  parseProjectConfig,
   readServiceConfig,
 } from "./config.js";
 import { normalizeUsageTag, usageEventIdForCall, writeUsageEvent } from "./usage.js";
@@ -99,9 +98,8 @@ export async function getConfigSnapshot(
   if (!row.rows.length)
     throw new SourceError("project_not_found", "Project was not found", 404);
   const stored = row.rows[0].profile_config;
-  const config =
-    typeof stored === "string" ? (parse(stored) ?? {}) : (stored ?? {});
-  const language = normalizeLanguage(config.language) ?? base.language ?? "en";
+  const { config, language: projectLanguage } = parseProjectConfig(stored);
+  const language = projectLanguage ?? base.language ?? "en";
   const embeddingProvider = base.embedding_provider ?? "openai";
   const effective: ModelConfig = {
     llm_model: config.llm_model ?? base.best_llm_model ?? "gpt-6-luna",

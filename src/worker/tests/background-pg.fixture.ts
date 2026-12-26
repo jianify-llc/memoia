@@ -178,7 +178,7 @@ test(
 
       // Same-ID handoff MUST throw RangeError (Legato .19 rule).
       await assert.rejects(
-        port.awaitResponse(factTaskId, started.owner, {
+        port.awaitResponse(started.task, started.owner, {
           responseId: started.owner.leaseId,
           nextRunAt: new Date(Date.now() + 240_000),
         }),
@@ -223,7 +223,7 @@ test(
 
       // Hand off to model_running with a confirmed OpenAI Response ID.
       const resp1 = "resp_real_pg_1";
-      const handedOff = await port.awaitResponse(factTaskId, reclaimed.owner, {
+      const handedOff = await port.awaitResponse(marked, reclaimed.owner, {
         responseId: resp1,
         nextRunAt: new Date(Date.now() + 240_000),
         executionState: {
@@ -275,7 +275,7 @@ test(
       assert.equal(await port.complete(factTaskId, workerA.owner, { resultCode: "COMPLETED", result: {} }), null);
       assert.equal(await port.fail(factTaskId, workerA.owner, { code: "x", retryable: true }), null);
       assert.equal(
-        await port.awaitResponse(factTaskId, workerA.owner, {
+        await port.awaitResponse(workerA.task, workerA.owner, {
           responseId: "resp_stale_swap",
           nextRunAt: new Date(Date.now() + 240_000),
         }),
@@ -361,7 +361,7 @@ test(
         bizParams: { project_id: projectId },
       });
       const cStart = (await port.claimStart(cancelId, 60_000, { ...initTurn, kind: "agent_loop", store: true }))!;
-      await port.awaitResponse(cancelId, cStart.owner, {
+      await port.awaitResponse(cStart.task, cStart.owner, {
         responseId: "resp_to_cancel",
         nextRunAt: new Date(Date.now() + 300_000),
       });
@@ -547,7 +547,7 @@ test(
         store: true,
       });
       assert.ok(whStart);
-      const whAwaiting1 = await port.awaitResponse(whTaskId, whStart.owner, {
+      const whAwaiting1 = await port.awaitResponse(whStart.task, whStart.owner, {
         responseId: whResp1,
         nextRunAt: new Date(Date.now() + 240_000),
       });
@@ -604,7 +604,7 @@ test(
         assert.deepEqual(afterRace.ids, ["wh_pg_w1"]);
 
         // Transition R1 -> R2 while retaining handledWebhookIds, then claim R2 with W2 and verify raw [W1, W2].
-        const whAwaiting2 = await port.awaitResponse(whTaskId, holderOwner, {
+        const whAwaiting2 = await port.awaitResponse(whAwaiting1, holderOwner, {
           responseId: whResp2,
           nextRunAt: new Date(Date.now() + 240_000),
           executionState: {

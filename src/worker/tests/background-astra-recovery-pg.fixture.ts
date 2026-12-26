@@ -1337,3 +1337,156 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
     await lb.close();
   }
 });
+
+// Pause an actual first publication after the row update, before COMMIT. The gate
+// uses a separate session and a two-int advisory key (distinct from user keys).
+async function waitForBlocker(observer: pg.Client, blocker: number) {
+  for (let i = 0; i < 200; i++) {
+    const { rows: [waiter] } = await observer.query(
+      `SELECT pid, locktype, mode FROM pg_locks
+        WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))`, [blocker],
+    );
+    if (waiter) return waiter;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`No backend blocked by ${blocker}`);
+}
+
+test("response publication races with permanent forgetting and message withdrawal", async (t) => {
+  const lb = await startLoopbackOpenAI();
+  try {
+    await withTempDatabase(async (connStr, db) => {
+      const projectId = `race_${crypto.randomUUID().slice(0, 8)}`;
+      const observer = new pg.Client({ connectionString: connStr });
+      await observer.connect();
+      try {
+        await observer.query(`
+          CREATE FUNCTION memoia.pause_publication() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF TG_ARGV[0] = 'atomic' AND NEW.result_code IS DISTINCT FROM 'background_bind_failed' THEN
+              RAISE EXCEPTION 'force final atomic bind recovery';
+            END IF;
+            PERFORM pg_advisory_xact_lock(471, 1);
+            RETURN NEW;
+          END $$`);
+        for (const path of ["lease", "pending", "atomic"] as const) {
+          for (const order of ["writing", "forgotten", "committed", "withdraw", "reconcile"] as const) {
+            if (path === "atomic" && order !== "writing") continue;
+            if (path !== "pending" && (order === "withdraw" || order === "reconcile")) continue;
+            await t.test(`${path} / ${order}`, async () => {
+              lb.reset();
+              const { runtime, waitUntilTasks } = makeRuntime(connStr, db, lb.baseUrl);
+              const userId = crypto.randomUUID();
+              const scope = { projectId, userId };
+              const taskId = crypto.randomUUID();
+              const blobId = crypto.randomUUID();
+              const sourceId = `src_${path}_${order}`;
+              const responseId = `resp_${path}_${order}`;
+              await seedProjectUser(db, projectId, userId);
+              const messages = await Promise.all(["B", "A"].map((id) =>
+                insertMessage(db, projectId, userId, sourceId, id, `Message ${id}`)));
+              await insertFactFlushAndAppends(db, {
+                ...scope, sourceId, flushId: taskId, blobId,
+                appends: messages.map((message) => ({ id: crypto.randomUUID(), expiresInMinutes: 30, messages: [message] })),
+              });
+              await maintenanceTasks.createInTx(db, {
+                id: taskId, requestKey: taskId, businessKey: taskId, type: "fact_flush", userId,
+                executionMode: "background", bizParams: { project_id: projectId, blob_id: blobId },
+              });
+
+              let notifyPosted!: () => void;
+              let sendReply!: () => void;
+              const posted = new Promise<void>((resolve) => { notifyPosted = resolve; });
+              const reply = new Promise<void>((resolve) => { sendReply = resolve; });
+              lb.setHandler(async (call, res) => {
+                if (call.method !== "POST" || !call.path.endsWith("/responses")) return false;
+                notifyPosted();
+                await reply;
+                sendJson(res, 200, { id: responseId, object: "response", status: "in_progress", metadata: call.body.metadata, output: [] });
+                return true;
+              });
+              const start = startBackgroundTask(runtime, taskId);
+              let deletion: Promise<unknown> | undefined;
+              const withdrawal = order === "withdraw" || order === "reconcile";
+              try {
+                assert.ok(await Promise.race([posted.then(() => true), start.then(() => false)]), "Task finished before POST");
+                if (path === "pending") {
+                  await db.query(`UPDATE memoia.queue_tasks SET lease_expires_at=clock_timestamp()-interval '1 second'
+                                   WHERE id=$1`, [taskId]);
+                  await reconcileBackgroundTasks(runtime);
+                  const expired = await maintenanceTasks.readInTx(db, taskId);
+                  assert.equal(expired?.status, "manual");
+                  assert.equal(expired.lastFailure?.resultCode, "background_submit_unknown");
+                }
+                if (order === "forgotten") {
+                  await forgetUser(runtime, scope);
+                  assert.equal(await maintenanceTasks.readInTx(db, taskId), null);
+                  assert.equal(lb.calls.length, 1);
+                } else if (order === "committed") {
+                  sendReply();
+                  await start;
+                  const saved = await maintenanceTasks.readInTx(db, taskId);
+                  assert.equal(path === "lease" ? saved?.leaseId : saved?.executionState?.pendingBindResponseId, responseId);
+                  await forgetUser(runtime, scope);
+                } else {
+                  await observer.query(`CREATE TRIGGER pause_${path}_${order} AFTER UPDATE ON memoia.queue_tasks
+                    FOR EACH ROW WHEN (NEW.id = '${taskId}' AND
+                      (NEW.lease_id = '${responseId}' OR NEW.execution_state->>'pendingBindResponseId' = '${responseId}'))
+                    EXECUTE FUNCTION memoia.pause_publication('${path}')`);
+                  await observer.query("BEGIN");
+                  const { rows: [gate] } = await observer.query("SELECT pg_backend_pid() AS pid, pg_advisory_xact_lock(471, 1)");
+                  sendReply();
+                  const writer = await waitForBlocker(observer, gate.pid);
+                  const held = await observer.query(
+                    "SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND mode='ShareLock' AND granted",
+                    [writer.pid],
+                  );
+                  assert.equal(held.rowCount, 1, "writer must hold the shared user lock until commit");
+                  deletion = withdrawal
+                    ? deleteMessages(runtime, scope, sourceId, {
+                        message_ids: ["A"], idempotency_key: sourceId, allow_model_calls: order === "reconcile",
+                      })
+                    : forgetUser(runtime, scope);
+                  void deletion.catch(() => {});
+                  const blocked = await waitForBlocker(observer, writer.pid);
+                  assert.equal(blocked.locktype, withdrawal ? "transactionid" : "advisory");
+                  assert.equal(blocked.mode, withdrawal ? "ShareLock" : "ExclusiveLock");
+                }
+              } finally {
+                sendReply();
+                if (order !== "committed" && order !== "forgotten") await observer.query("ROLLBACK");
+                await Promise.all([start, deletion]);
+                await Promise.all(waitUntilTasks);
+              }
+              if (withdrawal) {
+                if (order === "reconcile") {
+                  const pending = await maintenanceTasks.readInTx(db, taskId);
+                  assert.equal(pending?.lastFailure?.resultCode, "background_submit_unknown");
+                  assert.equal(pending.executionState?.pendingBindResponseId, responseId);
+                  assert.equal(pending.executionState?.withdrawnPendingReconcile, true);
+                  await reconcileBackgroundTasks(runtime);
+                }
+                const ended = await maintenanceTasks.readInTx(db, taskId);
+                assert.equal(ended?.executionState, null);
+                assert.equal(ended.resultCode, order === "reconcile" ? "input_revision_changed" : "input_withdrawn");
+                assert.equal(ended.status, order === "reconcile" ? "manual" : "failed");
+                if (order === "reconcile") assert.equal(ended.lastFailure?.retryable, true);
+              } else {
+                assert.equal(await maintenanceTasks.readInTx(db, taskId), null);
+                assert.equal((await db.query("SELECT 1 FROM memoia.users WHERE id=$1 AND project_id=$2", [userId, projectId])).rowCount, 0);
+                assert.equal((await db.query("SELECT 1 FROM memoia.memory_user_tombstones WHERE user_id=$1 AND project_id=$2", [userId, projectId])).rowCount, 1);
+              }
+              assert.deepEqual(lb.calls.map(({ method, path }) => [method, path]), [
+                ["POST", "/v1/responses"], ["POST", `/v1/responses/${responseId}/cancel`],
+              ]);
+            });
+          }
+        }
+      } finally {
+        await observer.end();
+      }
+    });
+  } finally {
+    await lb.close();
+  }
+});

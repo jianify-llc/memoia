@@ -355,8 +355,12 @@ export async function bumpMemoryVersion(sql: Sql, scope: UserScope): Promise<num
   return Number(row.version);
 }
 
-export const identityLockSql =
-  "SELECT pg_advisory_xact_lock(hashtextextended($1::text || ':' || $2::uuid::text, 0))";
+const identityKeySql = "hashtextextended($1::text || ':' || $2::uuid::text, 0)";
+export const identityLockSql = `SELECT pg_advisory_xact_lock(${identityKeySql})`;
+
+export async function lockIdentityShared(tx: Sql, scope: UserScope): Promise<void> {
+  await tx.query(`SELECT pg_advisory_xact_lock_shared(${identityKeySql})`, [scope.projectId, scope.userId]);
+}
 
 export async function lockIdentity(tx: Sql, scope: UserScope): Promise<void> {
   await tx.query(identityLockSql, [scope.projectId, scope.userId]);

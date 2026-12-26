@@ -67,7 +67,7 @@ Fact.created_at 是首次数据库插入时间，updated_at 是最近修改时�
 
 删除消息及人工修改、删除 Fact 都是同步请求。改动、派生处理或维护登记及完成回执在一次短事务提交。请求结果未知时，先按原幂等键查询。已完成就确认，回执缺失或未完成时按原键重交原请求。同键不同请求返回冲突。人工 Fact 请求每次实际写入仍核对 expected_revision。
 
-请求最大 2 MiB，每批最多 1,000 条完整消息。模型拒绝超出上下文容量的抽取请求时，原 Fact flush 回执记录 `fact_model_input_rejected`。旧配置 `source_max_input_tokens` 和 `source_context_window_tokens` 仍可读取，抽取输出由 `source_output_reserve_tokens` 限制。固定抽取指令与 `source_material` 分开，原文和 `visual_description` 按用户资料发送。模型拒绝请求参数或凭据时，本轮不立即重发或换档。共享配置或凭据异常时，封批任务保留暂存输入和原有效期，按原任务 ID 退避后重新检查。向量请求收到 `x-should-retry: false` 时，本轮不再重发。embedding 每批默认 64，严格校验索引、条数、维度及有限数值。
+请求最大 2 MiB，每批最多 1,000 条完整消息。模型拒绝超出上下文容量的抽取请求时，原 Fact flush 回执记录 `fact_model_input_rejected`。旧配置 `source_max_input_tokens` 和 `source_context_window_tokens` 仍可读取，抽取输出由 `source_output_reserve_tokens` 限制。固定抽取指令与 `source_material` 分开，原文和 `visual_description` 按用户资料发送。模型拒绝请求参数或凭据时，本轮不立即重发或换档。共享配置或凭据异常时，封批任务保留暂存输入和原有效期，按原任务 ID 退避后重新检查。向量请求收到 `x-should-retry: false` 时，本轮不再重发。Embedding 每批默认 64，严格校验索引、条数、维度及有限数值。OpenAI 兼容的 Embedding 入口（含自定义模型）统一用 `cl100k_base` 分词，发送前按每条输入默认上限 8191 个 token 预检。Jina 和 Ollama 保持原有分词方式，默认上限均为 8192 个 token。服务配置 `embedding_max_token_size` 可显式覆盖默认上限。
 
 模型供应商额度不足时，原 Fact flush 回执记录 `fact_provider_quota_exhausted`。额度恢复后，可在原输入有效期内用同一个 Operation ID 请求重试。
 
@@ -125,7 +125,7 @@ Fact 与维护 Loop 均使用 text.verbosity=low，与思考档位、正文和�
 
 默认一级分类固定为 12 个维度：`family_of_origin`（原生家庭）、`growth_experiences`（成长经历）、`interests_hobbies`（兴趣爱好）、`friends_social`（朋友交际）、`education`（求学经历）、`spending_habits`（消费习惯）、`career_work`（职业选择）、`life_ideals`（人生理想）、`future_plans`（未来规划）、`daily_routine`（生活规律）、`family_marriage`（家庭婚姻）、`current_situation`（近期处境）。所有语言共用这些英文标识。默认描述由 `src/worker/src/default-topics.json` 双语目录统一维护，项目语言为 `zh` 时用简体中文，其余用英文。二级分类仍由现有 Loop 按需创建和复用，不新增表结构、迁移或数据库单例锁。
 
-每条画像和事件的正文优先使用支撑该条目的 Fact 的主导语言。仅在语种不明或多语混杂且没有主导语言时，才使用项目语言。`MEMOIA_CONFIG` 和项目配置的 `language` 均支持 `en`、`zh`、`zh-Hant`、`es`、`fr`、`de`、`it`、`pt-PT`、`pt-BR`、`nl`、`pl`、`sv`、`da`、`nb`、`fi`、`ja`、`ko`，忽略大小写。`zh-Hans`、`zh-CN`、`zh-SG` 按 `zh` 生效，`zh-TW`、`zh-HK`、`zh-MO` 按 `zh-Hant` 生效。项目配置保留原始 YAML，写入不支持的语言时返回 400。
+每条画像和事件的正文优先使用支撑该条目的 Fact 的主导语言。仅在语种不明或多语混杂且没有主导语言时，才使用项目语言。`MEMOIA_CONFIG` 和项目配置的 `language` 均支持 `en`、`zh`、`zh-Hant`、`es`、`fr`、`de`、`it`、`pt-PT`、`pt-BR`、`nl`、`pl`、`sv`、`da`、`nb`、`fi`、`ja`、`ko`，忽略大小写。`zh-Hans`、`zh-CN`、`zh-SG` 按 `zh` 生效，`zh-TW`、`zh-HK`、`zh-MO` 按 `zh-Hant` 生效。项目配置保留原始 YAML。省略 `language` 时继承服务默认语言，服务也未设置时使用 `en`。项目配置读写均拒绝显式指定的不支持的语言值，返回 400（`invalid_config`）。
 
 一级与二级采用两层约定：每个有事实支撑的一级维度至多维护一条保留子主题 `sub_topic="overview"`（所有语言共用英文标识），作为该维度的紧凑常驻概览（通常 2–4 句，约 300–600 字节 UTF-8），只提炼核心背景、稳定模式与有据推断，并只关联支撑总览的核心 `fact_ids`；信息尚零散时直接写入 `overview`，不硬拆成重复的一级与二级。具体人物或群体、持续兴趣、细分习惯或计划等细节在同 `topic` 下按自由 `sub_topic` 展开，供下游按需检索。与助手相处的偏好统一挂在 `topic="interests_hobbies"`、`sub_topic="interaction_preferences"`（所有语言共用英文标识），记录偏好的沟通风格、称呼、边界与对助手回应的满意点及雷区，排除仅限当次任务的临时指令和无依据猜测。`current_situation` 记录当前阶段持续面对的状态、压力源与约束，随变化更新或转入历史；单次具体经历仍留 Event。本人姓名、籍贯、母语等基础身份归入 `growth_experiences`，长期忌口与过敏归入 `daily_routine`，现居状态归入 `current_situation`。Loop 根据相关 Fact 增删和证据变化更新，优先查重并修改已有条目；明确更正也是新增历史陈述，不回写旧 Fact。所有画像均直接关联有效 Fact，不互相作为证据，也不为每次聊天重新生成全部概况。偏好是参考资料，调用方的显式设置与当前要求优先。
 

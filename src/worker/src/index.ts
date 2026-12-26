@@ -169,7 +169,10 @@ async function handleInternalDispatch(
         let runtime;
         try {
           runtime = createCloudflareRuntime(
-            Object.assign(Object.create(env), { tracing }),
+            Object.assign(Object.create(env), {
+              tracing,
+              waitUntil: ctx ? (work: Promise<void>) => ctx.waitUntil(work) : undefined,
+            }),
           );
         } catch (error) {
           const errorCode = error instanceof SourceError ? error.code : "internal_error";

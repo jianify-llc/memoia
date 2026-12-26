@@ -143,14 +143,9 @@ test("English and Chinese defaults follow project language and remain isolated",
     zh.profile_topics.find((t) => t.topic === "interests_hobbies")!.description!,
     /interaction_preferences/,
   );
-  assert.equal(
-    (
-      await getConfig(
-        runtime({ language: "en" }, { language: "unsupported" }),
-        "p",
-      )
-    ).language,
-    "en",
+  await assert.rejects(
+    getConfig(runtime({ language: "en" }, { language: "unsupported" }), "p"),
+    { code: "invalid_config", status: 400 },
   );
   const withAddon = await getConfig(
     runtime({ additional_user_profiles: [{ topic: " Service Addon " }] }),

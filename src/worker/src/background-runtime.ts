@@ -572,17 +572,6 @@ function throwForFactSendCheck(result: Exclude<FactSendCheckResult, "ok">): neve
   throw new SourceError("input_revision_changed", "Input revision changed", 409, true);
 }
 
-async function persistBindFailed(
-  port: BackgroundTaskPort,
-  taskId: string,
-  owner: BackgroundOwner,
-  state: Json | null,
-  turn: BackgroundTurnState,
-  responseId: string,
-) {
-  await port.persistBindFailedAtomic?.(taskId, owner, state, turn, responseId).catch(() => null);
-}
-
 function classifyFactSyncError(error: unknown): { code: string; retryable: boolean; manual?: boolean } {
   if (isProviderQuotaError(error)) {
     return { code: "fact_provider_quota_exhausted", retryable: true, manual: true };
@@ -835,6 +824,7 @@ async function submitFactTurnForOwner(params: {
     }
 
     const outcome = await submitBackgroundTurn({
+      waitUntil: runtime.waitUntil,
       port,
       client,
       taskId: task.id,
@@ -873,7 +863,6 @@ async function submitFactTurnForOwner(params: {
       return;
     }
     if (outcome.kind === "bind_failed") {
-      await persistBindFailed(port, task.id, owner, state, outcome.turn, outcome.responseId);
       attemptTrace.outcome = "manual";
       return;
     }
@@ -1097,6 +1086,7 @@ async function submitMaintenanceTurnForOwner(params: {
       throw new SourceError("maintenance_read_conflict", "Related memory changed", 409, true);
     }
     const outcome = await submitBackgroundTurn({
+      waitUntil: runtime.waitUntil,
       port,
       client,
       taskId: task.id,
@@ -1135,7 +1125,6 @@ async function submitMaintenanceTurnForOwner(params: {
       return;
     }
     if (outcome.kind === "bind_failed") {
-      await persistBindFailed(port, task.id, owner, state, outcome.turn, outcome.responseId);
       attemptTrace.outcome = "manual";
       return;
     }

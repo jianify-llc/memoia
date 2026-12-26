@@ -178,8 +178,9 @@ export interface BackgroundTaskPort {
   claimStart(id: string, leaseMs: number, initialTurn: BackgroundTurnState): Promise<{ task: BackgroundTaskSnapshot; owner: BackgroundOwner } | null>;
   reclaimExpiredStart(id: string, oldOwner: BackgroundOwner, leaseMs: number): Promise<{ task: BackgroundTaskSnapshot; owner: BackgroundOwner } | null>;
   markSubmitting(id: string, owner: BackgroundOwner, previousState: Record<string, unknown> | null, nextTurn: BackgroundTurnState): Promise<BackgroundTaskSnapshot | null>;
+  isUserForgotten(task: BackgroundTaskSnapshot): Promise<boolean>;
   awaitResponse(
-    id: string,
+    task: BackgroundTaskSnapshot,
     owner: BackgroundOwner,
     params: {
       responseId: string;
@@ -198,12 +199,11 @@ export interface BackgroundTaskPort {
   /** Immediately expires a running lease (preserving lease_id/run_attempts/execution_state) so Cron can reclaim prepared turns. */
   yieldExpiredLease?(id: string, owner: BackgroundOwner): Promise<boolean>;
   /** Records a known responseId as non-authoritative reconciliation evidence matching exact correlationId. */
-  recordPendingBindEvidence?(id: string, correlationId: string, responseId: string): Promise<boolean>;
+  recordPendingBindEvidence?(task: BackgroundTaskSnapshot, correlationId: string, responseId: string): Promise<boolean>;
   /** Atomically persists pendingBindResponseId and parks the task in manual(background_bind_failed). */
   persistBindFailedAtomic?(
-    id: string,
+    task: BackgroundTaskSnapshot,
     owner: BackgroundOwner,
-    previousState: Record<string, unknown> | null,
     awaitingTurn: BackgroundTurnState,
     responseId: string,
   ): Promise<BackgroundTaskSnapshot | null>;
@@ -617,6 +617,7 @@ export async function submitBackgroundTurn(params: {
   onSyncErrorUsage?: (error: InstanceType<typeof OpenAI.APIError>, turn: BackgroundTurnState) => Promise<void>;
   extractUsage?: (error: unknown) => unknown;
   bindRetries?: number;
+  waitUntil?: (work: Promise<void>) => void;
 }): Promise<BackgroundSubmitOutcome> {
   const { port, client, taskId, owner, executionState, buildRequest } = params;
   const turn = extractTurnState(executionState);
@@ -781,10 +782,11 @@ export async function submitBackgroundTurn(params: {
   const nextState = withTurnState(executionState, awaitingTurn);
   const maxBindRetries = params.bindRetries ?? 2;
   let lastError: unknown;
+  let casConflict = false;
 
   for (let attempt = 0; attempt <= maxBindRetries; attempt++) {
     try {
-      const bound = await port.awaitResponse(taskId, owner, {
+      const bound = await port.awaitResponse(marked, owner, {
         responseId,
         nextRunAt,
         executionState: {
@@ -800,15 +802,37 @@ export async function submitBackgroundTurn(params: {
       if (latest && latest.leaseId === responseId && latest.status === "model_running") {
         return { kind: "submitted", responseId, task: latest, turn: awaitingTurn };
       }
-      // Record non-authoritative reconciliation evidence keyed by exact correlationId (no write authority granted).
-      await port.recordPendingBindEvidence?.(taskId, submittingTurn.correlationId, responseId).catch(() => false);
-      return { kind: "already_in_flight", reason: "cas_conflict" };
+      if (latest?.leaseId === responseId || latest?.executionState?.pendingBindResponseId === responseId) {
+        return { kind: "already_in_flight", reason: "cas_conflict" };
+      }
+      casConflict = true;
+      break;
     } catch (error) {
       lastError = error;
     }
   }
-  await port.recordPendingBindEvidence?.(taskId, submittingTurn.correlationId, responseId).catch(() => false);
-  return { kind: "bind_failed", responseId, turn: awaitingTurn, error: lastError };
+  const pending = await port.recordPendingBindEvidence?.(marked, submittingTurn.correlationId, responseId).catch(() => false);
+  const parked = !casConflict && await port.persistBindFailedAtomic?.(marked, owner, awaitingTurn, responseId).catch(() => null);
+  if (!pending && !parked) {
+    await cancelIfForgotten(port, marked, client, responseId, params.waitUntil);
+  }
+  return casConflict
+    ? { kind: "already_in_flight", reason: "cas_conflict" }
+    : { kind: "bind_failed", responseId, turn: awaitingTurn, error: lastError };
+}
+
+// A lost lease or a missing task alone says nothing about permanent forgetting.
+// Finish the standalone read before the invocation closes its pool. Only HTTP runs detached.
+async function cancelIfForgotten(
+  port: BackgroundTaskPort,
+  task: BackgroundTaskSnapshot,
+  client: Pick<OpenAI, "responses">,
+  responseId: string,
+  waitUntil?: (work: Promise<void>) => void,
+) {
+  if (!await port.isUserForgotten(task).catch(() => false)) return;
+  const work = cancelResponseBestEffort(client, responseId, AbortSignal.timeout(5_000)).then(() => {});
+  waitUntil?.(work);
 }
 
 export type WakeupHandlerResult = {

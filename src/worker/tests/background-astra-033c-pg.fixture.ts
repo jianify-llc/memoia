@@ -796,8 +796,6 @@ test("Astra 033c final review: loopback HTTP + dual-conn PG + real entrypoints",
         buildRequest: () => ({ model: "gpt-6-luna", input: [] }),
       });
       assert.equal(bindOut.kind, "bind_failed");
-      const persisted = await realPort.persistBindFailedAtomic!(bindTask, startedBind.owner, startedBind.task.executionState, bindOut.turn, bindOut.responseId);
-      assert.ok(persisted);
       const { rows: [bRow] } = await db.query(`SELECT status, result_code, execution_state FROM memoia.queue_tasks WHERE id=$1`, [bindTask]);
       assert.equal(bRow.status, "manual");
       assert.equal(bRow.result_code, "background_bind_failed");

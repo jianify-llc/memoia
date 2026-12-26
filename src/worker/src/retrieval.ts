@@ -1,12 +1,11 @@
 import type { Runtime } from "./runtime";
 import { USAGE_HISTORY_DAYS, type Sql, type UserScope } from "./db";
 import { SourceError } from "./errors";
-import { languageSetting } from "./config";
+import { parseProjectConfig } from "./config";
 import { emitStructuredLog } from "./telemetry";
 import { type SourceObservation, sourceObservations } from "./temporal";
 import { embeddings, countBudgetTokens, getConfig as getModelConfig, type DirectQueryTarget } from "./models";
 import { encode as encodePlainTokens, decode as decodePlainTokens } from "gpt-tokenizer/encoding/o200k_base";
-import { parse as parseYaml } from "yaml";
 import { TaskLeaseLost, TaskYield } from "@jianify/legato";
 
 type Query = {
@@ -1485,24 +1484,16 @@ export async function getConfig(runtime: Runtime, projectId: string) {
   );
   if (!r.rowCount)
     throw new SourceError("project_not_found", "Project not found", 404, false);
-  return { profile_config: r.rows[0].profile_config ?? "" };
+  const profile_config = r.rows[0].profile_config ?? "";
+  parseProjectConfig(profile_config);
+  return { profile_config };
 }
 export async function updateConfig(
   runtime: Runtime,
   projectId: string,
   body: { profile_config: string },
 ) {
-  let config: any;
-  try {
-    config = parseYaml(body.profile_config);
-  } catch {
-    throw new SourceError(
-      "invalid_config",
-      "Invalid project configuration",
-      400,
-      false,
-    );
-  }
+  const { config } = parseProjectConfig(body.profile_config);
   const allowed = [
     "language",
     "llm_model",
@@ -1516,10 +1507,7 @@ export async function updateConfig(
   ];
   if (
     body.profile_config.length > 65535 ||
-    (config != null &&
-      (typeof config !== "object" ||
-        Array.isArray(config) ||
-        Object.keys(config).some((k) => !allowed.includes(k))))
+    Object.keys(config).some((k) => !allowed.includes(k))
   )
     throw new SourceError(
       "invalid_config",
@@ -1527,7 +1515,6 @@ export async function updateConfig(
       400,
       false,
     );
-  config = config ?? {};
   const validSubTopic = (v: any) =>
     typeof v === "string" ||
     (v &&
@@ -1551,7 +1538,6 @@ export async function updateConfig(
     (v.sub_topics === undefined ||
       (Array.isArray(v.sub_topics) && v.sub_topics.every(validSubTopic)));
   if (
-    !languageSetting.safeParse(config.language).success ||
     ["llm_model", "fact_llm_model"].some(
       (k) =>
         config[k] != null &&

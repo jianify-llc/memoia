@@ -149,7 +149,7 @@ const spanId = "1234567890abcdef";
 const rootToken = "synthetic-root-bearer-canary";
 const projectToken = "sk-project_slug-secret";
 test("service and PATCH accept the same languages and resolve stored YAML without rewriting it", async () => {
-  let stored = "language: legacy";
+  let stored = "reasoning_effort: high";
   let writes = 0;
   const runtime = {
     env: { MEMOIA_CONFIG: '{"language":"pt-br"}' },
@@ -165,7 +165,7 @@ test("service and PATCH accept the same languages and resolve stored YAML withou
           return { rowCount: 1 };
         }
         assert.ok(sql.startsWith("SELECT profile_config"));
-        return { rows: [{ profile_config: stored }] };
+        return { rows: [{ profile_config: stored }], rowCount: 1 };
       },
     },
   } as unknown as Runtime;
@@ -175,7 +175,11 @@ test("service and PATCH accept the same languages and resolve stored YAML withou
     headers: { Authorization: `Bearer ${projectToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ profile_config }),
   }, runtime.env);
+  const get = () => app.request("/api/project/config", {
+    headers: { Authorization: `Bearer ${projectToken}` },
+  }, runtime.env);
   const snapshot = () => getConfigSnapshot(runtime, "project_slug");
+  assert.equal((await getConfigSnapshot({ ...runtime, env: { ...runtime.env, MEMOIA_CONFIG: "{}" } }, "project_slug")).config.language, "en");
   assert.equal((await snapshot()).config.language, "pt-BR");
   const canonical = ["en", "zh", "zh-Hant", "es", "fr", "de", "it", "pt-PT", "pt-BR",
     "nl", "pl", "sv", "da", "nb", "fi", "ja", "ko"];
@@ -194,6 +198,7 @@ test("service and PATCH accept the same languages and resolve stored YAML withou
     assert.deepEqual(result.config.profile_topics.map(({ topic, description }) => ({ topic, description })),
       (expected === "zh" ? topics.zh : topics.en).map(({ topic, description }) => ({ topic, description })));
   }
+  assert.deepEqual(await (await get()).json(), { profile_config: stored });
   const validWrites = writes;
   for (const language of ["unknown", "pt", "zh_US", "en-US", "", null, 42, ["fr"]]) {
     const json = JSON.stringify({ language });
@@ -201,6 +206,11 @@ test("service and PATCH accept the same languages and resolve stored YAML withou
     const response = await patch(json);
     assert.equal(response.status, 400, json);
     assert.equal((await response.json() as any).detail.code, "invalid_config");
+    stored = json;
+    await assert.rejects(snapshot, { code: "invalid_config", status: 400 });
+    const read = await get();
+    assert.equal(read.status, 400, json);
+    assert.equal((await read.json() as any).detail.code, "invalid_config");
   }
   assert.equal(writes, validWrites);
 });

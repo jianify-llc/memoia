@@ -1,6 +1,6 @@
 import { TaskLeaseLost, TaskRepository, type BackgroundOwner, type TaskRecord } from "@jianify/legato";
 import type { QueryResultRow } from "pg";
-import type { Database, Sql } from "./db.js";
+import { lockIdentityShared, type Database, type Sql } from "./db.js";
 import type { BackgroundTaskPort, BackgroundTaskSnapshot, BackgroundTurnState } from "./openai-background.js";
 import { hasHandledWebhookId, withHandledWebhookId, withTurnState } from "./openai-background.js";
 
@@ -156,9 +156,20 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
       );
       return saved ? toBackgroundSnapshot(saved) : null;
     },
-    async awaitResponse(id, owner, params) {
-      const handedOff = await maintenanceTasks.awaitBackgroundResponseInTx(db, id, owner, params);
-      return handedOff ? toBackgroundSnapshot(handedOff) : null;
+    async isUserForgotten({ projectId, userId }) {
+      const result = await db.query(
+        "SELECT 1 FROM memoia.memory_user_tombstones WHERE project_id=$1 AND user_id=$2",
+        [projectId, userId],
+      );
+      return result.rowCount === 1;
+    },
+    async awaitResponse(task, owner, params) {
+      return db.transaction(async (tx) => {
+        // Serialize first publication with forgetUser before touching the task row.
+        await lockIdentityShared(tx, task);
+        const handedOff = await maintenanceTasks.awaitBackgroundResponseInTx(tx, task.id, owner, params);
+        return handedOff ? toBackgroundSnapshot(handedOff) : null;
+      });
     },
     async claimResponse(id, responseId, requestedLeaseMs, options) {
       const webhookId =
@@ -288,22 +299,27 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
         return failed ? toBackgroundSnapshot(failed) : null;
       });
     },
-    async recordPendingBindEvidence(id, correlationId, responseId) {
-      // Strictly non-authoritative evidence update: never grants lease ownership or changes status/run_attempts.
-      const res = await db.query(
-        `UPDATE memoia.queue_tasks
-            SET execution_state = jsonb_set(coalesce(execution_state, '{}'::jsonb), '{pendingBindResponseId}', to_jsonb($3::text)),
-                updated_at = clock_timestamp()
-          WHERE id = $1
-            AND execution_mode = 'background'
-            AND status <> 'succeeded'
-            AND execution_state->'backgroundTurn'->>'correlationId' = $2`,
-        [id, correlationId, responseId],
-      );
-      return (res.rowCount ?? 0) > 0;
-    },
-    async persistBindFailedAtomic(id, owner, previousState, awaitingTurn, responseId) {
+    async recordPendingBindEvidence(task, correlationId, responseId) {
       return db.transaction(async (tx) => {
+        await lockIdentityShared(tx, task);
+        // Strictly non-authoritative evidence update: never grants lease ownership or changes status/run_attempts.
+        const res = await tx.query(
+          `UPDATE memoia.queue_tasks
+              SET execution_state = jsonb_set(coalesce(execution_state, '{}'::jsonb), '{pendingBindResponseId}', to_jsonb($3::text)),
+                  updated_at = clock_timestamp()
+            WHERE id = $1
+              AND execution_mode = 'background'
+              AND status <> 'succeeded'
+              AND execution_state->'backgroundTurn'->>'correlationId' = $2`,
+          [task.id, correlationId, responseId],
+        );
+        return (res.rowCount ?? 0) > 0;
+      });
+    },
+    async persistBindFailedAtomic(task, owner, awaitingTurn, responseId) {
+      return db.transaction(async (tx) => {
+        await lockIdentityShared(tx, task);
+        const { id } = task;
         const current = await maintenanceTasks.readInTx(tx, id, true);
         if (!current || current.executionMode !== "background") return null;
         const currentTurn = current.executionState?.backgroundTurn as BackgroundTurnState | undefined;

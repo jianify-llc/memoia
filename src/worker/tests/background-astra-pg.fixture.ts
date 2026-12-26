@@ -853,14 +853,6 @@ test("Astra 2-12: comprehensive isolated PG17 fault regressions", async () => {
         buildRequest: () => ({ model: "gpt-6-luna", input: [] }),
       });
       assert.equal(bindOutcome.kind, "bind_failed");
-      const { responseId: _r, nextCheckAt: _n, ...subBase } = bindOutcome.turn;
-      await realPort.saveCheckpoint(
-        bindTaskId,
-        startedBind.owner,
-        { backgroundTurn: { ...subBase, phase: "submitting" } },
-        { backgroundTurn: bindOutcome.turn, pendingBindResponseId: bindOutcome.responseId },
-      );
-      await realPort.fail(bindTaskId, startedBind.owner, { code: "background_bind_failed", retryable: false, manual: true });
       const { rows: [bfRow] } = await db.query(`SELECT status, result_code, execution_state FROM memoia.queue_tasks WHERE id=$1`, [bindTaskId]);
       assert.equal(bfRow.status, "manual");
       assert.equal(bfRow.result_code, "background_bind_failed");

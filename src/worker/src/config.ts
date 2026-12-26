@@ -1,3 +1,4 @@
+import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { SourceError } from "./errors.js";
 
@@ -43,10 +44,24 @@ const languageTags = new Map<string, (typeof languages)[number]>([
   ["zh-hans", "zh"], ["zh-cn", "zh"], ["zh-sg", "zh"],
   ["zh-tw", "zh-Hant"], ["zh-hk", "zh-Hant"], ["zh-mo", "zh-Hant"],
 ]);
-export function normalizeLanguage(value: unknown) {
+function normalizeLanguage(value: unknown) {
   return typeof value === "string" ? languageTags.get(value.toLowerCase()) : undefined;
 }
-export const languageSetting = z.preprocess(normalizeLanguage, z.enum(languages)).optional();
+const languageSetting = z.preprocess(normalizeLanguage, z.enum(languages)).optional();
+
+/** Validate the same YAML on read and write. Keep the original text for storage and GET. */
+export function parseProjectConfig(raw: string | null) {
+  let config;
+  try {
+    config = parseYaml(raw ?? "") ?? {};
+  } catch {
+    throw new SourceError("invalid_config", "Invalid project configuration");
+  }
+  const language = languageSetting.safeParse(config.language);
+  if (typeof config !== "object" || Array.isArray(config) || !language.success)
+    throw new SourceError("invalid_config", "Invalid project configuration");
+  return { config, language: language.data };
+}
 
 const serviceConfig = z
   .object({

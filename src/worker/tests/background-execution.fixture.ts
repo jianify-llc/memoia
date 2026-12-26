@@ -188,8 +188,9 @@ function memoryPort(initial: BackgroundTaskSnapshot): BackgroundTaskPort & {
       task = { ...task, executionState: withTurnState(task.executionState, nextTurn) };
       return { ...task };
     },
+    async isUserForgotten() { return port.userForgotten; },
     async awaitResponse(
-      id: string,
+      { id }: BackgroundTaskSnapshot,
       owner: BackgroundOwner,
       params: { responseId: string; nextRunAt: Date; executionState?: { previous: Record<string, unknown> | null; next: Record<string, unknown> } },
     ) {
@@ -672,6 +673,114 @@ test("prepared takeover race sends only once; submitting crash and missing phase
   assert.equal(await port.claimResponse(port.task.id, tempLease, 60_000), null);
 });
 
+test("all first writes lock the user before the task, including the final FOR UPDATE recovery", async () => {
+  const row = makeSimTaskRow();
+  const task = (await createLegatoBackgroundPort(createTransactionalSimDb({ task: row }).db as never).readTask(row.id))!;
+  const owner = { leaseId: crypto.randomUUID(), runAttempt: 1 };
+  const responseId = "resp_first_write";
+  const turn = task.executionState!.backgroundTurn as BackgroundTurnState;
+  const transactions: string[][] = [];
+  const port = createLegatoBackgroundPort({
+    async transaction(fn: (tx: unknown) => Promise<unknown>) {
+      const statements: string[] = [];
+      transactions.push(statements);
+      return fn({
+        async query(sql: string, values: unknown[]) {
+          if (sql.includes("pg_advisory_xact_lock_shared")) {
+            assert.deepEqual(values, ["proj-dedup", row.user_id]);
+            statements.push("shared");
+          } else {
+            assert.match(sql, /queue_tasks/);
+            assert.equal(values[0], row.id);
+            statements.push(sql.includes("FOR UPDATE") ? "lock row" : "update");
+          }
+          return { rowCount: 0, rows: [] };
+        },
+      });
+    },
+  } as never);
+  await port.awaitResponse(task, owner, { responseId, nextRunAt: new Date() });
+  await port.recordPendingBindEvidence!(task, turn.correlationId, responseId);
+  await port.persistBindFailedAtomic!(task, owner, turn, responseId);
+  assert.deepEqual(transactions, [["shared", "update"], ["shared", "update"], ["shared", "lock row"]]);
+});
+
+test("late successful POST cancels only an unrecorded response for a committed forgotten identity", async (t) => {
+  for (const scenario of [
+    "forgotten", "already bound", "lease takeover", "new turn", "tombstone read error",
+    "pending saved", "final write saved", "final write missed", "cancel failed",
+  ]) {
+    await t.test(scenario, async () => {
+      const turn = createInitialFactTurn({
+        config: fixtureConfig(), appendId: crypto.randomUUID(), inputRevision: "0", appendGeneration: "1",
+      });
+      const taskId = crypto.randomUUID();
+      const userId = crypto.randomUUID();
+      const port = memoryPort({
+        id: taskId, type: "fact_flush", projectId: "project", userId, executionMode: "background",
+        status: "pending", runAttempts: 0, failureCount: 0, leaseId: null, leaseExpiresAt: null,
+        nextRunAt: new Date(), executionState: null,
+      });
+      const start = (await port.claimStart(taskId, 60_000, turn))!;
+      const responseId = "resp_late_success";
+      const finalWrite = scenario.startsWith("final write");
+      const calls: string[] = [];
+      const scheduled: Promise<void>[] = [];
+      const cancelled: string[] = [];
+      const scopes: string[][] = [];
+      port.awaitResponse = async () => {
+        if (finalWrite) throw new Error("bind failed");
+        return null;
+      };
+      port.readTask = async () => {
+        if (scenario === "already bound") return { ...port.task, status: "model_running", leaseId: responseId };
+        if (scenario === "lease takeover") return { ...port.task, leaseId: crypto.randomUUID() };
+        if (scenario === "new turn") return { ...port.task, executionState: null };
+        return null;
+      };
+      port.recordPendingBindEvidence = async () => {
+        calls.push("pending");
+        return scenario === "pending saved";
+      };
+      port.persistBindFailedAtomic = async () => {
+        calls.push("final");
+        return scenario === "final write saved" ? port.task : null;
+      };
+      port.isUserForgotten = async (task) => {
+        calls.push("tombstone");
+        scopes.push([task.projectId, task.userId]);
+        if (scenario === "tombstone read error") throw new Error("database unavailable");
+        return scenario !== "lease takeover" && scenario !== "new turn";
+      };
+      const outcome = await submitBackgroundTurn({
+        port, taskId, owner: start.owner, executionState: start.task.executionState, bindRetries: 0,
+        client: { responses: {
+          create: async () => ({ id: responseId, status: "queued" }),
+          cancel: async (id: string) => {
+            cancelled.push(id);
+            if (scenario === "cancel failed") throw new Error("unavailable");
+            return { id, status: "cancelled" };
+          },
+        } as never },
+        waitUntil: (work) => scheduled.push(work),
+        buildRequest: () => ({ model: "gpt-6.1-terra", input: [] }),
+      });
+      await Promise.all(scheduled);
+      assert.equal(outcome.kind, scenario === "already bound" ? "submitted" : finalWrite ? "bind_failed" : "already_in_flight");
+      const checkForgotten = !["already bound", "pending saved", "final write saved"].includes(scenario);
+      assert.deepEqual(calls, [
+        ...(scenario === "already bound" ? [] : ["pending"]),
+        ...(finalWrite ? ["final"] : []),
+        ...(checkForgotten ? ["tombstone"] : []),
+      ]);
+      assert.deepEqual(scopes, checkForgotten ? [["project", userId]] : []);
+      const cancel = ["forgotten", "final write missed", "cancel failed"].includes(scenario);
+      assert.equal(scheduled.length, cancel ? 1 : 0);
+      assert.deepEqual(cancelled, cancel ? [responseId] : []);
+    });
+  }
+});
+
 test("unknown submit network error never resends; bind failure retries binding same responseId", async () => {
   const turn = createInitialFactTurn({
     config: fixtureConfig(),
@@ -1149,6 +1258,7 @@ function createTransactionalSimDb(initial: {
   ) {
     const run = async () => {
       const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized.startsWith("SELECT pg_advisory_xact_lock_shared(")) return { rows: [{}], rowCount: 1 };
       const now = new Date();
 
       if (normalized.includes("FROM memoia.queue_tasks t JOIN memoia.memory_operations o")) {
@@ -1869,7 +1979,6 @@ test("handledWebhookIds: real two-append production path (R1 -> next append -> R
   const blob1Id = crypto.randomUUID();
   const blob2Id = crypto.randomUUID();
   const corr1 = crypto.randomUUID();
-  const now = new Date();
   const sim = createTransactionalSimDb({
     task: makeSimTaskRow({
       id: taskId,
@@ -1968,27 +2077,6 @@ test("handledWebhookIds: real two-append production path (R1 -> next append -> R
       norm.includes("UPDATE memoia.billings")
     ) {
       return { rows: [{ id: String(values?.[4] ?? "evt") }], rowCount: 1 };
-    }
-    if (norm.includes("SET status='model_running',lease_id=$4")) {
-      const [id, leaseId, runAttempt, respId, nextRunAt, , , nextStateJson] = values as [
-        string, string, number, string, Date, unknown, unknown, string,
-      ];
-      const cur = sim.getRow();
-      assert.equal(cur.id, id);
-      assert.equal(cur.lease_id, leaseId);
-      assert.equal(cur.run_attempts, runAttempt);
-      const next: SimTaskRow = {
-        ...cur,
-        status: "model_running",
-        lease_id: respId,
-        lease_expires_at: null,
-        started_at: null,
-        next_run_at: nextRunAt,
-        execution_state: JSON.parse(nextStateJson),
-        updated_at: now,
-      };
-      sim.setRow(() => next);
-      return { rows: [{ ...next, failure_count: 0, last_failure: null }], rowCount: 1 };
     }
     return null;
   };
@@ -2291,7 +2379,7 @@ test("handledWebhookIds: non-accepted deliveries never record, lifecycle transit
   assert.deepEqual(sim.getRow().execution_state?.handledWebhookIds, ["msg_1"]);
 
   // recordPendingBindEvidence preserves handledWebhookIds.
-  assert.equal(await port.recordPendingBindEvidence!(taskRow.id, corrId, "resp_pending_2"), true);
+  assert.equal(await port.recordPendingBindEvidence!(claim1.task, corrId, "resp_pending_2"), true);
   assert.deepEqual(sim.getRow().execution_state?.handledWebhookIds, ["msg_1"]);
 
   // yieldExpiredLease preserves handledWebhookIds.
