@@ -7,6 +7,46 @@ const userId = "00000000-0000-0000-0000-000000000001";
 const factId = "00000000-0000-0000-0000-000000000002";
 const blobId = "00000000-0000-0000-0000-000000000003";
 
+test("vector fallback warns once per search without exposing queries or credentials", async (t) => {
+  const scope = { userId, projectId: "alpha" };
+  const input = { query: "private-query-서울", exclude_fact_ids: [factId] };
+  const logs: string[] = [];
+  t.mock.method(console, "warn", (line: string) => logs.push(line));
+  const query = async (sql: string) => {
+    if (sql.startsWith("SELECT profile_config")) return { rows: [{ profile_config: null }] };
+    if (sql.includes("FROM memoia.users")) return { rows: [{}] };
+    return { rows: [] };
+  };
+  const env = {
+    OPENAI_API_KEY: "",
+    EMBEDDING_API_KEY: "private-key", EMBEDDING_BASE_URL: "https://fixture.invalid/v1",
+    MEMOIA_CONFIG: '{"embedding_provider":"jina"}',
+  };
+  const runtime = { env, db: { query }, deadline: Date.now() + 30_000 } as unknown as Runtime;
+  const sent = t.mock.method(globalThis, "fetch", async () => new Response(input.query, { status: 503 }));
+  const empty = { facts: [], events: [], profiles: [] };
+  assert.deepEqual(await search({ ...runtime, env: {
+    ...env, MEMOIA_CONFIG: '{"enable_event_embedding":false}',
+  } }, scope, input), empty);
+  assert.equal(sent.mock.callCount(), 0);
+  assert.deepEqual(await search(runtime, scope, input), empty);
+  sent.mock.mockImplementation(async () => new Response(null, { status: 401 }));
+  await assert.rejects(search(runtime, scope, input), { code: "query_configuration", status: 422 });
+  assert.deepEqual(await search(runtime, scope, input, true), empty);
+  const timer = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 8000 ? timer.signal : timeout(ms));
+  sent.mock.mockImplementation(async () => {
+    timer.abort(new DOMException(input.query, "TimeoutError"));
+    throw timer.signal.reason;
+  });
+  assert.deepEqual(await search(runtime, scope, input), empty);
+  assert.deepEqual(logs.map(line => JSON.parse(line)),
+    ["disabled", "upstream_error", "config_rejected", "timeout"].map(reason => ({
+      event: "retrieval_vector_degraded", reason, project_id: "alpha",
+    })));
+});
+
 test("direct retrieval checks the target's vectors in the account read and meters only sent requests", async (t) => {
   const scope = { userId, projectId: "alpha" };
   const checks: Array<{ sql: string; values: unknown[] }> = [];

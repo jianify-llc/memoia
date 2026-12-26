@@ -387,7 +387,7 @@ function compactError(payload: LogFields) {
 
 export function emitStructuredLog(
   payload: Record<string, unknown>,
-  level: "info" | "error" = "info",
+  level: "info" | "warn" | "error" = "info",
 ): void {
   diagnose(() => {
     const context = currentAppTrace();
@@ -427,8 +427,9 @@ export function emitStructuredLog(
         }
       }
       if (bytes > budget[allowance]) {
-        if (!budget.exhausted[level]) {
-          budget.exhausted[level] = true;
+        const bucket = level === "error" ? "error" : "info";
+        if (!budget.exhausted[bucket]) {
+          budget.exhausted[bucket] = true;
           console[level](JSON.stringify({
             log_budget_exhausted: true, dropped_level: level, event: cleanSingleLine(header.event, 64),
             provider_call_id: cleanSingleLine(header.provider_call_id, 64),

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { normalizeExtraction, validateFactTime } from "../src/temporal";
+import { normalizeExtraction, validateFacts, validateFactTime } from "../src/temporal";
 import factSchema from "../src/fact-schema.json";
 const messages = [
   {
@@ -48,6 +48,23 @@ test("normalizes any_of/all_of and keeps only supplied user buckets", () => {
     ),
   );
 });
+test("time evidence accepts canonically equivalent text without changing the source or quote", () => {
+  const { any_of, ...entry } = fact();
+  for (const phrase of ["l'été", "Büro", "Mañana", "coração", "Świeża", "泳いだ", "서울"]) {
+    const nfd = phrase.normalize("NFD");
+    assert.notEqual(nfd, phrase);
+    for (const [source, expression] of [[nfd, phrase], [phrase, nfd]]) {
+      const message = { ...messages[0], content: `…${source}…` };
+      const fact_time = { ...entry.fact_time, evidence: [{ message_id: "a", expression }] };
+      const [validated] = validateFacts({
+        facts: [{ ...entry, fact_time, support_groups: [any_of[0].all_of] }],
+      }, [message]);
+      assert.equal(message.content, `…${source}…`);
+      assert.equal(validated.fact_time?.evidence[0].expression, expression);
+    }
+  }
+});
+
 test("rejects time anchors outside evidence and invented quotes", () => {
   const invalid = [
     { ...fact(), any_of: [{ all_of: ["b"] }] },

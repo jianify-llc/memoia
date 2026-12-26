@@ -1,6 +1,8 @@
 import type { Runtime } from "./runtime";
 import { USAGE_HISTORY_DAYS, type Sql, type UserScope } from "./db";
 import { SourceError } from "./errors";
+import { languageSetting } from "./config";
+import { emitStructuredLog } from "./telemetry";
 import { type SourceObservation, sourceObservations } from "./temporal";
 import { embeddings, countBudgetTokens, getConfig as getModelConfig, type DirectQueryTarget } from "./models";
 import { encode as encodePlainTokens, decode as decodePlainTokens } from "gpt-tokenizer/encoding/o200k_base";
@@ -265,10 +267,14 @@ async function queryVector(
     beforeRequest?: () => void;
   } = {},
 ): Promise<string | null> {
+  function degraded(reason: "disabled" | "timeout" | "upstream_error" | "config_rejected") {
+    emitStructuredLog({ event: "retrieval_vector_degraded", reason, project_id: scope.projectId }, "warn");
+    return null;
+  }
   const config = await getModelConfig(runtime, scope.projectId);
-  if (!config.enable_event_embedding) return null;
+  if (!config.enable_event_embedding) return degraded("disabled");
+  const timer = AbortSignal.timeout(8000);
   try {
-    const timer = AbortSignal.timeout(8000);
     const signal = runtime.signal
       ? AbortSignal.any([runtime.signal, timer])
       : timer;
@@ -287,7 +293,7 @@ async function queryVector(
     if (error instanceof TaskYield || error instanceof TaskLeaseLost) throw error;
     if (runtime.signal?.aborted) throw error;
     if (options.allowLexicalFallback && error instanceof SourceError &&
-        error.code === "embedding_configuration_rejected") return null;
+        error.code === "embedding_configuration_rejected") return degraded("config_rejected");
     const status = error?.status;
     if (
       (error instanceof SourceError &&
@@ -303,7 +309,8 @@ async function queryVector(
         422,
         false,
       );
-    return null;
+    const timedOut = timer.aborted || Date.now() >= runtime.deadline || error?.name === "TimeoutError";
+    return degraded(timedOut ? "timeout" : "upstream_error");
   }
 }
 async function semanticRank(
@@ -1544,6 +1551,7 @@ export async function updateConfig(
     (v.sub_topics === undefined ||
       (Array.isArray(v.sub_topics) && v.sub_topics.every(validSubTopic)));
   if (
+    !languageSetting.safeParse(config.language).success ||
     ["llm_model", "fact_llm_model"].some(
       (k) =>
         config[k] != null &&

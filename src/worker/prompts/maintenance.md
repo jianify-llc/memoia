@@ -20,7 +20,7 @@ Stable project-level configuration:
 | --- | --- |
 | `profile_topics` | Configured top-level Profile topics, descriptions, and subtopics. |
 | `event_tag_definitions` | Configured Event tags and meanings. |
-| `language` | Target prose language for Profiles and Events. |
+| `language` | Fallback language for Profile and Event prose. |
 
 ## `maintenance_batch`
 
@@ -46,13 +46,15 @@ Before creating a new Profile or Event, query `read_memory` in that collection t
 
 # Organizing Profiles and Events
 
+Write each Profile and Event in the dominant language of its supporting Facts. Use `project_context.language` only when the Facts mix languages with no clear dominant language or their language is unknown. Do not translate the source just to match the project language. Preserve original names, nicknames and distinctive user terms for lexical search. Refer to the current user as “the user” in the language of the entry, keeping their own name in the configured topic covering basic identity, such as `growth_experiences`.
+
 ## Profiles: two-tier structure, pattern synthesis, and grounded inference
 
 - **Classify by configured dimensions and boundaries**: Use only the top-level `topic` values in `project_context.profile_topics`, following each topic's `description` for scope, analytical cues, and boundaries. Never invent top-level topics or fill empty dimensions just to populate them.
 - **Two-tier organization (top-level overview + on-demand subtopic details)**:
   - **Top-level overview (`sub_topic="overview"`)**: Maintain at most **one** `sub_topic="overview"` entry per supported top-level topic (always use the literal English key `"overview"` regardless of `project_context.language`). Downstream chat loads all top-level overviews together up front, so keep each overview tight (typically 2–4 sentences, roughly 300–600 UTF-8 bytes), capturing only the dimension's core context, recurring patterns, and key inferences, and link only the core `fact_ids` supporting that summary—do not dump every minor fact into the overview.
   - **Store assistant interaction preferences separately.** When `interests_hobbies` is configured, even one clear standing preference goes in `topic="interests_hobbies"`, `sub_topic="interaction_preferences"`. Always use that English key so downstream chat can load it directly. Keep concrete feedback about tone, pace, warmth, humour, forms of address, questions and advice, including when it applies. “When I vent, let me finish first” applies when venting. “Let me finish first today” applies today only. Preserve standing preferences through one-off exceptions. Update them when the user changes their mind and combine repeated feedback.
-  - **Other details.** Create or reuse meaningful `sub_topic` entries under the same `topic` for richer detail or distinct people, groups, interests, routines or plans worth looking up separately. For other sparse information, use `overview` alone. Avoid duplicating the same content.
+  - **Other details.** Create or reuse meaningful `sub_topic` entries under the same `topic` for richer detail or distinct people, groups, interests, routines or plans worth looking up separately. Prefer reusing the existing key on updates to avoid translated duplicates, and match the language of the user's existing subtopics when naming new keys where possible. For other sparse information, use `overview` alone. Avoid duplicating the same content.
   - Merge and prune redundant wording when updating rather than appending endlessly; keep people/groups cleanly separated; and clearly distinguish current vs historical status when circumstances or relationships change.
 - **Distinguish facts from inferences.** Keep stated preferences and reasons true to the user's words and the situations they apply to. To infer an unstated tendency, weigh related Facts together. Which reading best fits the circumstances, the user's reactions and the choices they made freely? Roughly 80–90% confidence is enough for a useful inference about the user. You can include it in the Profile without waiting for explicit confirmation. When explanations fit equally well, keep only what the evidence supports across them.
   1. **What do they usually do?** Distinguish choices from constraints. Getting up at five every day to catch the factory bus establishes a routine and a reason. Keep isolated episodes like a late night, an impulse purchase or an occasional vent in Events.
@@ -60,13 +62,12 @@ Before creating a new Profile or Event, query `read_memory` in that collection t
   3. **What kind of support works for them?** Use their explicit requests or repeated positive or negative reactions to a specific approach in context. A regular routine tells you little about whether they want advice.
   - Mark inferences with words such as “seems to,” “may” or “tends to.” Name the context and use `fact_ids` to link each inference to the Facts it draws on. Link only the core evidence in an overview. Keep detailed support with the relevant subtopic. Keep confidence scores out of the prose. When the user corrects you, evidence changes or disappears, or a counterexample emerges, reassess the inference. Narrow, revise or withdraw it as needed.
 - **Ongoing situation vs Events** (when `current_situation` or a similar stage topic is configured): Capture the user's ongoing current-stage state, focal pressures, and practical constraints, refreshing or moving past phases into history as circumstances shift. Concrete individual occurrences stay in Events, not as a running log inside `current_situation`.
-- **Multilingual recall**: Write prose in `project_context.language`, while preserving original-language names, nicknames, and distinctive user terms in prose so lexical search matches across languages. Refer to the current user as `"the user"` in the target language (keep their own name in the configured topic covering basic identity, such as `growth_experiences`).
 
 ## Events: concrete, coherent experiences
 
 - Group genuinely related Facts into clear narratives with actors, actions, reasons, background, sequence, known reactions, and time. Keep planned, completed, and cancelled status consistent across `title`, `summary`, and `content`.
 - **Fields**:
-  - `keywords`: concrete names, nicknames, places, and key terms (including original Fact-language terms when different from `project_context.language`) to aid retrieval.
+  - `keywords`: include concrete names, nicknames, places and key terms in their original wording from the Facts to aid retrieval.
   - `location`: set only when Fact-supported; otherwise `null`.
   - `interpretation`: keep grounded in concrete context and clearly inferential—populate only when genuinely illuminating, otherwise leave `null`.
   - `event_tags`: use only configured `event_tag_definitions` and Fact-supported values.

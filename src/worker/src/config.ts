@@ -34,9 +34,23 @@ const stringMap = z.record(z.string(), z.string()).nullish();
 export const EMBEDDING_DIMENSIONS = 1536;
 export const JINA_EMBEDDING_MODEL = "jina-embeddings-v4";
 
+const languages = [
+  "en", "zh", "zh-Hant", "es", "fr", "de", "it", "pt-PT", "pt-BR",
+  "nl", "pl", "sv", "da", "nb", "fi", "ja", "ko",
+] as const;
+const languageTags = new Map<string, (typeof languages)[number]>([
+  ...languages.map((tag) => [tag.toLowerCase(), tag] as const),
+  ["zh-hans", "zh"], ["zh-cn", "zh"], ["zh-sg", "zh"],
+  ["zh-tw", "zh-Hant"], ["zh-hk", "zh-Hant"], ["zh-mo", "zh-Hant"],
+]);
+export function normalizeLanguage(value: unknown) {
+  return typeof value === "string" ? languageTags.get(value.toLowerCase()) : undefined;
+}
+export const languageSetting = z.preprocess(normalizeLanguage, z.enum(languages)).optional();
+
 const serviceConfig = z
   .object({
-    language: z.enum(["en", "zh"]).optional(),
+    language: languageSetting,
     use_timezone: z
       .string()
       .refine((zone) => {

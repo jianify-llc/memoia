@@ -133,7 +133,7 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
   context.config = {
     llm_model: "gpt-6-luna",
     reasoning_effort: "high",
-    language: "en",
+    language: "pt-BR",
     embedding_model: "text-embedding-3-small",
     embedding_dim: 1536,
     embedding_provider: "openai",
@@ -287,6 +287,7 @@ test("final HTTP keeps instructions, caches one public prefix, and continues nat
       requests[0].input[0].content[1].text,
       /^<project_context source="memoia">/,
     );
+    assert.match(requests[0].input[0].content[1].text, /"language":"pt-BR"/);
     assert.ok(!requests[0].input[0].content[1].text.includes("reference_time"));
     assert.deepEqual(requests[0].input[0].content[1].prompt_cache_breakpoint, {
       mode: "explicit",

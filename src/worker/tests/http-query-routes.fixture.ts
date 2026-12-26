@@ -10,6 +10,9 @@ import pg from "pg";
 import { Database, DatabaseUnavailableError, InactiveUserError, LeaseLostError } from "../src/db.js";
 import { SourceError } from "../src/errors.js";
 import { pythonHash } from "../src/canonical.js";
+import { readServiceConfig } from "../src/config.js";
+import { getConfigSnapshot } from "../src/models.js";
+import topics from "../src/default-topics.json";
 
 const user = "12345678-1234-1234-1234-123456789abc";
 const append = "abcdefab-cdef-abcd-efab-cdefabcdefab";
@@ -145,6 +148,63 @@ const traceId = "0123456789abcdef0123456789abcdef";
 const spanId = "1234567890abcdef";
 const rootToken = "synthetic-root-bearer-canary";
 const projectToken = "sk-project_slug-secret";
+test("service and PATCH accept the same languages and resolve stored YAML without rewriting it", async () => {
+  let stored = "language: legacy";
+  let writes = 0;
+  const runtime = {
+    env: { MEMOIA_CONFIG: '{"language":"pt-br"}' },
+    ownsDatabase: false,
+    db: {
+      async query(sql: string, params: string[]) {
+        if (sql.includes("SELECT project_id,project_secret"))
+          return { rows: [{ project_id: "project_slug", project_secret: projectToken }] };
+        assert.equal(params[0], "project_slug");
+        if (sql.startsWith("UPDATE memoia.projects")) {
+          writes++;
+          stored = params[1];
+          return { rowCount: 1 };
+        }
+        assert.ok(sql.startsWith("SELECT profile_config"));
+        return { rows: [{ profile_config: stored }] };
+      },
+    },
+  } as unknown as Runtime;
+  const app = createApp(() => runtime);
+  const patch = (profile_config: string) => app.request("/api/project/config", {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${projectToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ profile_config }),
+  }, runtime.env);
+  const snapshot = () => getConfigSnapshot(runtime, "project_slug");
+  assert.equal((await snapshot()).config.language, "pt-BR");
+  const canonical = ["en", "zh", "zh-Hant", "es", "fr", "de", "it", "pt-PT", "pt-BR",
+    "nl", "pl", "sv", "da", "nb", "fi", "ja", "ko"];
+  const aliases = {
+    "zh-Hans": "zh", "zh-CN": "zh", "zh-SG": "zh", "zh-TW": "zh-Hant",
+    "zh-HK": "zh-Hant", "zh-MO": "zh-Hant", "zh-hant": "zh-Hant",
+    "pt-br": "pt-BR", "pt-pt": "pt-PT", "ZH-hAnS": "zh", JA: "ja",
+  };
+  for (const [language, expected] of [...canonical.map(tag => [tag, tag]), ...Object.entries(aliases)]) {
+    assert.equal(readServiceConfig(JSON.stringify({ language })).language, expected);
+    const yaml = `language: ${language} # keep comments`;
+    assert.equal((await patch(yaml)).status, 204, language);
+    const result = await snapshot();
+    assert.equal(result.stored, yaml);
+    assert.equal(result.config.language, expected);
+    assert.deepEqual(result.config.profile_topics.map(({ topic, description }) => ({ topic, description })),
+      (expected === "zh" ? topics.zh : topics.en).map(({ topic, description }) => ({ topic, description })));
+  }
+  const validWrites = writes;
+  for (const language of ["unknown", "pt", "zh_US", "en-US", "", null, 42, ["fr"]]) {
+    const json = JSON.stringify({ language });
+    assert.throws(() => readServiceConfig(json), { code: "service_configuration_invalid", status: 503 });
+    const response = await patch(json);
+    assert.equal(response.status, 400, json);
+    assert.equal((await response.json() as any).detail.code, "invalid_config");
+  }
+  assert.equal(writes, validWrites);
+});
+
 const env = {
   ACCESS_TOKEN: rootToken,
   OPENAI_API_KEY: "unused",

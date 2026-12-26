@@ -242,7 +242,8 @@ export function validateFacts(raw: unknown, messages: SourceMessage[]): Fact[] {
       fact.fact_time &&
       (!supportedFactTime(fact.fact_time, fact.support_groups) ||
         fact.fact_time.evidence.some(
-          (e: any) => !byId.get(e.message_id)?.content.includes(e.expression),
+          (e: any) => !byId.get(e.message_id)?.content
+            .normalize("NFC").includes(e.expression.normalize("NFC")),
         ))
     )
       invalid("Time evidence must cite supporting source text");

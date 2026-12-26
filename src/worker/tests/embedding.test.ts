@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { encode as cl100k } from "gpt-tokenizer/encoding/cl100k_base";
+import { encode as o200k } from "gpt-tokenizer/encoding/o200k_base";
 import { embeddings, recordUsage } from "../src/models";
 import type { Runtime } from "../src/runtime";
 
@@ -29,6 +31,30 @@ function requestInfo(input: RequestInfo | URL, init?: RequestInit) {
   const request = input instanceof Request ? input : new Request(input, init);
   return request;
 }
+test("OpenAI rejects oversized Korean input before dispatch while Jina and Ollama retain their budget", async (t) => {
+  const text = "서울에서 수영을 배웠어요. ".repeat(650);
+  assert.ok(o200k(text).length <= 8192);
+  assert.ok(cl100k(text).length > 8191);
+  const sent = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ data: [{ index: 0, embedding: vector(1) }], embeddings: [vector(1)] }),
+  );
+  await assert.rejects(embeddings(runtime({}), "p", [text]), {
+    code: "embedding_input_too_long", status: 413,
+  });
+  const boundary = " x".repeat(8192);
+  assert.equal(cl100k(boundary).length, 8192);
+  await assert.rejects(embeddings(runtime({}), "p", [boundary]), { code: "embedding_input_too_long" });
+  assert.equal(sent.mock.callCount(), 0);
+  await embeddings(runtime({}), "p", [boundary.slice(2)]);
+  for (const embedding_provider of ["jina", "ollama"]) {
+    const rt = runtime({ embedding_provider }, {
+      EMBEDDING_API_KEY: "fixture", EMBEDDING_BASE_URL: "https://fixture.invalid",
+    });
+    assert.deepEqual(await embeddings(rt, "p", [text]), [vector(1)]);
+  }
+  assert.equal(sent.mock.callCount(), 3);
+});
+
 test("Jina uses independent key and base, bounded batches and task by phase", async () => {
   const prior = globalThis.fetch;
   const requests: Array<{ url: string; auth: string | null; body: any }> = [];

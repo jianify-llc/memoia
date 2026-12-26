@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { addUsage, debitBilling, type Sql, type UserScope } from "./db.js";
 import defaultTopics from "./default-topics.json";
 import { encode } from "gpt-tokenizer/encoding/o200k_base";
+import { encode as encodeOpenAIEmbedding } from "gpt-tokenizer/encoding/cl100k_base";
 import { parse } from "yaml";
 import { assertRunning, usesOpenAIBaseUrl, type Runtime } from "./runtime.js";
 import { SourceError } from "./errors.js";
@@ -21,6 +22,7 @@ import { isRecord, read } from "./telemetry.js";
 import {
   EMBEDDING_DIMENSIONS,
   JINA_EMBEDDING_MODEL,
+  normalizeLanguage,
   readServiceConfig,
 } from "./config.js";
 import { normalizeUsageTag, usageEventIdForCall, writeUsageEvent } from "./usage.js";
@@ -99,12 +101,8 @@ export async function getConfigSnapshot(
   const stored = row.rows[0].profile_config;
   const config =
     typeof stored === "string" ? (parse(stored) ?? {}) : (stored ?? {});
-  const language =
-    (config.language === "en" || config.language === "zh"
-      ? config.language
-      : null) ??
-    base.language ??
-    "en";
+  const language = normalizeLanguage(config.language) ?? base.language ?? "en";
+  const embeddingProvider = base.embedding_provider ?? "openai";
   const effective: ModelConfig = {
     llm_model: config.llm_model ?? base.best_llm_model ?? "gpt-6-luna",
     reasoning_effort:
@@ -114,15 +112,15 @@ export async function getConfigSnapshot(
     fact_temperature: config.fact_temperature === undefined ? 0.2 : config.fact_temperature,
     language,
     use_timezone: base.use_timezone ?? "UTC",
-    embedding_provider: base.embedding_provider ?? "openai",
+    embedding_provider: embeddingProvider,
     embedding_model:
       base.embedding_model ??
-      (base.embedding_provider === "jina"
+      (embeddingProvider === "jina"
         ? JINA_EMBEDDING_MODEL
         : "text-embedding-3-large"),
     embedding_dim: EMBEDDING_DIMENSIONS,
     embedding_batch_size: base.embedding_batch_size ?? 64,
-    embedding_max_token_size: base.embedding_max_token_size ?? 8192,
+    embedding_max_token_size: base.embedding_max_token_size ?? (embeddingProvider === "openai" ? 8191 : 8192),
     enable_event_embedding: base.enable_event_embedding ?? true,
     profile_topics: resolveTopics(base, config, language),
     event_tag_definitions: config.event_tags ?? base.event_tags ?? [],
@@ -137,7 +135,7 @@ function resolveTopics(
   config: Record<string, any>,
   language: string,
 ): ModelConfig["profile_topics"] {
-  const defaults = language === "en" ? defaultTopics.en : defaultTopics.zh;
+  const defaults = language === "zh" ? defaultTopics.zh : defaultTopics.en;
   const topics = base.overwrite_user_profiles ?? [
     ...defaults,
     ...(base.additional_user_profiles ?? []),
@@ -995,14 +993,15 @@ async function embed(
     if (target) hasVectors = account.rows[0].has_vectors;
   }
 
-  if (texts.some((text) => countTokens(text) > config.embedding_max_token_size))
+  const providerName = config.embedding_provider;
+  const encodeInput = providerName === "openai" ? encodeOpenAIEmbedding : encode;
+  if (texts.some((text) => encodeInput(text).length > config.embedding_max_token_size))
     throw new SourceError(
       "embedding_input_too_long",
       "Text exceeds embedding input limit",
       413,
       false,
     );
-  const providerName = config.embedding_provider;
   const embeddingKey = runtime.env.EMBEDDING_API_KEY;
   const key =
     embeddingKey ??
