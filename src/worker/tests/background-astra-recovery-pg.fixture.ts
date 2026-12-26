@@ -22,7 +22,7 @@ import { reconcileBackgroundTasks, startBackgroundTask } from "../src/background
 import { maintenanceTasks } from "../src/maintenance-task.js";
 import { createRuntime, type Runtime, type RuntimeEnv } from "../src/runtime.js";
 import { startMaintenanceWorker } from "../src/maintenance-worker.js";
-import { deleteMessages, purgeExpiredInputs } from "../src/facts.js";
+import { deleteMessages, forgetUser, purgeExpiredInputs } from "../src/facts.js";
 
 const dbUrl = process.env.MEMOIA_TEST_DATABASE_URL!;
 const TEST_SECRET_RAW = Buffer.from("memoia-recov-secret-32bytes-xxxx").toString("base64");
@@ -605,7 +605,18 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
       //     (2) explicit 400 -> settleWithdrawRejected recovers B cleanly!
       //     (3) late slow success -> cancel via loopback, zero stale Fact written!
       // =========================================================================
-      for (const mode of ["disconnect", "explicit_400", "late_success"] as const) {
+      const operation = async (userId: string, id: string, retry = false) => {
+        const result = await app.request(`/api/users/${userId}/operations/${id}${retry ? "/retry" : ""}`, {
+          method: retry ? "POST" : "GET", headers: authHeaders,
+        });
+        assert.ok(result.ok, `Operation HTTP ${result.status}`);
+        return await result.json() as { status: string; error: unknown };
+      };
+      const unknown = { code: "background_submit_unknown", retryable: false };
+      const withdrawn = { code: "input_withdrawn", retryable: false };
+      const revised = { code: "input_revision_changed", retryable: true };
+      const creations = () => lb.calls.filter((c) => c.method === "POST" && c.path.endsWith("/responses"));
+      for (const mode of ["disconnect", "explicit_400", "late_success", "local_late", "withdraw_pending", "forget_pending"] as const) {
         lb.reset();
         const uW = crypto.randomUUID();
         await seedProjectUser(db, projectId, uW);
@@ -635,13 +646,39 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
           executionMode: "background",
           bizParams: { project_id: projectId, blob_id: bId },
         });
+        if (mode === "withdraw_pending" || mode === "forget_pending") {
+          const pending = `resp_${mode}`;
+          await db.query(
+            `UPDATE memoia.queue_tasks SET status='manual', result_code='background_bind_failed',
+                execution_state=$2::jsonb WHERE id=$1`,
+            [fId, JSON.stringify({ pendingBindResponseId: pending, backgroundTurn: { correlationId: crypto.randomUUID() } })],
+          );
+          if (mode === "forget_pending") await forgetUser(rt, { projectId, userId: uW });
+          else await deleteMessages(rt, { projectId, userId: uW }, `src_${mode}`, {
+            message_ids: ["wmA"], idempotency_key: mode, allow_model_calls: false,
+          });
+          await Promise.all(waitUntilTasks);
+          assert.deepEqual(lb.calls.map(c => [c.method, c.path]), [["POST", `/v1/responses/${pending}/cancel`]]);
+          const task = await maintenanceTasks.readInTx(db, fId);
+          if (mode === "forget_pending") assert.equal(task, null);
+          else {
+            assert.equal(task?.executionState, null);
+            assert.deepEqual((await operation(uW, fId, true)).error, withdrawn);
+          }
+          continue;
+        }
         let rel!: () => void;
         const gate = new Promise<void>((r) => { rel = r; });
         let started!: () => void;
         const startedP = new Promise<void>((r) => { started = r; });
         let firstPost = true;
+        let confirmCancel = false;
         const lateId = `resp_late_${mode}`;
         lb.setHandler(async (call, res) => {
+          if (mode === "late_success" && !confirmCancel && call.path.endsWith(`/${lateId}/cancel`)) {
+            sendJson(res, 503, { error: { message: "cancel not confirmed" } });
+            return true;
+          }
           if (call.method === "POST" && call.path.endsWith("/responses") && firstPost) {
             firstPost = false;
             const corr = call.body?.metadata?.memoia_call_id;
@@ -662,27 +699,79 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
         });
         const startP = startBackgroundTask(rt, fId);
         await startedP;
-        await deleteMessages(rt, { projectId, userId: uW }, `src_${mode}`, {
-          message_ids: ["wmA"],
-          idempotency_key: `del_${mode}_${crypto.randomUUID().slice(0, 8)}`,
-          allow_model_calls: true,
-        });
-        rel();
-        await startP;
+        try {
+          await deleteMessages(rt, { projectId, userId: uW }, `src_${mode}`, {
+            message_ids: ["wmA"],
+            idempotency_key: `del_${mode}_${crypto.randomUUID().slice(0, 8)}`,
+            allow_model_calls: mode !== "local_late",
+          });
+          const beforeReturn = await maintenanceTasks.readInTx(db, fId);
+          if (mode === "local_late") {
+            assert.equal(beforeReturn?.status, "failed");
+            assert.deepEqual(beforeReturn?.executionState, {
+              backgroundTurn: { correlationId: creations()[0].body.metadata.memoia_call_id }, withdrawnCancelOnly: true,
+            });
+          } else {
+            assert.equal(beforeReturn?.lastFailure?.resultCode, unknown.code);
+            assert.equal(beforeReturn?.lastFailure?.retryable, false);
+            assert.deepEqual((await operation(uW, fId)).error, unknown);
+            assert.deepEqual((await operation(uW, fId, true)).error, unknown);
+            assert.equal(creations().length, 1);
+          }
+        } finally {
+          rel();
+          await startP;
+        }
 
+        if (mode === "local_late" || mode === "late_success") {
+          const late = await maintenanceTasks.readInTx(db, fId);
+          assert.equal(late?.executionState?.pendingBindResponseId, lateId);
+          const wh = JSON.stringify({ id: "evt_late", type: "response.completed", data: { id: lateId } });
+          await app.request("/webhooks/openai", { method: "POST", headers: signWebhook(wh), body: wh });
+          assert.equal(lb.calls.length, 1, "withdrawn webhook must not retrieve or dispatch");
+          await reconcileBackgroundTasks(rt, 10);
+          if (mode === "late_success") {
+            // Cancel 503 + response_not_found does not authorize replay.
+            assert.deepEqual((await operation(uW, fId, true)).error, unknown);
+            assert.equal((await maintenanceTasks.readInTx(db, fId))?.executionState?.pendingBindResponseId, lateId);
+            confirmCancel = true;
+            await reconcileBackgroundTasks(rt, 10);
+          }
+          await reconcileBackgroundTasks(rt, 10);
+          assert.equal(lb.calls.filter(c => c.path.endsWith(`/responses/${lateId}/cancel`)).length, mode === "local_late" ? 1 : 2);
+          assert.equal(creations().length, 1);
+          assert.equal((await db.query("SELECT id FROM memoia.memory_facts WHERE user_id=$1", [uW])).rowCount, 0);
+          assert.equal((await db.query("SELECT id FROM memoia.usage_events WHERE user_id=$1", [uW])).rowCount, 0);
+          if (mode === "local_late") {
+            assert.deepEqual((await operation(uW, fId, true)).error, withdrawn);
+            assert.equal((await maintenanceTasks.readInTx(db, fId))?.executionState, null);
+            assert.equal(lb.calls.length, 2);
+            continue;
+          }
+          assert.deepEqual((await operation(uW, fId)).error, revised);
+          assert.equal((await maintenanceTasks.readInTx(db, fId))?.executionState, null);
+          await operation(uW, fId, true);
+          await operation(uW, fId, true);
+        }
         if (mode === "disconnect") {
+          await reconcileBackgroundTasks(rt, 10);
+          assert.deepEqual((await operation(uW, fId, true)).error, unknown);
           const { rows: [r] } = await db.query(`SELECT status, result_code, execution_state FROM memoia.queue_tasks WHERE id=$1`, [fId]);
           assert.equal(r.status, "manual");
           assert.equal(r.result_code, "background_submit_unknown");
           assert.equal(r.execution_state?.withdrawnPendingReconcile, true);
           assert.equal(lb.calls.filter((c) => c.method === "POST" && c.path.endsWith("/responses")).length, 1);
-        } else if (mode === "explicit_400") {
-          const { rows: [r] } = await db.query(`SELECT status, result_code FROM memoia.queue_tasks WHERE id=$1`, [fId]);
-          assert.equal(r.status, "pending", "Explicit 400 after withdraw must recover legal remaining B to pending");
-          assert.equal(r.result_code, "input_revision_changed");
-          await reconcileBackgroundTasks(rt, 10);
-          const posts = lb.calls.filter((c) => c.method === "POST" && c.path.endsWith("/responses"));
+        } else {
+          if (mode === "explicit_400") {
+            const { rows: [r] } = await db.query(`SELECT status, result_code FROM memoia.queue_tasks WHERE id=$1`, [fId]);
+            assert.equal(r.status, "pending", "Explicit 400 after withdraw must recover legal remaining B to pending");
+            assert.equal(r.result_code, "input_revision_changed");
+            await reconcileBackgroundTasks(rt, 10);
+          }
+          const posts = creations();
           assert.equal(posts.length, 2);
+          assert.notEqual(posts[0].body.metadata.memoia_call_id, posts[1].body.metadata.memoia_call_id);
+          assert.ok(posts[1].rawBody.includes(`LEGAL_B_${mode}`));
           assert.ok(!posts[1].rawBody.includes(`WITHDRAWN_A_${mode}`), "Recovered B must NOT contain withdrawn A");
           const bRespId = (await db.query(`SELECT lease_id FROM memoia.queue_tasks WHERE id=$1`, [fId])).rows[0].lease_id as string;
           const bCorr = posts[1].body.metadata.memoia_call_id;
@@ -692,15 +781,65 @@ test("task_c491cc656189: full-entrypoint recovery across ①–⑥ on isolated P
           const { rows: [doneB] } = await db.query(`SELECT status FROM memoia.queue_tasks WHERE id=$1`, [fId]);
           assert.equal(doneB.status, "succeeded");
           assert.equal((await db.query(`SELECT id FROM memoia.memory_facts WHERE project_id=$1 AND user_id=$2`, [projectId, uW])).rowCount, 1);
-        } else {
-          // late_success: Cron cancels resp_late_* via real loopback POST /cancel and clears pendingBindResponseId!
-          const { rows: [rMid] } = await db.query(`SELECT status, execution_state FROM memoia.queue_tasks WHERE id=$1`, [fId]);
-          assert.equal(rMid.status, "manual");
-          assert.equal(rMid.execution_state?.pendingBindResponseId, lateId);
-          await reconcileBackgroundTasks(rt, 10);
-          assert.ok(lb.calls.some((c) => c.method === "POST" && c.path.endsWith(`/responses/${lateId}/cancel`)), "Late response after withdraw must be cancelled");
-          assert.equal((await db.query(`SELECT id FROM memoia.memory_facts WHERE project_id=$1 AND user_id=$2`, [projectId, uW])).rowCount, 0);
+          await app.request("/webhooks/openai", { method: "POST", headers: signWebhook(whB), body: whB });
+          assert.equal((await db.query(`SELECT id FROM memoia.usage_events WHERE user_id=$1 AND usage->>'kind'='fact_extraction'`, [uW])).rowCount, 1);
+          assert.equal(creations().length, 2);
         }
+      }
+
+      // Derived maintenance uses the same unknown-submit gate, with and without remaining changes.
+      for (const mixed of [true, false]) {
+        lb.reset();
+        const userId = crypto.randomUUID(), id = crypto.randomUUID(), blob = crypto.randomUUID();
+        const removed = crypto.randomUUID(), kept = crypto.randomUUID();
+        const sourceId = `derived_${mixed}`;
+        await seedProjectUser(db, projectId, userId);
+        await insertMessage(db, projectId, userId, sourceId, "old", "withdrawn", true);
+        await insertBlob(db, blob, projectId, userId, sourceId, ["old"]);
+        await insertFact(db, removed, projectId, userId, blob, "Withdrawn", [["old"]]);
+        const changes = [{ kind: "fact_added", fact_id: removed, version: 1 }];
+        if (mixed) {
+          await insertFact(db, kept, projectId, userId, blob, "Independent");
+          changes.push({ kind: "fact_added", fact_id: kept, version: 1 });
+        }
+        await insertFlushOp(db, id, projectId, userId, { blob_ids: [], legacy_changes: changes });
+        await maintenanceTasks.createInTx(db, {
+          id, requestKey: id, businessKey: id, type: "maintenance_flush", userId,
+          executionMode: "background", bizParams: { project_id: projectId },
+        });
+        const pending = `resp_derived_${mixed}`;
+        await db.query(
+          `UPDATE memoia.queue_tasks SET status='manual', run_attempts=1, result_code='background_bind_failed',
+             execution_state=$2::jsonb, fail_reasons='[{"resultCode":"old","retryable":true}]'::jsonb WHERE id=$1`,
+          [id, JSON.stringify({ pendingBindResponseId: pending, backgroundTurn: { correlationId: crypto.randomUUID() }, maintenance: { firstBatchInput: "private" } })],
+        );
+        if (mixed) {
+          // The old callback still owns the previous response lease during a slow next-turn handoff.
+          await db.query(
+            `UPDATE memoia.queue_tasks SET status='running', lease_id='resp_previous',
+               lease_expires_at=clock_timestamp()-interval '1 second', started_at=clock_timestamp()-interval '1 minute',
+               execution_state=jsonb_set(execution_state, '{backgroundTurn,phase}', '"submitting"') WHERE id=$1`,
+            [id],
+          );
+        }
+        await deleteMessages(rt, { projectId, userId }, sourceId, {
+          message_ids: ["old"], idempotency_key: "derived", allow_model_calls: false,
+        });
+        await Promise.all(waitUntilTasks);
+        const parked = await maintenanceTasks.readInTx(db, id);
+        assert.equal(parked?.lastFailure?.resultCode, unknown.code);
+        assert.equal(parked?.lastFailure?.retryable, false);
+        assert.equal(parked?.executionState?.maintenance, undefined);
+        assert.deepEqual((await operation(userId, id, true)).error, unknown);
+        await reconcileBackgroundTasks(rt, 10);
+        assert.deepEqual(lb.calls.map(c => [c.method, c.path]), [
+          ...(mixed ? [["POST", "/v1/responses/resp_previous/cancel"]] : []),
+          ["POST", `/v1/responses/${pending}/cancel`],
+        ]);
+        assert.deepEqual((await operation(userId, id)).error, mixed ? revised : withdrawn);
+        assert.equal((await maintenanceTasks.readInTx(db, id))?.executionState, null);
+        const request = (await db.query("SELECT request FROM memoia.memory_operations WHERE id=$1", [id])).rows[0].request;
+        assert.deepEqual(request.legacy_changes.map((c: { fact_id: string }) => c.fact_id), mixed ? [kept] : []);
       }
 
       // =========================================================================

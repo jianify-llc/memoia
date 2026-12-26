@@ -1,7 +1,7 @@
 /**
  * OpenAI Background execution protocol helpers shared by Fact extraction and
  * Profile/Event maintenance. Does not alter Legato or create a second task table;
- * persistence transitions plug in through BackgroundTaskPort (Legato 0.1.1-mvp.19 contract).
+ * persistence transitions plug in through BackgroundTaskPort (Legato 0.1.1-mvp.20 contract).
  */
 import OpenAI from "openai";
 import { TaskLeaseLost, TaskYield } from "@jianify/legato";
@@ -171,8 +171,7 @@ export type ClaimResponseResult =
   | { duplicate: true };
 
 /**
- * Persistence port matching the proposed @jianify/legato 0.1.1-mvp.19 contract.
- * Actual SQL wiring lands once the released .19 archive is vendored.
+ * Persistence port matching the @jianify/legato 0.1.1-mvp.20 contract.
  */
 export interface BackgroundTaskPort {
   readTask(id: string): Promise<BackgroundTaskSnapshot | null>;
@@ -546,6 +545,13 @@ export function isNotFoundError(error: unknown): boolean {
   return isInvalidReq && /\bresponse\b/.test(msg) && /\bnot found\b/.test(msg);
 }
 
+function isTerminalResponse(response: OpenAI.Responses.Response, responseId: string) {
+  return response.id === responseId && (
+    response.status === "cancelled" || response.status === "completed" ||
+    response.status === "failed" || response.status === "incomplete"
+  );
+}
+
 /** Post-commit best-effort cancel; never throws and never blocks local withdrawal or forgetting. */
 export async function cancelResponseBestEffort(
   client: Pick<OpenAI, "responses">,
@@ -554,11 +560,26 @@ export async function cancelResponseBestEffort(
 ): Promise<boolean> {
   if (!isValidResponseId(responseId)) return false;
   try {
-    await observeBackgroundCall(
+    const response = await observeBackgroundCall(
       { client, operation: "responses.cancel", routeTemplate: "/v1/responses/:id/cancel" },
       () => client.responses.cancel(responseId, signal ? { signal } : undefined),
     );
-    return true;
+    return isTerminalResponse(response, responseId);
+  } catch {
+    return false;
+  }
+}
+
+/** A cancel can race completion or lose its reply. A failed GET (including 404) proves nothing. */
+export async function cancelAndConfirmTerminal(client: Pick<OpenAI, "responses">, responseId: string) {
+  if (!isValidResponseId(responseId)) return false;
+  if (await cancelResponseBestEffort(client, responseId, AbortSignal.timeout(5_000))) return true;
+  try {
+    const response = await observeBackgroundCall(
+      { client, operation: "responses.retrieve", routeTemplate: "/v1/responses/:id" },
+      () => client.responses.retrieve(responseId, { maxRetries: 0, signal: AbortSignal.timeout(5_000) }),
+    );
+    return isTerminalResponse(response, responseId);
   } catch {
     return false;
   }
@@ -747,7 +768,7 @@ export async function submitBackgroundTurn(params: {
 
   const responseId = response.id;
   if (responseId === owner.leaseId) {
-    // Legato .19 forbids handing off to the same response ID.
+    // Legato .20 forbids handing off to the same response ID.
     return { kind: "already_in_flight", reason: "cas_conflict" };
   }
   const nextRunAt = computeBackgroundCheckAt(submittingTurn.store);

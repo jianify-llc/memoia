@@ -27,6 +27,9 @@ import {
 import { z } from "zod";
 import {
   maintenanceTasks,
+  submitUnknownFailureSql,
+  unconfirmedSubmitSql,
+  remainingMaintenanceSql,
   publishBackgroundTaskResult,
   operationReceiptQuery,
   projectOperation,
@@ -380,9 +383,7 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
   const invalid = await tx.query(
     `UPDATE memoia.queue_tasks
         SET execution_state=CASE
-              WHEN (coalesce(execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
-                    OR execution_state ? 'pendingBindResponseId')
-                   AND (lease_id IS NULL OR lease_id NOT LIKE 'resp_%')
+              WHEN ${unconfirmedSubmitSql}
                 THEN jsonb_strip_nulls(jsonb_build_object(
                   'backgroundTurn', execution_state->'backgroundTurn',
                   'pendingBindResponseId', execution_state->'pendingBindResponseId',
@@ -404,11 +405,14 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
   );
   const responseIdsToCancel: string[] = [];
   for (const row of invalid.rows) {
+    if (typeof row.lease_id === "string" && row.lease_id.startsWith("resp_")) {
+      responseIdsToCancel.push(row.lease_id);
+    }
     if (row.unconfirmed_submit) {
       // Never reset an unconfirmed in-flight submit to pending or wipe its correlationId!
       await tx.query(
         `UPDATE memoia.queue_tasks
-            SET status='manual', result_code='background_submit_unknown',
+            SET status='manual', result_code='background_submit_unknown', fail_reasons=${submitUnknownFailureSql},
                 lease_id=NULL, lease_expires_at=NULL, started_at=NULL,
                 finished_at=NULL,
                 next_dispatch_at=NULL, updated_at=clock_timestamp()
@@ -418,19 +422,8 @@ export async function withdrawDerived(tx: Sql, scope: UserScope, ids: string[]) 
       continue;
     }
     if (!row.lease_id) continue;
-    if (typeof row.lease_id === "string" && row.lease_id.startsWith("resp_")) {
-      responseIdsToCancel.push(row.lease_id);
-    }
     const { rows: [left] } = await tx.query<{ has_work: boolean }>(
-      `SELECT (
-         EXISTS (
-           SELECT 1 FROM memoia.memory_blobs b
-           WHERE b.flush_operation_id=$1 AND jsonb_array_length(coalesce(b.fact_changes,'[]'::jsonb))>0
-         ) OR EXISTS (
-           SELECT 1 FROM memoia.memory_operations o
-           WHERE o.id=$1 AND jsonb_array_length(coalesce(o.request->'legacy_changes','[]'::jsonb))>0
-         )
-       ) AS has_work`,
+      `SELECT (${remainingMaintenanceSql}) AS has_work`,
       [row.id],
     );
     if (left?.has_work) {

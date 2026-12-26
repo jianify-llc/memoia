@@ -7,13 +7,15 @@ import { MemoiaClient } from "../../../sdks/typescript/src/index";
 import { pythonHash } from "../src/canonical";
 import { createCloudflareRuntime } from "../src/cloudflare-runtime";
 import { runFactAgent } from "../src/fact-agent";
-import { commitFactFlush, deleteMessages, forgetUser, getHistory, purgeExpiredInputs } from "../src/facts";
+import { commitFactFlush, deleteMessages, forgetUser, getHistory, getOperation, purgeExpiredInputs, retryOperation } from "../src/facts";
 import { createApp } from "../src/http";
 import { consume, MaintenanceContext, pollMaintenance, reconcile } from "../src/maintenance";
 import { runMaintenance } from "../src/maintenance-agent";
-import { maintenanceTasks, startLeasedRequest } from "../src/maintenance-task";
+import { createLegatoBackgroundPort, maintenanceTasks, startLeasedRequest } from "../src/maintenance-task";
 import { ScanBudget } from "../src/observability";
-import { embeddings, getConfig } from "../src/models";
+import { reconcileBackgroundTasks } from "../src/background-runtime";
+import { cancelAndConfirmTerminal, submitBackgroundTurn } from "../src/openai-background";
+import { embeddings, getConfig, provider } from "../src/models";
 import { getEvents, getProfiles, search } from "../src/retrieval";
 import type { Runtime } from "../src/runtime";
 
@@ -66,7 +68,7 @@ function harness(t: TestContext, facts = [survivor, unchanged, joint]) {
     if (sql.startsWith("UPDATE memoia.user_profiles") || sql.startsWith("UPDATE memoia.user_events")) return rows();
     if (sql.startsWith("UPDATE memoia.memory_blobs b SET fact_changes")) return rows({ flush_operation_id: fixed });
     if (sql.includes("RETURNING id") && sql.includes("'{legacy_changes}'")) return rows({ id: page });
-    if (sql.includes("SELECT lease_id FROM memoia.queue_tasks")) return rows();
+    if (sql.includes("AS pending_response_id")) return rows();
     if (sql.includes("UPDATE memoia.queue_tasks") && sql.includes("RETURNING id,lease_id"))
       return rows({ id: page, lease_id: "revoked", status: "model_running", unconfirmed_submit: false });
     if (sql.includes("AS has_work")) return rows({ has_work: false });
@@ -275,6 +277,219 @@ test("omitting the flag keeps synchronous vector refresh and one maintenance not
   assert.equal(h.find("SET fact_completed_at=CASE").length, 1);
   assert.ok(h.find("SET support_groups")[0].args[6]);
   assert.equal(h.find("DELETE FROM memoia.user_").length, 0);
+});
+
+for (const action of ["forget", "withdraw"] as const) {
+  test(`${action} cancels pending and bound IDs once after commit without creating models or embeddings`, async (t) => {
+    const h = harness(t, []);
+    const scheduled: Promise<unknown>[] = [];
+    h.runtime.waitUntil = (work) => { scheduled.push(work); };
+    h.state.retracted = [{ id: appendId, fact_flush_id: oldFlush, empty: true }];
+    const query = h.runtime.db.query;
+    t.mock.method(h.runtime.db, "query", async (sql: string, args: unknown[]) => {
+      if (sql.includes("AS pending_response_id")) {
+        assert.match(sql, /pendingBindResponseId/);
+        const rows = action === "forget"
+          ? [{ lease_id: "resp_bound", pending_response_id: "resp_pending" },
+             { lease_id: null, pending_response_id: "resp_pending" }]
+          : [{ lease_id: null, pending_response_id: "resp_pending" }];
+        return { rowCount: rows.length, rows };
+      }
+      return query(sql, args);
+    });
+    const calls: string[] = [];
+    h.sent.mock.mockImplementation(async (url, init) => {
+      calls.push(`${init?.method} ${new URL(String(url)).pathname} inTx=${h.state.inTx}`);
+      return Response.json({ status: "cancelled" });
+    });
+    if (action === "forget") await forgetUser(h.runtime, scope);
+    else await deleteMessages(h.runtime, scope, source, local);
+    await Promise.all(scheduled);
+    assert.deepEqual(calls.sort(), [
+      ...(action === "forget" ? ["POST /v1/responses/resp_bound/cancel inTx=false"] : []),
+      "POST /v1/responses/resp_pending/cancel inTx=false",
+    ]);
+    assert.deepEqual(h.wakeups, []);
+  });
+}
+
+for (const mode of ["local", "local-continuation", "revised"] as const) {
+  const allow = mode === "revised";
+  test(`late POST after withdrawal (${mode}) only cancels, blocks unknown retry and discards stale content`, async (t) => {
+    const h = harness(t, []);
+    h.state.retracted = [{ id: appendId, fact_flush_id: oldFlush, empty: true }];
+    const correlationId = crypto.randomUUID();
+    const turn = { phase: "prepared", turnId: crypto.randomUUID(), correlationId, kind: "fact_extraction",
+      requestedModel: "gpt-6-luna", requestedServiceTier: "flex", requestNumber: 1, attempt: 1, store: true };
+    const task = {
+      id: oldFlush, type: "fact_flush", userId: scope.userId, bizParams: { project_id: scope.projectId },
+      executionMode: "background", status: "running", runAttempts: 1, leaseId: "old" as string | null,
+      resultCode: "", lastFailure: { resultCode: "old_error", retryable: true },
+      executionState: { backgroundTurn: turn, factToolOutputs: ["withdrawn"] } as any,
+    };
+    const query = h.runtime.db.query;
+    const rows = (...rows: unknown[]) => ({ rows, rowCount: rows.length });
+    const recover = t.mock.method(maintenanceTasks, "recoverInTx", async () => {
+      task.status = "pending";
+      return task;
+    });
+    t.mock.method(maintenanceTasks, "readInTx", async () => task);
+    h.cancel.mock.mockImplementation(async () => {
+      Object.assign(task, { status: "failed", resultCode: withdrawn.code, leaseId: null, executionState: null });
+      return {};
+    });
+    t.mock.method(h.runtime.db, "query", async (sql: string, args: any[] = []) => {
+      if (sql.includes("AS pending_response_id")) return rows({ correlation_id: correlationId,
+        lease_id: mode === "local-continuation" ? "resp_previous" : null });
+      if (sql.startsWith("SELECT id,blob_id,kind")) return rows({ id: oldFlush, kind: "fact_flush",
+        request: { input_revision: "2", append_operation_ids: [appendId] } });
+      if (sql.includes("AS rejected")) return rows({ expired: false, rejected: false });
+      if (sql.startsWith("UPDATE memoia.memory_operations SET status='processing'"))
+        return rows({ id: appendId, generation: 3, input_count: 1 });
+      if (sql.startsWith("SELECT p.status AS project_status")) return rows({ project_status: "active" });
+      if (sql.includes("AS append_operation_ids")) return rows({ id: oldFlush, input_revision: "2", append_operation_ids: [appendId] });
+      if (sql.includes("AS reviewed")) return rows({ id: appendId, generation: "3", status: "processing", input_revision: "2",
+        messages: [{ message_id: "B", role: "user", content: "surviving-B", occurred_at: recorded }] });
+      if (sql.includes("AS tenant_active")) return rows({ owned: true, tenant_active: true, current_revision: "2",
+        member_id: appendId, member_status: "processing", member_generation: "3", remaining_ms: 60_000 });
+      if (sql.includes("withdrawnCancelOnly") && sql.includes("jsonb_build_object('correlationId'")) {
+        task.executionState = { backgroundTurn: { correlationId: args[1] }, withdrawnCancelOnly: true };
+        return rows({});
+      }
+      if (sql.includes("AS unconfirmed_submit") && sql.includes("WITH target")) {
+        assert.match(sql, /fail_reasons/);
+        Object.assign(task, { status: "manual", resultCode: "background_submit_unknown", leaseId: null,
+          executionState: { backgroundTurn: task.executionState.backgroundTurn, withdrawnPendingReconcile: true } });
+        return rows({ lease_id: "old" });
+      }
+      if (sql.includes("'{pendingBindResponseId}'")) {
+        if (args[1] !== task.executionState?.backgroundTurn?.correlationId) return rows();
+        task.executionState.pendingBindResponseId = args[2];
+        return rows({});
+      }
+      if (sql.includes("AS task_result_code")) return rows({ id: oldFlush, kind: "fact_flush",
+        task_status: task.status, task_result_code: task.resultCode, task_last_failure: task.lastFailure });
+      if (sql.startsWith("SELECT t.id, t.status,")) {
+        if (!task.executionState?.pendingBindResponseId || (!allow && !sql.includes("withdrawnCancelOnly"))) return rows();
+        return rows({ id: oldFlush, status: task.status });
+      }
+      if (sql.startsWith("SELECT o.project_id, o.user_id")) return rows({ project_id: scope.projectId, user_id: scope.userId, project_status: "active" });
+      if (sql.includes("UPDATE memoia.queue_tasks") && sql.includes("pendingBindResponseId") && args[1] === "resp_late") {
+        assert.equal(task.executionState.pendingBindResponseId, args[1]);
+        if (allow) {
+          assert.match(sql, /input_revision_changed/);
+          task.resultCode = "input_revision_changed";
+          task.lastFailure = { resultCode: task.resultCode, retryable: true };
+        }
+        task.executionState = null;
+        return rows({});
+      }
+      return query(sql, args);
+    });
+    const calls: string[] = [];
+    const gate = pause(), started = pause();
+    const created: any[] = [];
+    t.after(gate.resume);
+    let confirmed = false;
+    h.sent.mock.mockImplementation(async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      calls.push(`${init?.method} ${path}`);
+      if (path === "/v1/responses") {
+        created.push(JSON.parse(String(init?.body)));
+        if (created.length > 1) return Response.json({ id: "resp_fresh", status: "in_progress" });
+        started.resume();
+        await gate.waiting;
+        return Response.json({ id: "resp_late", status: "in_progress" });
+      }
+      return Response.json({ id: "resp_late", status: confirmed ? "cancelled" : "in_progress" });
+    });
+    const port = createLegatoBackgroundPort(h.runtime.db);
+    port.markSubmitting = async (_id, _owner, _prev, next) => {
+      task.executionState.backgroundTurn = next;
+      return port.readTask(oldFlush);
+    };
+    port.awaitResponse = async () => null;
+    const submit = submitBackgroundTurn({ port, taskId: oldFlush, owner: oldOwner,
+      client: provider(h.runtime), executionState: task.executionState, buildRequest: () => ({ model: "gpt-6-luna", input: [] }) });
+    await started.waiting;
+    const cancels: Promise<unknown>[] = [];
+    h.runtime.waitUntil = (work) => { cancels.push(work); };
+    await deleteMessages(h.runtime, scope, source, { ...deletion, allow_model_calls: allow });
+    await Promise.all(cancels);
+    if (!allow) assert.deepEqual(task.executionState, { backgroundTurn: { correlationId }, withdrawnCancelOnly: true });
+    const expected = allow ? { code: "background_submit_unknown", retryable: false } : withdrawn;
+    const receipt = () => getOperation(h.runtime, scope, { operationId: oldFlush });
+    assert.deepEqual((await receipt()).error, expected);
+    assert.deepEqual((await retryOperation(h.runtime, scope, oldFlush)).error, expected);
+    assert.equal(recover.mock.callCount(), 0);
+    gate.resume();
+    assert.equal((await submit).kind, "already_in_flight");
+    assert.equal(task.executionState.pendingBindResponseId, "resp_late");
+    if (allow) {
+      await reconcileBackgroundTasks(h.runtime);
+      assert.deepEqual((await retryOperation(h.runtime, scope, oldFlush)).error, expected);
+      assert.equal(task.executionState.pendingBindResponseId, "resp_late");
+    }
+    confirmed = true;
+    await reconcileBackgroundTasks(h.runtime);
+    await reconcileBackgroundTasks(h.runtime);
+    assert.deepEqual((await receipt()).error, allow ? { code: "input_revision_changed", retryable: true } : withdrawn);
+    assert.equal(recover.mock.callCount(), 0);
+    assert.deepEqual(calls.filter(c => c.startsWith("POST")), [
+      "POST /v1/responses", ...(mode === "local-continuation" ? ["POST /v1/responses/resp_previous/cancel"] : []),
+      ...(allow ? ["POST /v1/responses/resp_late/cancel"] : []), "POST /v1/responses/resp_late/cancel",
+    ]);
+    assert.equal(h.find("INSERT INTO memoia.memory_facts").length, 0);
+    assert.equal(h.find("INSERT INTO memoia.usage_events").length, 0);
+    assert.deepEqual(h.wakeups, []);
+    if (!allow) return;
+    t.mock.method(maintenanceTasks, "claimBackgroundStartInTx", async () =>
+      Object.assign(task, { status: "running", leaseId: "fresh", runAttempts: 2, leaseExpiresAt: new Date(Date.now() + 60_000) }));
+    t.mock.method(maintenanceTasks, "saveBackgroundCheckpointInTx", async (...args: Parameters<typeof maintenanceTasks.saveBackgroundCheckpointInTx>) =>
+      Object.assign(task, { executionState: args[4] }));
+    t.mock.method(maintenanceTasks, "awaitBackgroundResponseInTx", async (...args: Parameters<typeof maintenanceTasks.awaitBackgroundResponseInTx>) =>
+      Object.assign(task, { status: "model_running", leaseId: args[3].responseId, executionState: args[3].executionState?.next }));
+    await retryOperation(h.runtime, scope, oldFlush);
+    await retryOperation(h.runtime, scope, oldFlush);
+    assert.equal(recover.mock.callCount(), 1);
+    assert.equal(task.leaseId, "resp_fresh");
+    assert.equal(created.length, 2);
+    assert.notEqual(created[1].metadata.memoia_call_id, correlationId);
+    assert.match(JSON.stringify(created[1].input), /surviving-B/);
+    assert.doesNotMatch(JSON.stringify(created[1].input), /withdrawn/);
+  });
+}
+
+test("maintenance manual unknown refuses retries even with missing or stale failure history", async (t) => {
+  const h = harness(t, []);
+  const query = h.runtime.db.query;
+  t.mock.method(h.runtime.db, "query", async (sql: string, args: any[]) => {
+    if (sql.startsWith("SELECT kind FROM") || sql.startsWith("SELECT * FROM memoia.memory_operations"))
+      return { rows: [{ id: page, kind: "flush" }], rowCount: 1 };
+    return query(sql, args);
+  });
+  const recover = t.mock.method(maintenanceTasks, "recoverInTx", async () => null);
+  for (const lastFailure of [null, { resultCode: "old", retryable: true }]) {
+    t.mock.method(maintenanceTasks, "readInTx", async () => ({
+      status: "manual", resultCode: "background_submit_unknown", lastFailure,
+    }));
+    const receipt = await retryOperation(h.runtime, scope, page);
+    assert.deepEqual(receipt.error, { code: "background_submit_unknown", retryable: false });
+  }
+  assert.equal(recover.mock.callCount(), 0);
+  assert.equal(h.sent.mock.callCount(), 0);
+});
+
+test("cancel races completion: only the same terminal response confirms settlement", async (t) => {
+  const h = harness(t, []);
+  let id = "resp_other";
+  h.sent.mock.mockImplementation(async (_url, init) => init?.method === "POST"
+    ? Response.json({ error: { message: "already finished" } }, { status: 400 })
+    : Response.json({ id, status: "completed" }));
+  const client = provider(h.runtime);
+  assert.equal(await cancelAndConfirmTerminal(client, "resp_late"), false);
+  id = "resp_late";
+  assert.equal(await cancelAndConfirmTerminal(client, "resp_late"), true);
 });
 
 test("unsealed B stays staged; a sealed withdrawal releases survivors and permanently rejects the old ticket", async (t) => {

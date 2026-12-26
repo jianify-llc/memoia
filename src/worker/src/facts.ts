@@ -16,7 +16,10 @@ import {
 } from "./db";
 import { embeddings, getConfig } from "./models";
 import { recordChanges, notifyUser, progress, withdrawDerived } from "./maintenance";
-import { operationReceiptQuery, projectReceipt, maintenanceTasks, inputWithdrawn } from "./maintenance-task";
+import {
+  operationReceiptQuery, projectReceipt, maintenanceTasks, inputWithdrawn,
+  submitUnknownFailureSql, unconfirmedSubmitSql,
+} from "./maintenance-task";
 import {
   evidenceTime,
   validateFactTime,
@@ -240,6 +243,16 @@ export async function getSource(
       facts.rows.length > limit ? evidenceOffset + limit : null,
   };
 }
+// A slow bind can leave the accepted ID in the checkpoint instead of the lease.
+const cancellationFields = `
+  CASE WHEN status IN ('model_running','running') AND lease_id LIKE 'resp_%' THEN lease_id END AS lease_id,
+  CASE WHEN execution_state->>'pendingBindResponseId' LIKE 'resp_%'
+       THEN execution_state->>'pendingBindResponseId' END AS pending_response_id`;
+
+function cancellationIds(row: { lease_id: string | null; pending_response_id: string | null }) {
+  return [row.lease_id, row.pending_response_id].filter((id): id is string => !!id);
+}
+
 function scheduleBestEffortCancels(runtime: Runtime, responseIds: string[]) {
   if (!responseIds.length || !runtime.env.OPENAI_API_KEY) return;
   const uniqueIds = [...new Set(responseIds)];
@@ -267,11 +280,11 @@ function scheduleBestEffortCancels(runtime: Runtime, responseIds: string[]) {
 export async function forgetUser(runtime: Runtime, scope: UserScope) {
   const responseIdsToCancel = await runtime.db.transaction(async (tx) => {
     await lockIdentity(tx, scope);
-    const { rows: activeResponses } = await tx.query<{ lease_id: string }>(
-      `SELECT lease_id FROM memoia.queue_tasks
-        WHERE user_id=$1 AND biz_params->>'project_id'=$2
-          AND execution_mode='background' AND status IN ('model_running','running')
-          AND lease_id LIKE 'resp_%'`,
+    const { rows: activeResponses } = await tx.query<{ lease_id: string | null; pending_response_id: string | null }>(
+      `SELECT ${cancellationFields} FROM memoia.queue_tasks
+        WHERE user_id=$1 AND biz_params->>'project_id'=$2 AND execution_mode='background'
+          AND ((status IN ('model_running','running') AND lease_id LIKE 'resp_%')
+            OR execution_state->>'pendingBindResponseId' LIKE 'resp_%')`,
       [scope.userId, scope.projectId],
     );
     await tx.query(
@@ -289,7 +302,7 @@ export async function forgetUser(runtime: Runtime, scope: UserScope) {
       scope.userId,
       scope.projectId,
     ]);
-    return activeResponses.map((row) => row.lease_id);
+    return activeResponses.flatMap(cancellationIds);
   });
   // External cancel runs asynchronously post-commit and never blocks forgetting.
   scheduleBestEffortCancels(runtime, responseIdsToCancel);
@@ -965,15 +978,6 @@ export async function deleteMessages(
         // Every append in a sealed range could read the withdrawn message. Release
         // the remaining input for an explicitly new seal, never for the old retry.
         const empty = retracted.rows.filter((r) => r.empty).map((r) => r.id);
-        if (flushes.length) {
-          const { rows: activeResponses } = await tx.query<{ lease_id: string }>(
-            `SELECT lease_id FROM memoia.queue_tasks
-              WHERE id=ANY($1::uuid[]) AND execution_mode='background'
-                AND status IN ('model_running','running') AND lease_id LIKE 'resp_%'`,
-            [flushes],
-          );
-          responseIdsToCancel.push(...activeResponses.map((r) => r.lease_id));
-        }
         if (flushes.length || empty.length) await tx.query(
           `UPDATE memoia.memory_operations SET fact_flush_id=NULL,attempts=0,available_at=NULL,
              generation=coalesce(generation,0)+1,
@@ -985,7 +989,31 @@ export async function deleteMessages(
              AND status IN ('staged','processing','failed') AND input_expires_at IS NOT NULL`,
           [flushes, empty, JSON.stringify(inputWithdrawn)],
         );
-        for (const id of flushes) await maintenanceTasks.cancelInTx(tx, id, inputWithdrawn.code);
+        for (const id of flushes) {
+          // Take cancelInTx's same per-task lock at the read, after releasing the members.
+          // Otherwise the bind could succeed between this snapshot and clearing the checkpoint.
+          const { rows: [active] } = await tx.query<{
+            lease_id: string | null; pending_response_id: string | null; correlation_id: string | null;
+          }>(
+            `SELECT ${cancellationFields},
+                    CASE WHEN execution_state#>>'{backgroundTurn,phase}' IN ('submitting','unknown_submit')
+                         THEN execution_state#>>'{backgroundTurn,correlationId}' END AS correlation_id
+               FROM memoia.queue_tasks WHERE id=$1 AND execution_mode='background' FOR NO KEY UPDATE`,
+            [id],
+          );
+          if (active) responseIdsToCancel.push(...cancellationIds(active));
+          await maintenanceTasks.cancelInTx(tx, id, inputWithdrawn.code);
+          if (active?.correlation_id && !active.pending_response_id) {
+            await tx.query(
+              `UPDATE memoia.queue_tasks
+                  SET execution_state=jsonb_build_object(
+                    'backgroundTurn', jsonb_build_object('correlationId', $2::text),
+                    'withdrawnCancelOnly', true)
+                WHERE id=$1 AND status='failed' AND result_code='input_withdrawn'`,
+              [id, active.correlation_id],
+            );
+          }
+        }
       } else if (flushes.length) {
         const revised = await tx.query(
           `UPDATE memoia.memory_operations
@@ -1003,16 +1031,11 @@ export async function deleteMessages(
         );
         // Revoke active background leases and clear stale tool outputs copied into queue_tasks.execution_state.
         // Capture pre-update lease_id/execution_state in CTE because RETURNING returns post-update values.
-        // If phase is submitting/unknown_submit (or pendingBindResponseId exists) with NO cancellable resp_* lease,
-        // park in manual preserving minimal reconciliation fields so the in-flight request is NEVER blindly resent!
+        // An unconfirmed submit must wait for evidence, even when a previous response lease exists.
         const { rows: revokedBg } = await tx.query<{ lease_id: string | null }>(
           `WITH target AS (
              SELECT id, lease_id, status, execution_state,
-                    (
-                      (coalesce(execution_state->'backgroundTurn'->>'phase', '') IN ('submitting', 'unknown_submit')
-                       OR execution_state ? 'pendingBindResponseId')
-                      AND (lease_id IS NULL OR lease_id NOT LIKE 'resp_%')
-                    ) AS unconfirmed_submit
+                    ${unconfirmedSubmitSql} AS unconfirmed_submit
                FROM memoia.queue_tasks
               WHERE id=ANY($1::uuid[]) AND execution_mode='background' AND status<>'succeeded'
               FOR UPDATE
@@ -1034,6 +1057,8 @@ export async function deleteMessages(
                       WHEN target.status IN ('running','model_running') THEN 'pending'
                       ELSE target.status
                     END,
+                    fail_reasons=CASE WHEN target.unconfirmed_submit THEN ${submitUnknownFailureSql}
+                                      ELSE t.fail_reasons END,
                     result_code=CASE
                       WHEN target.unconfirmed_submit THEN 'background_submit_unknown'
                       ELSE t.result_code

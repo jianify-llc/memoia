@@ -30,6 +30,7 @@ import {
   maintenanceRetryPolicy,
   maintenanceTasks,
   publishBackgroundTaskResult,
+  settleWithdrawCancelled,
   startLeasedRequest,
 } from "./maintenance-task.js";
 import {
@@ -44,6 +45,8 @@ import {
 import {
   BACKGROUND_MAX_LEASE_MS,
   BACKGROUND_WEBHOOK_CALLBACK_LEASE_MS,
+  cancelAndConfirmTerminal,
+  cancelResponseBestEffort,
   clampBackgroundLeaseMs,
   decideMissingResponseRecovery,
   extractTurnState,
@@ -567,15 +570,6 @@ function throwForFactSendCheck(result: Exclude<FactSendCheckResult, "ok">): neve
   if (result === "suspended") throw new TaskYield();
   if (result === "expired") throw new SourceError("input_required", "Input expired", 409, false);
   throw new SourceError("input_revision_changed", "Input revision changed", 409, true);
-}
-
-async function cancelResponseBestEffort(client: OpenAI, responseId: string) {
-  if (!isValidResponseId(responseId)) return;
-  try {
-    await client.responses.cancel(responseId);
-  } catch {
-    // Best effort only; local revocation already committed.
-  }
 }
 
 async function persistBindFailed(
@@ -2311,8 +2305,10 @@ export async function reconcileBackgroundTasks(runtime: Runtime, limit = 50): Pr
           )
           OR (
             t.status = 'failed'
-            AND t.result_code = 'input_required'
-            AND t.execution_state->>'inputExpired' = 'true'
+            AND (
+              (t.result_code = 'input_required' AND t.execution_state->>'inputExpired' = 'true')
+              OR (t.result_code = 'input_withdrawn' AND t.execution_state->>'withdrawnCancelOnly' = 'true')
+            )
             AND t.execution_state->>'pendingBindResponseId' LIKE 'resp_%'
             AND NOT (t.execution_state ? 'cancelRequestedAt')
           )
@@ -2480,7 +2476,13 @@ export async function reconcileBackgroundTasks(runtime: Runtime, limit = 50): Pr
           ? state.pendingBindResponseId
           : null;
       if (pendingResp && task.leaseId !== pendingResp) {
-        if (state?.withdrawnPendingReconcile === true || state?.inputExpired === true || liveTenant.userForgotten || task.status === "failed") {
+        if (task.status === "manual" && state?.withdrawnPendingReconcile === true && !liveTenant.userForgotten) {
+          if (await cancelAndConfirmTerminal(client, pendingResp)) {
+            await settleWithdrawCancelled(runtime.db, task.id, pendingResp);
+          }
+          continue;
+        }
+        if (state?.inputExpired === true || liveTenant.userForgotten || task.status === "failed") {
           await cancelResponseBestEffort(client, pendingResp);
           await port.markPendingCancelAttempted?.(task.id, pendingResp);
           continue;

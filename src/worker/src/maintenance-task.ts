@@ -7,6 +7,57 @@ import { hasHandledWebhookId, withHandledWebhookId, withTurnState } from "./open
 export const maintenanceTasks = new TaskRepository<string>("memoia", "uuid");
 export const inputWithdrawn = { code: "input_withdrawn", retryable: false } as const;
 
+// Domain revocation has no live owner. Keep the same failure shape as Legato's executor.
+function failureHistorySql(code: "background_submit_unknown" | "input_revision_changed", retryable: boolean) {
+  return `fail_reasons || jsonb_build_array(jsonb_build_object(
+    'failedAt', to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'runAttempt', run_attempts, 'phase', 'execution', 'resultCode', '${code}',
+    'diagnostics', '[]'::jsonb, 'retryable', ${retryable}))`;
+}
+
+export const submitUnknownFailureSql = failureHistorySql("background_submit_unknown", false);
+
+// A continuation can still own the previous response lease while the next POST is in flight.
+export const unconfirmedSubmitSql = `(
+  coalesce(execution_state#>>'{backgroundTurn,phase}', '') IN ('submitting','unknown_submit')
+  OR coalesce(execution_state, '{}'::jsonb) ? 'pendingBindResponseId'
+)`;
+
+export const remainingMaintenanceSql = `EXISTS (
+  SELECT 1 FROM memoia.memory_blobs b
+  WHERE b.flush_operation_id=$1 AND jsonb_array_length(coalesce(b.fact_changes,'[]'::jsonb))>0
+) OR EXISTS (
+  SELECT 1 FROM memoia.memory_operations o
+  WHERE o.id=$1 AND jsonb_array_length(coalesce(o.request->'legacy_changes','[]'::jsonb))>0
+)`;
+
+/** Confirmed terminal response only. Release the old checkpoint, never start another POST from Cron. */
+export async function settleWithdrawCancelled(db: Sql, id: string, responseId: string) {
+  await db.query(
+    `UPDATE memoia.queue_tasks t
+        SET execution_state=NULL,
+            status=CASE WHEN remaining.has_work THEN 'manual' ELSE 'failed' END,
+            result_code=CASE WHEN remaining.has_work THEN 'input_revision_changed' ELSE 'input_withdrawn' END,
+            fail_reasons=CASE WHEN remaining.has_work THEN ${failureHistorySql("input_revision_changed", true)}
+                              ELSE t.fail_reasons END,
+            finished_at=CASE WHEN NOT remaining.has_work THEN clock_timestamp() END,
+            updated_at=clock_timestamp()
+       FROM (
+         SELECT CASE WHEN q.type='fact_flush' THEN EXISTS (
+           SELECT 1 FROM memoia.memory_operations a
+           WHERE a.fact_flush_id=$1 AND a.status='processing' AND a.input_expires_at>clock_timestamp()
+             AND jsonb_array_length(a.request->'messages')>0
+         ) ELSE (${remainingMaintenanceSql}) END AS has_work
+         FROM memoia.queue_tasks q WHERE q.id=$1
+       ) remaining
+      WHERE t.id=$1 AND t.execution_mode='background' AND t.status='manual'
+        AND t.result_code='background_submit_unknown' AND t.lease_id IS NULL
+        AND t.execution_state->>'withdrawnPendingReconcile'='true'
+        AND t.execution_state->>'pendingBindResponseId'=$2`,
+    [id, responseId],
+  );
+}
+
 // Check Background ownership for each physical provider attempt.
 export function startLeasedRequest(
   id: string, owner: BackgroundOwner, validate?: (tx: Sql) => Promise<boolean>,
@@ -394,11 +445,10 @@ export function createLegatoBackgroundPort(db: Database): BackgroundTaskPort {
     async markPendingCancelAttempted(id, responseId) {
       const res = await db.query(
         `UPDATE memoia.queue_tasks
-            SET execution_state = jsonb_set(
-                  coalesce(execution_state, '{}'::jsonb) - 'pendingBindResponseId',
-                  '{cancelRequestedAt}',
-                  to_jsonb(clock_timestamp()::text)
-                ),
+            SET execution_state = CASE WHEN execution_state->>'withdrawnCancelOnly'='true' THEN NULL
+                  ELSE jsonb_set(execution_state - 'pendingBindResponseId',
+                    '{cancelRequestedAt}', to_jsonb(clock_timestamp()::text))
+                END,
                 updated_at = clock_timestamp()
           WHERE id = $1
             AND execution_mode = 'background'
@@ -524,12 +574,11 @@ export function projectFlush(
       : task.status === "failed" || task.status === "manual"
         ? "failed"
         : "processing";
-  // Domain cancellations and expired inputs project their canonical non-retryable code directly.
-  const failure = task.resultCode === inputWithdrawn.code
-    ? { resultCode: inputWithdrawn.code, retryable: false }
-    : task.resultCode === "input_required"
-      ? { resultCode: "input_required", retryable: false }
-      : task.lastFailure;
+  // Older manual rows can have a missing or unrelated retryable last failure.
+  const failure = task.resultCode === inputWithdrawn.code || task.resultCode === "input_required" ||
+      task.resultCode === "background_submit_unknown"
+    ? { resultCode: task.resultCode, retryable: false }
+    : task.lastFailure;
   return {
     ...row,
     status,

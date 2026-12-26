@@ -181,7 +181,7 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
     );
     if (!op) throw new SourceError("operation_not_found", "Operation not found", 404);
     const task = await maintenanceTasks.readInTx(tx, id);
-    if (!task || task.resultCode === inputWithdrawn.code ||
+    if (!task || task.resultCode === inputWithdrawn.code || task.resultCode === "background_submit_unknown" ||
         !["failed", "manual"].includes(task.status) || task.lastFailure?.retryable !== true) return op;
     const { rows: [range] } = await tx.query(
       `SELECT bool_or(input_expires_at IS NULL OR input_expires_at<=clock_timestamp()) AS expired,
@@ -215,7 +215,7 @@ export async function retryFactFlush(runtime: Runtime, scope: UserScope, id: str
         )`,
       [id],
     );
-    if (!(await maintenanceTasks.recoverInTx(tx, id))) throw new TaskLeaseLost();
+    if (!(await maintenanceTasks.recoverInTx(tx, id, task))) throw new TaskLeaseLost();
     await withTraceSavepoint(tx, async () => {
       const contributors = valid.rows.filter((row) => row.input_count > 0);
       const sources = await taskTraces.readMany(tx, contributors.map((row) => ({ taskId: row.id, generation: "origin:0" })));
